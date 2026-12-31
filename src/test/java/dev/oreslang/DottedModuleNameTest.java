@@ -220,6 +220,42 @@ final class DottedModuleNameTest {
         assertTrue(failure.getMessage().contains("E_MODULE_PATH_AMBIGUOUS"), failure::getMessage);
     }
 
+    @Test
+    void aNameCountsOnlyInItsOwnCallable() throws Exception {
+        String module = "define module foo.bar { pub fnc one(): int { return 1; } }\n";
+        String main = "pub routine main(): void { stdio.stdout.write(answer()); return; }\n";
+        for (String visibility : List.of("pub ", "")) {
+            assertEquals("42", run(module + """
+                    define class Counter as
+                      let int count = 40;
+                      VISIBLE plus(mut self)(int foo) -> int { return self.count + foo; }
+                      VISIBLE path(mut self)() -> int { return foo.bar.one(); }
+                      pub sum(mut self)() -> int { return self.plus(1) + self.path(); }
+                    end
+                    fnc answer(): int { val c = new Counter(); return c.sum(); }
+                    """.replace("VISIBLE ", visibility) + main));
+        }
+        assertEquals("42", run(module + "fnc foo(): int { return 41; }\n"
+                + "fnc answer(): int { return foo() + foo.bar.one(); }\n" + main));
+    }
+
+    @Test
+    void fieldsAndNamesSharedWithAShortModuleAreAmbiguous() throws Exception {
+        String module = "define module foo.bar { pub fnc one(): int { return 1; } }\n";
+        String shorter = "define module foo { pub fnc two(): int { return 2; } }\n";
+        for (String source : List.of(
+                "define class C as let int foo = 1; pub fnc path(mut self): int { return foo.bar.one(); } end",
+                "define class C as let int foo = 1; pub path(mut self)() -> int { return foo.bar.one(); } end",
+                "define class C as let int foo = 1; path() -> int { return foo.bar.one(); } end",
+                shorter + "fnc f(): int { val int foo = 1; return foo + foo.bar.one(); }")) {
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> Parser.parse(module + source), source);
+            assertTrue(failure.getMessage().contains("E_MODULE_PATH_AMBIGUOUS"), failure::getMessage);
+        }
+        assertEquals("3", run(module + shorter
+                + "pub routine main(): void { stdio.stdout.write(foo.two() + foo.bar.one()); return; }"));
+    }
+
     private static List<String> names(Ast.Program program) {
         return program.modules().stream().map(Ast.ModuleDecl::name)
                 .filter(name -> !name.equals(Parser.ROOT_MODULE)).toList();

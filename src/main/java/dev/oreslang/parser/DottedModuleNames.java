@@ -51,23 +51,18 @@ final class DottedModuleNames {
         if (heads.isEmpty()) return new Joined(tokens, Set.of());
 
         List<Token> joined = new ArrayList<>(tokens.size());
-        Set<String> bare = new HashSet<>();
-        List<Token> uses = new ArrayList<>();
+        Scopes scopes = new Scopes();
         for (int i = 0; i < tokens.size(); i++) {
             Token token = tokens.get(i);
-            if (startsScope(tokens, i)) {
-                rejectAmbiguous(uses, bare);
-                uses.clear();
-                bare.clear();
-            }
-            if (token.type() == TEMPLATE_LITERAL) names(token.lexeme(), dotted, single, uses, bare);
+            scopes.enter(tokens, i);
+            if (token.type() == TEMPLATE_LITERAL) names(token.lexeme(), dotted, single, scopes);
             Integer head = heads.get(i);
             int count = head != null ? head : 0;
             boolean component = token.type() == IDENT && (i == 0 || tokens.get(i - 1).type() != DOT);
             if (count == 0 && component) {
                 count = usedPath(tokens, i, dotted);
-                if (count > 0) uses.add(token);
-                else if (!single.contains(token.lexeme())) bare.add(token.lexeme());
+                if (count > 0) scopes.uses.add(token);
+                else if (isName(tokens, i, single)) scopes.name(token.lexeme());
             }
             if (count > 0) {
                 joined.add(new Token(IDENT, path(tokens, i, count), token.line(), token.column()));
@@ -76,7 +71,7 @@ final class DottedModuleNames {
                 joined.add(token);
             }
         }
-        rejectAmbiguous(uses, bare);
+        scopes.finishClass();
         return new Joined(joined, Set.copyOf(dotted));
     }
 
@@ -103,18 +98,24 @@ final class DottedModuleNames {
 
     /** Collects the names inside a template's interpolations, which share the enclosing scope. */
     private static void names(String template, Set<String> dotted, Set<String> single,
-                              List<Token> uses, Set<String> bare) {
+                              Scopes scopes) {
         TemplateLiterals.lower(template, source -> {
             List<Token> tokens = new Lexer(source).scan();
             for (int i = 0; i < tokens.size(); i++) {
                 Token token = tokens.get(i);
-                if (token.type() == TEMPLATE_LITERAL) names(token.lexeme(), dotted, single, uses, bare);
+                if (token.type() == TEMPLATE_LITERAL) names(token.lexeme(), dotted, single, scopes);
                 if (token.type() != IDENT || i > 0 && tokens.get(i - 1).type() == DOT) continue;
-                if (usedPath(tokens, i, dotted) > 0) uses.add(token);
-                else if (!single.contains(token.lexeme())) bare.add(token.lexeme());
+                if (usedPath(tokens, i, dotted) > 0) scopes.uses.add(token);
+                else if (isName(tokens, i, single)) scopes.names.add(token.lexeme());
             }
             return new dev.oreslang.ast.Ast.LiteralExpr("");
         });
+    }
+
+    /** False for a call and for a one-component module qualifier, which declare no name. */
+    private static boolean isName(List<Token> tokens, int at, Set<String> single) {
+        Token.Type next = type(tokens, at + 1);
+        return next != LPAREN && !(next == DOT && single.contains(tokens.get(at).lexeme()));
     }
 
     /** {@code define module}, with visibility on either side of {@code define}. */
@@ -147,13 +148,81 @@ final class DottedModuleNames {
         }
     }
 
-    /** Named callables and declarations bound the names that can shadow a path. */
-    private static boolean startsScope(List<Token> tokens, int at) {
-        Token token = tokens.get(at);
-        if (token.type() == DEFINE || token.type() == CLASS) return true;
-        boolean callable = token.type() == FNC || token.type() == ROUTINE
-                || token.type() == IDENT && token.lexeme().equals("mtd");
-        return callable && type(tokens, at + 1) == IDENT;
+    /**
+     * The names that could also own a dotted path: the parameters and locals
+     * of one callable, and the fields of the class around it. Methods need no
+     * keyword, so inside a class a callable also ends where its body closes.
+     */
+    private static final class Scopes {
+        final List<Token> uses = new ArrayList<>();
+        final Set<String> names = new HashSet<>();
+        private int depth;
+        private int parens;
+        private boolean classHeader;
+        /** Brace depth of the open class's members, or -1 outside a class. */
+        private int members = -1;
+        private final List<Token> classUses = new ArrayList<>();
+        private final Set<String> fields = new HashSet<>();
+
+        void enter(List<Token> tokens, int at) {
+            Token token = tokens.get(at);
+            boolean named = DottedModuleNames.type(tokens, at + 1) == IDENT;
+            switch (token.type()) {
+                case DEFINE -> finishClass();
+                case CLASS, ACTOR, STRUCT -> {
+                    if (!named) return;
+                    finishClass();
+                    classHeader = true;
+                }
+                case AS -> { if (classHeader) openClass(); }
+                case FNC, ROUTINE -> { if (named) finish(); }
+                case IDENT -> { if (named && token.lexeme().equals("mtd")) finish(); }
+                case PUB, PRIVATE -> { if (members >= 0) finish(); }
+                case END -> { if (memberLevel()) finishClass(); }
+                case LPAREN, LBRACKET -> parens++;
+                case RPAREN, RBRACKET -> parens = Math.max(0, parens - 1);
+                case LBRACE -> {
+                    depth++;
+                    if (classHeader) openClass();
+                }
+                case RBRACE -> {
+                    depth = Math.max(0, depth - 1);
+                    if (depth < members) finishClass();
+                    else if (memberLevel()) finish();
+                }
+                default -> { }
+            }
+        }
+
+        void name(String name) {
+            (memberLevel() ? fields : names).add(name);
+        }
+
+        private void openClass() {
+            classHeader = false;
+            members = depth;
+        }
+
+        private boolean memberLevel() {
+            return parens == 0 && depth == members;
+        }
+
+        /** Ends one callable. Its paths still count against the class's fields. */
+        private void finish() {
+            rejectAmbiguous(uses, names);
+            if (members >= 0) classUses.addAll(uses);
+            uses.clear();
+            names.clear();
+        }
+
+        void finishClass() {
+            finish();
+            rejectAmbiguous(classUses, fields);
+            classUses.clear();
+            fields.clear();
+            classHeader = false;
+            members = -1;
+        }
     }
 
     private static int components(List<Token> tokens, int at) {
