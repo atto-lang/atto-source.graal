@@ -31,6 +31,10 @@ One executable that is compiled ahead of time with Native Image, starts fast, an
 - **The fix is a rewrite of the evaluator's hot paths as Truffle nodes.** That work happens here. The old evaluator keeps running everything not yet converted.
 - The Spin, CLI, NATS, Pingora and graph demos depend on pull requests that are not on `main` yet.
 
+## iPhone and Android
+
+Not planned for this compiler. iPhone apps can't use a JIT, and Android apps don't run on a normal JVM. The plan is to use [atto-source.llvm](https://github.com/atto-lang/atto-source.llvm) for both. See the [phone plan](https://github.com/atto-lang/atto-platform.mobile/blob/main/docs/IPHONE_ANDROID_PLAN.md).
+
 ## Build and run
 
 Use Oracle GraalVM 25.3.4.1. With an older GraalVM 25, Truffle fails its version check and falls back to an interpreter with no optimizer.
