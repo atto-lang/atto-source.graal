@@ -199,6 +199,11 @@ final class SealedActorStateRegion
         return serialReceive;
     }
 
+    /** See {@link AttoSealedStateCells#trackSteps}. These run on the owning actor's turn, outside every loan. */
+    @Override public boolean trackSteps() { synchronized (lock) { cells.trackSteps(); return true; } }
+    @Override public void commitStep() { synchronized (lock) { if (!reclaimed) cells.commitStep(); } }
+    @Override public void rollbackStep() { synchronized (lock) { if (!reclaimed) cells.rollbackStep(); } }
+
     private Object requireActorTurn() {
         if (ActorRuntime.currentActorRuntime() != runtime
                 || !ActorRuntime.currentActorId().filter(actorId::equals).isPresent()

@@ -736,6 +736,15 @@ public final class OresContext implements AutoCloseable {
         return actors.workerFailed();
     }
 
+    /** One line on stderr. Output that is closed or full drops it: a report must not fail an actor. */
+    public void reportActorFailure(String line) {
+        try {
+            asyncStderr.logAsync(line + "\n");
+        } catch (RuntimeException unavailable) {
+            // Nothing is left that could take the report.
+        }
+    }
+
     private void executeRootTurn(Runnable turn) {
         executeGuestTurn(turn, isolatePolicy.adversarial());
     }
