@@ -241,6 +241,12 @@ Payloads are dropped once a message is consumed or an output is acknowledged.
 Their IDs stay, because they are what recognizes a repeat, so the file still
 grows slowly with the number of messages.
 
+The table `durable_state_schemas` holds the fields and types of every state schema
+that was saved, with a fingerprint for each enum. A conversion needs it, because the
+saved bytes do not say what an enum's cases were. State with an enum that was saved
+before this table existed can be converted once the version that saved it has run
+again.
+
 `PostgresDurableActorStore` implements the same interface, but this table has not
 been tested with it.
 
@@ -248,10 +254,12 @@ been tested with it.
 
 - Messages and outputs are `int`, `double`, `bool` or `String`.
 - State is what a hot-upgrade checkpoint supports: `int`, `bool` and `String`
-  fields, and enums of them. Saved state with an enum field cannot be converted
-  to another schema yet, because it does not hold the enum's definition: the
-  check reports it, and such a key stops with its state unchanged. Methods may
-  declare `using state.read` or `using state.write`.
+  fields, and enums of them, declared directly in the actor. Methods may declare
+  `using state.read` or `using state.write`. A `state { }` block cannot hold an enum
+  yet.
+- An enum whose cases changed is another type. Keep the old enum, give the new one
+  another name, and convert the field in an `upgrade from` block. The order of the
+  fields in a payload does not matter.
 - Output from `on_start` is refused.
 - Mail an actor sends straight to another actor is neither held back nor saved.
 - A key's actor stays in memory once started.
