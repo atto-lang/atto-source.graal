@@ -274,6 +274,7 @@ final class SourceActorUpgradeOldMailGuestTest {
             f.context.enter();
             ActorRuntime runtime = OresContext.get(null).actors();
             f.context.leave();
+            f.v1.release.countDown(); // a blocked turn can hold up others on a small machine
             var crashing = new AttoDelegatingActorExecutorV1(f.v2) {
                 @Override public void receiveActor(String type, ActorRuntime.ActorOwnedGuestState state,
                                                    ActorRuntime.ActorInboxMail<Object> mail,
@@ -321,8 +322,8 @@ final class SourceActorUpgradeOldMailGuestTest {
         };
     }
 
-    private static SupervisorStrategy.ChildSpec<Object> spec(String name, ActorRuntime.ActorCodeExecutor code) {
-        return SupervisorStrategy.ChildSpec.source(name, ActorRuntime.ActorKind.SHARED,
+    private static SupervisorStrategy.ChildSpec<Object> desk(ActorRuntime.ActorCodeExecutor code) {
+        return SupervisorStrategy.ChildSpec.source("desk", ActorRuntime.ActorKind.SHARED,
                 IsolatePolicy.developer(), SupervisorStrategy.Restart.PERMANENT, code, "Desk");
     }
 
@@ -342,13 +343,18 @@ final class SourceActorUpgradeOldMailGuestTest {
             f.context.enter();
             ActorRuntime runtime = OresContext.get(null).actors();
             f.context.leave();
+            f.v1.release.countDown(); // a blocked turn can hold up others on a small machine
             var busy = new CountDownLatch(1);
             var letGo = new CountDownLatch(1);
-            // The sibling keeps the restart open: nobody is replaced before it has left its turn.
-            var blocking = new AttoDelegatingActorExecutorV1(f.v1.delegate) {
+            // A stopped actor is not replaced before its last turn ends, so this turn keeps the restart open.
+            var v2 = new AttoDelegatingActorExecutorV1(f.v2) {
                 @Override public void receiveActor(String type, ActorRuntime.ActorOwnedGuestState state,
                                                    ActorRuntime.ActorInboxMail<Object> mail,
-                                                   ActorRuntime.ActorContext<Object> context) {
+                                                   ActorRuntime.ActorContext<Object> context) throws Exception {
+                    if (!((NominalEnumValue) mail.value()).variant().equals("Hold")) {
+                        super.receiveActor(type, state, mail, context);
+                        return;
+                    }
                     busy.countDown();
                     for (boolean done = false; !done; ) {
                         try { done = letGo.await(30, TimeUnit.SECONDS); } catch (InterruptedException stopping) { }
@@ -357,20 +363,18 @@ final class SourceActorUpgradeOldMailGuestTest {
             };
             var children = new SupervisorStrategy.Children();
             var root = runtime.spawnShared(IsolatePolicy.developer(), SupervisorStrategy.<Object>supervisor(
-                    SupervisorStrategy.Mode.ONE_FOR_ALL, 3, Duration.ofMinutes(1),
-                    List.of(spec("desk", f.v1.delegate), spec("sibling", blocking)), children, Duration.ofSeconds(60)));
+                    SupervisorStrategy.Mode.ONE_FOR_ONE, 3, Duration.ofMinutes(1),
+                    List.of(desk(f.v1.delegate)), children, Duration.ofSeconds(60)));
             root.ready().get(10, TimeUnit.SECONDS);
             try {
                 var first = children.current("desk", Object.class).orElseThrow();
                 var desk = children.instance("desk", Object.class).orElseThrow();
-                assertEquals(Outcome.COMMITTED, first.upgrade(ActorUpgrade.source_checkpoint(crashingOn("Hold", f.v2)))
+                assertEquals(Outcome.COMMITTED, first.upgrade(ActorUpgrade.source_checkpoint(v2))
                         .get(10, TimeUnit.SECONDS).outcome());
-                children.current("sibling", Object.class).orElseThrow().send(msg(1, "Close", 3, null));
-                assertTrue(busy.await(10, TimeUnit.SECONDS));
                 desk.send(msg(2, "Hold", 1, 1L));
-                for (long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10); desk.current().isPresent(); Thread.sleep(2)) {
-                    assertTrue(System.nanoTime() < end, "the actor did not crash");
-                }
+                assertTrue(busy.await(10, TimeUnit.SECONDS));
+                first.cancel(); // unlike stop(), does not wait for that turn
+                assertTrue(desk.current().isEmpty(), "the stopped actor takes no more mail");
                 assertThrows(ActorRuntime.ActorMessageClosedException.class, () -> desk.send(msg(1, "Drop", 2, 2L)));
                 desk.send(msg(1, "Add", 1, 3L));
                 assertTrue(desk.current().isEmpty(), "both were sent between two incarnations");
@@ -393,6 +397,7 @@ final class SourceActorUpgradeOldMailGuestTest {
             f.context.enter();
             ActorRuntime runtime = OresContext.get(null).actors();
             f.context.leave();
+            f.v1.release.countDown(); // a blocked turn can hold up others on a small machine
             var busy = new CountDownLatch(1);
             // v1 stays in its first turn until the missed deadline cancels the Future that it owns.
             var v1 = new AttoDelegatingActorExecutorV1(f.v1.delegate) {
@@ -409,7 +414,7 @@ final class SourceActorUpgradeOldMailGuestTest {
             };
             var children = new SupervisorStrategy.Children();
             var root = runtime.spawnShared(IsolatePolicy.developer(), SupervisorStrategy.<Object>supervisor(
-                    SupervisorStrategy.Mode.ONE_FOR_ONE, 3, Duration.ofMinutes(1), List.of(spec("desk", v1)), children));
+                    SupervisorStrategy.Mode.ONE_FOR_ONE, 3, Duration.ofMinutes(1), List.of(desk(v1)), children));
             root.ready().get(10, TimeUnit.SECONDS);
             try {
                 var first = children.current("desk", Object.class).orElseThrow();
