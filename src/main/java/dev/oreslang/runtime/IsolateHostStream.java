@@ -5,7 +5,6 @@ import java.io.OutputStream;
 import org.graalvm.jniutils.JNI;
 import org.graalvm.jniutils.JNIMethodScope;
 import org.graalvm.jniutils.JNIUtil;
-import org.graalvm.nativeimage.ImageInfo;
 import org.graalvm.word.WordFactory;
 
 /**
@@ -25,9 +24,9 @@ final class IsolateHostStream extends OutputStream {
 
     /** Called on the thread that creates the context. Without an isolate it returns the stream as it is. */
     static OutputStream of(OutputStream host) {
-        if (!ImageInfo.inImageRuntimeCode()) return host;
+        if (!NativeBuildMode.ISOLATE) return host;
         JNIMethodScope scope = JNIMethodScope.scopeOrNull();
-        if (scope == null) return host; // a program of its own, not an isolate
+        if (scope == null) return host; // created by a thread of the isolate, which cannot find the host's JVM
         JNI.JavaVM vm = JNIUtil.GetJavaVM(scope.getEnv());
         if (vm.isNull()) throw new IllegalStateException("the host JVM of this isolate is unavailable");
         return new IsolateHostStream(host, vm);

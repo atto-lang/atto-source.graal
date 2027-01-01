@@ -10,6 +10,12 @@ public final class NativeBuildMode {
     private static final Kind KIND = imageBuildKind();
     private static final ManagedReferenceMode MANAGED_REFERENCE_MODE =
             imageManagedReferenceMode();
+    /**
+     * Whether this image is the library of a polyglot isolate. A constant of the image, because only such an image can hold
+     * code that calls the host's JVM: in the others, Native Image does not know the types for it and the build fails.
+     */
+    static final boolean ISOLATE =
+            ImageInfo.inImageBuildtimeCode() && Boolean.getBoolean("atto.native.isolate");
 
     private NativeBuildMode() { }
 
