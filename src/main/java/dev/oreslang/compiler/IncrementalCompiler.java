@@ -236,7 +236,8 @@ public final class IncrementalCompiler {
                 final Ast.Program rawProgram;
                 final Ast.Program expandedProgram;
                 try {
-                    rawProgram = layout.withEffectiveNamespace(id, strictAtto
+                    rawProgram = layout.withEffectiveNamespace(id, staticAot
+                            ? Parser.parseStrictAttoForStaticAot(entry.getValue()) : strictAtto
                             ? Parser.parseStrictAtto(entry.getValue())
                             : Parser.parse(entry.getValue()));
                     expandedProgram = AnnotationExpander.expand(rawProgram);
