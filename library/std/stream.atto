@@ -284,7 +284,8 @@ define module stream as
           val bool at_left = left_first == (look == 0);
           if at_left && !left_over || !at_left && !right_over; do
             try {
-              val Option<T> waiting = if at_left then try readch left else try readch right fi;
+              val Channel<T> looked = if at_left then left else right fi;
+              val Option<T> waiting = try readch looked;
               if waiting.is_some(); do
                 set left_first <- !at_left;
                 return new Step<T>(false, false, take! waiting);

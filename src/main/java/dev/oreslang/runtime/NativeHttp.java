@@ -573,7 +573,7 @@ public final class NativeHttp implements AutoCloseable {
          */
         public OresFuture<PoolUpgrade> upgrade(ActorRuntime.ActorCodeExecutor next, java.time.Duration drainDeadline) {
             supervisor();
-            ActorUpgrade<Object> plan = ActorUpgrade.sourceCheckpoint(next).drainDeadline(drainDeadline);
+            ActorUpgrade<Object> plan = ActorUpgrade.source_checkpoint(next).drain_deadline(drainDeadline);
             synchronized (this) {
                 if (listenerSlots == null) throw new IllegalStateException("only a pooled HTTP handler can be upgraded");
                 if (poolDiscarded || NativeHttp.this.closed)
