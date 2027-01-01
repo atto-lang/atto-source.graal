@@ -1,6 +1,5 @@
 // A plain function parameter is lent for the call, like an object
 // (atto-spec decisions/2027-01-01-stored-function-values.md).
-import { print } from std;
 
 type Change = fnc(int) => int;
 
@@ -28,15 +27,15 @@ fnc makes_object(Item i): Item { return make(|int m| -> new Item(i.n + m)); }
 
 pub fnc main(): int {
     val (fnc(int) => int) f = |int n| -> n + 2;
-    print(twice(f, 1));
+    stdio.println(twice(f, 1));
     // The caller still has it.
-    print(f(1));
-    print(aliased(f, 1) + aliased(inc, 1) + once(inc, 1));
-    print(in_loop(f, 0));
-    print(reads_function(f, 1));
-    print(twice(|int n| -> n + 1, 40));
+    stdio.println(f(1));
+    stdio.println(aliased(f, 1) + aliased(inc, 1) + once(inc, 1));
+    stdio.println(in_loop(f, 0));
+    stdio.println(reads_function(f, 1));
+    stdio.println(twice(|int n| -> n + 1, 40));
     val Item i = new Item(41);
-    print(reads_object(i));
-    print(makes_object(i).n + i.n);
+    stdio.println(reads_object(i));
+    stdio.println(makes_object(i).n + i.n);
     return 0;
 }
