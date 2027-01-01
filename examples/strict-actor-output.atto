@@ -1,0 +1,17 @@
+// An actor prints from its own thread. In a strict isolate that thread belongs to the isolate, not to the host.
+define actor Printer as
+  receive(ActorMail<int> mail): void {
+    stdio.println(mail.value);
+    self.end();
+    return;
+  }
+end
+
+pub async routine main(): void {
+  val printer = spawn Printer();
+  await printer.get_ready();
+  printer.send(7);
+  await printer.get_done();
+  stdio.println(8);
+  return;
+}

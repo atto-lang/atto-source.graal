@@ -379,6 +379,11 @@ jobs:
         run: |
           timeout 180s mvn -B -ntp -Dpolyglot.engine.IsolateLibrary="${{ steps.isolate.outputs.path }}" -DskipTests exec:java -Dexec.args="--strict-isolate --mode=hybrid --platform=linux examples/strict-root-await.ores" | tee /tmp/ores-strict-root-await.out
           grep -x "42" /tmp/ores-strict-root-await.out
+      - name: Print from an actor inside strict isolate
+        run: |
+          set -euo pipefail
+          timeout 180s mvn -B -ntp -Dpolyglot.engine.IsolateLibrary="${{ steps.isolate.outputs.path }}" -DskipTests exec:java -Dexec.args="--strict-isolate --mode=hybrid --platform=linux examples/strict-actor-output.atto" | tee /tmp/ores-strict-actor-output.out
+          test "$(grep -xE "7|8" /tmp/ores-strict-actor-output.out | paste -sd, -)" = "7,8"
       - name: Reject JVM JIT mode inside the native polyglot isolate
         shell: bash
         run: |
