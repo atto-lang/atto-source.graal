@@ -5,8 +5,34 @@ so a key survives the loss of the process that owned it. Use
 `AttoKeyedActorShardsV1` instead when state may be lost with its owner: it is
 faster and moves live actors in memory.
 
-Both are host APIs. Neither is reachable from Atto source, and `define durable
-actor` is not lowered to this table yet.
+Both are host APIs: a program cannot start such an actor itself.
+
+## Declaring it
+
+```atto
+define durable actor Counter as
+  state { let int count = 0; }
+
+  receive(ActorMail<int> mail): void {
+    self.handle_state(critical-write |s| -> { set s.count <- s.count + mail.value; });
+    return;
+  }
+end
+```
+
+`durable` says that the runtime stores the actor, so it never runs in memory only:
+
+- `spawn Counter()` does not compile. The host starts one actor per key, with this table.
+- Any other host API that starts actors refuses it, and a running actor without
+  storage cannot be upgraded to a durable version (`E_PERSISTENCE_IO`).
+- It needs a `state` block with at least one field. Its fields are `int`, `bool`
+  or `String` (`E_NON_PERSISTABLE_STATE`).
+- It may not declare `load_state` or `save_state` (`E_DURABLE_HOOK_OVERRIDE`), and
+  `persistent`, for actors that do, is not supported yet.
+- `serial durable` is allowed. Transports such as `http` are not.
+
+The table also runs actors without the word, as before. Adding or removing it does
+not change the saved state.
 
 ## What it guarantees
 
