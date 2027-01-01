@@ -56,6 +56,10 @@ public final class SealedScalarState implements AutoCloseable {
         });
     }
     SealedActorStateRegion region() { return region; }
+    /** See {@link AttoSealedStateCells#trackSteps}. */
+    public void trackSteps() { region.trackSteps(); }
+    public void commitStep() { region.commitStep(); }
+    public void rollbackStep() { region.rollbackStep(); }
     public void sealOnStop() { region.sealOnStop(); }
     @Override public void close() { region.close(); }
     public static boolean isGuard(String operation) { return READ.equals(operation) || WRITE.equals(operation); }
