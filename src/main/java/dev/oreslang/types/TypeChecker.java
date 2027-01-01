@@ -5267,7 +5267,8 @@ public final class TypeChecker {
             Map<Env.Binding, Set<String>> caughtExit = before;
             if (attempted.hasCatch()) {
                 Env caught = new Env(env);
-                caught.define(attempted.errorName(), Unknown.INSTANCE, Ast.BindingKind.VAL);
+                // `catch (e)` and `catch (Error e)` both bind the original Error (imperative-try-blocks-v1).
+                caught.define(attempted.errorName(), TRAP_ERROR, Ast.BindingKind.VAL);
                 Ast.RuntimeCallExpr rethrow = boundedCaughtRethrow(attempted);
                 if (rethrow != null) checkedCaughtRethrows.add(rethrow);
                 try {
@@ -6528,7 +6529,7 @@ public final class TypeChecker {
             }
             if (runtime.operation().equals("$caught_rethrow")) {
                 if (!checkedCaughtRethrows.contains(runtime) || runtime.arguments().size() != 1
-                        || typeOf(runtime.arguments().getFirst(), env, generics, self) != Unknown.INSTANCE)
+                        || !TRAP_ERROR.equals(typeOf(runtime.arguments().getFirst(), env, generics, self)))
                     throw new IllegalArgumentException("strict rethrow requires the original checked catch binding");
                 return Primitive.VOID;
             }
@@ -15269,11 +15270,13 @@ public final class TypeChecker {
         }
 
         if (a instanceof Named an && b instanceof Named bn) {
-            if (checkedI64Arithmetic && an.arguments().isEmpty() && bn.arguments().isEmpty()
+            if (an.arguments().isEmpty() && bn.arguments().isEmpty()
                     && ((an.name().equals("Error") && isNumericErrorName(bn.name()))
                         || (bn.name().equals("Error") && isNumericErrorName(an.name())))) return true;
-            boolean aNominal = findClass(an.name()) != null || findInterface(an.name()) != null;
-            boolean bNominal = findClass(bn.name()) != null || findInterface(bn.name()) != null;
+            // The parser adds the Error class only to programs that construct one,
+            // but `catch (e)` binds an Error in every program.
+            boolean aNominal = an.equals(TRAP_ERROR) || findClass(an.name()) != null || findInterface(an.name()) != null;
+            boolean bNominal = bn.equals(TRAP_ERROR) || findClass(bn.name()) != null || findInterface(bn.name()) != null;
             if (aNominal && bNominal) {
                 // Oreslang permits interface composition and multiple class
                 // parents. Without sealed/final proof metadata, unrelated open
