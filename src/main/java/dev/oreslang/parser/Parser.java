@@ -1933,8 +1933,9 @@ public final class Parser {
         } while (match(COMMA));
         if (grouped) consume(RPAREN, "expected ')' after grouped imports");
         Token from = consume(FROM, "expected 'from' in import");
-        if (!check(STRING)) throw error(from, "E_UNSUPPORTED: this compiler imports extensions and grouped names from files only");
-        String path = advance().lexeme();
+        String library = matchLibraryName();
+        if (library == null && !check(STRING)) throw error(from, "E_UNSUPPORTED: this compiler imports extensions and grouped names from files only");
+        String path = library == null ? advance().lexeme() : libraryPath(library);
         if (path.isBlank()) throw error(previous(), "import path cannot be empty");
         if (path.startsWith(dev.oreslang.imports.ImportRules.JAVA_PREFIX)
                 || path.startsWith(dev.oreslang.imports.ImportRules.PACKAGE_PREFIX)) {
@@ -2131,6 +2132,11 @@ public final class Parser {
         }
 
         consume(FROM, "expected 'from' in import");
+        String library = matchLibraryName();
+        if (library != null) {
+            consume(SEMICOLON, "expected ';' after library import");
+            return new Ast.ImportDecl(kind, names, wildcard, namespace, libraryPath(library));
+        }
         boolean isPackage = check(IDENT) && "pkg".equals(peek().lexeme());
         if (isPackage) advance();
         String path = consume(STRING, "expected quoted import path").lexeme();
@@ -2177,18 +2183,18 @@ public final class Parser {
     }
 
     /**
-     * Parses a compiler-owned source after {@code from}, or returns null and
-     * consumes nothing when the source is a file or a package.
+     * Reads a library name after {@code from}, as in {@code std.fs} or {@code "std.fs"}.
+     * Returns null and consumes nothing when the source is a file or a package.
      */
+    private String matchLibraryName() {
+        if (check(IDENT) && isLibraryLayer(peek().lexeme())) return parseLibraryName();
+        if (check(STRING) && peek().lexeme().matches("(core|alloc|std)\\.[^/]*")) return advance().lexeme();
+        return null;
+    }
+
     private Ast.ImportDecl parseLibraryNamespace(String selected, String alias) {
-        String name;
-        if (check(IDENT) && isLibraryLayer(peek().lexeme())) {
-            name = parseLibraryName();
-        } else if (check(STRING) && peek().lexeme().matches("(core|alloc|std)\\.[^/]*")) {
-            name = advance().lexeme();
-        } else {
-            return null;
-        }
+        String name = matchLibraryName();
+        if (name == null) return null;
         String path = libraryPath(name);
         String unit = path.substring(path.lastIndexOf('/') + 1);
         if (!selected.equals(unit))
@@ -7729,6 +7735,7 @@ public final class Parser {
     private Ast.Stmt parseStatement() {
         rejectUnsupportedAcceleratorSyntax();
         if (conditionalReturnHere()) return parseConditionalReturn();
+        rejectArrowWithoutSet();
         if (insideStateContainer() && isContextualIdentifier("handle_state") && checkNext(LPAREN)) {
             Object lowered = parseHandleState(true);
             match(SEMICOLON);
@@ -9101,7 +9108,42 @@ public final class Parser {
         return new Ast.NameExpr(((Ast.NameExpr) place).name());
     }
 
+    /**
+     * {@code a <- b;} is not an assignment. Without this check it reads as the comparison {@code a < -b},
+     * whose result nobody uses, so a forgotten {@code set} would lose the update without an error.
+     */
+    private void rejectArrowWithoutSet() {
+        if (!check(IDENT) && !check(SELF)) return;
+        int at = current + 1;
+        boolean element = false;
+        while (true) {
+            Token.Type type = tokens.get(at).type();
+            if (type == DOT && tokens.get(at + 1).type() == IDENT) {
+                element = false;
+                at += 2;
+            } else if (type == LBRACKET) {
+                int depth = 0;
+                do {
+                    type = tokens.get(at++).type();
+                    if (type == LBRACKET) depth++;
+                    else if (type == RBRACKET) depth--;
+                    else if (type == EOF) return;
+                } while (depth > 0);
+                element = true;
+            } else {
+                break;
+            }
+        }
+        if (tokens.get(at).type() != LT || tokens.get(at + 1).type() != MINUS
+                || !adjacent(tokens.get(at), tokens.get(at + 1))) return;
+        throw error(tokens.get(at), element
+                ? "E_ARROW_NEEDS_SET: an element is replaced with '=', as in 'items[0] = value'"
+                : "E_ARROW_NEEDS_SET: write 'set' before the name, as in 'set a <- value', "
+                        + "or 'let' to declare a new name");
+    }
+
     private Ast.Expr parseForUpdate() {
+        rejectArrowWithoutSet();
         if (explicitLocalUpdateHere()) return parseExplicitLocalUpdate();
         int mark = current;
         if (check(IDENT)) {
