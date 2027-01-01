@@ -15,6 +15,10 @@ import java.util.Set;
 import static dev.oreslang.parser.Token.Type.*;
 
 public final class Parser {
+    /** The old camelCase spellings are listed so that they get a clear error. */
+    private static final Set<String> ACTOR_CONCURRENCY_FIELDS = Set.of("request_concurrency", "message_concurrency",
+            "requestConcurrency", "messageConcurrency");
+
     public static final String ROOT_MODULE = "__root__";
     // '$' cannot appear in source identifiers; only parser can mint these namespaces.
     public static final String PKG_ROOT_NAMESPACE = "$pkg_root$";
@@ -1839,8 +1843,9 @@ public final class Parser {
         } while (match(COMMA));
         if (grouped) consume(RPAREN, "expected ')' after grouped imports");
         Token from = consume(FROM, "expected 'from' in import");
-        if (!check(STRING)) throw error(from, "E_UNSUPPORTED: this compiler imports extensions and grouped names from files only");
-        String path = advance().lexeme();
+        String library = matchLibraryName();
+        if (library == null && !check(STRING)) throw error(from, "E_UNSUPPORTED: this compiler imports extensions and grouped names from files only");
+        String path = library == null ? advance().lexeme() : libraryPath(library);
         if (path.isBlank()) throw error(previous(), "import path cannot be empty");
         if (path.startsWith(dev.oreslang.imports.ImportRules.JAVA_PREFIX)
                 || path.startsWith(dev.oreslang.imports.ImportRules.PACKAGE_PREFIX)) {
@@ -2037,6 +2042,11 @@ public final class Parser {
         }
 
         consume(FROM, "expected 'from' in import");
+        String library = matchLibraryName();
+        if (library != null) {
+            consume(SEMICOLON, "expected ';' after library import");
+            return new Ast.ImportDecl(kind, names, wildcard, namespace, libraryPath(library));
+        }
         boolean isPackage = check(IDENT) && "pkg".equals(peek().lexeme());
         if (isPackage) advance();
         String path = consume(STRING, "expected quoted import path").lexeme();
@@ -2083,18 +2093,18 @@ public final class Parser {
     }
 
     /**
-     * Parses a compiler-owned source after {@code from}, or returns null and
-     * consumes nothing when the source is a file or a package.
+     * Reads a library name after {@code from}, as in {@code std.fs} or {@code "std.fs"}.
+     * Returns null and consumes nothing when the source is a file or a package.
      */
+    private String matchLibraryName() {
+        if (check(IDENT) && isLibraryLayer(peek().lexeme())) return parseLibraryName();
+        if (check(STRING) && peek().lexeme().matches("(core|alloc|std)\\.[^/]*")) return advance().lexeme();
+        return null;
+    }
+
     private Ast.ImportDecl parseLibraryNamespace(String selected, String alias) {
-        String name;
-        if (check(IDENT) && isLibraryLayer(peek().lexeme())) {
-            name = parseLibraryName();
-        } else if (check(STRING) && peek().lexeme().matches("(core|alloc|std)\\.[^/]*")) {
-            name = advance().lexeme();
-        } else {
-            return null;
-        }
+        String name = matchLibraryName();
+        if (name == null) return null;
         String path = libraryPath(name);
         String unit = path.substring(path.lastIndexOf('/') + 1);
         if (!selected.equals(unit))
@@ -4133,17 +4143,21 @@ public final class Parser {
                 continue;
             }
             if (isContextualIdentifier("int") && current + 1 < tokens.size()
-                    && (tokens.get(current + 1).lexeme().equals("requestConcurrency")
-                        || tokens.get(current + 1).lexeme().equals("messageConcurrency"))) {
+                    && ACTOR_CONCURRENCY_FIELDS.contains(tokens.get(current + 1).lexeme())) {
                 if (prefix.transport() == Ast.ActorTransport.GENERIC)
-                    throw error(peek(), "requestConcurrency/messageConcurrency require an http/tcp/websocket actor");
+                    throw error(peek(), "request_concurrency/message_concurrency require an http/tcp/websocket actor");
                 if (!annotations.isEmpty() || mods.visibilitySeen || mods.async
                         || mods.generator || mods.isStatic || mods.isAbstract
                         || mods.shared || mods.untrusted || mods.structural
                         || mods.nonLexical || mods.trapped)
                     throw error(peek(), "actor concurrency declarations cannot use modifiers or annotations");
                 advance(); // int is a contextual type name
-                String property = consume(IDENT, "expected actor concurrency property").lexeme();
+                Token propertyName = consume(IDENT, "expected actor concurrency property");
+                String property = propertyName.lexeme();
+                if (property.equals("requestConcurrency"))
+                    throw error(propertyName, "requestConcurrency is now spelled request_concurrency");
+                if (property.equals("messageConcurrency"))
+                    throw error(propertyName, "messageConcurrency is now spelled message_concurrency");
                 consume(EQUAL, "actor concurrency configuration requires a constant initializer");
                 Token value = consume(INT, "actor concurrency must be a positive integer literal");
                 int count;
@@ -4154,12 +4168,12 @@ public final class Parser {
                 }
                 if (count < 1) throw error(value, "actor concurrency must be >= 1");
                 consume(SEMICOLON, "actor concurrency configuration requires ';'");
-                if (property.equals("requestConcurrency")) {
-                    if (declaredRequestConcurrency) throw error(value, "duplicate requestConcurrency");
+                if (property.equals("request_concurrency")) {
+                    if (declaredRequestConcurrency) throw error(value, "duplicate request_concurrency");
                     requestConcurrency = count;
                     declaredRequestConcurrency = true;
                 } else {
-                    if (declaredMessageConcurrency) throw error(value, "duplicate messageConcurrency");
+                    if (declaredMessageConcurrency) throw error(value, "duplicate message_concurrency");
                     messageConcurrency = count;
                     declaredMessageConcurrency = true;
                 }
