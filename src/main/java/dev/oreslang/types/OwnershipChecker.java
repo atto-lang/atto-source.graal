@@ -5162,7 +5162,11 @@ public final class OwnershipChecker {
                 }
                 case "throw", "raise", "panic", "$caught_rethrow" -> {
                     // The Error payload moves into the failure; it is not borrowed.
-                    checkExpr(argument, scope, true);
+                    ValueInfo thrown = checkExpr(argument, scope, true);
+                    if (isBorrowValue(thrown)) {
+                        throw error(E_BORROW, "cannot " + runtime.operation().replace("$caught_rethrow", "throw")
+                                + " an error that is only lent; its owner still holds it");
+                    }
                     yield new ValueInfo(Ast.TypeRef.simple("void"), ValueKind.COPY, null);
                 }
                 case "propagate" -> {
@@ -9646,6 +9650,9 @@ public final class OwnershipChecker {
         }
     }
 
+    private static final String KEPT_BY_LAMBDA =
+            "the function that keeps it can be called again; give it a copy, or share the object with Shared<T>";
+
     /** The lambda that the argument being checked lends to a plain function parameter. */
     private Ast.LambdaExpr lentLambda;
 
@@ -9665,6 +9672,9 @@ public final class OwnershipChecker {
         boolean onlyLent = lambda == lentLambda && !lambda.suspends();
         lentLambda = null; // the same
 
+        // A lambda can be called again, so its body may not give away what it keeps
+        // (atto-spec decisions/2027-01-01-objects-in-lambdas.md, rule 3).
+        boolean runsOnce = deferredCleanup || immediatePipelineStage || allowActorSelfCapture;
         for (Capture capture : captures.values.values()) {
             VarState source = capture.source;
             source.debugName = capture.name;
@@ -9724,15 +9734,15 @@ public final class OwnershipChecker {
                 if (!source.mutable && !source.rebindable) throw error(E_MUTABILITY, "closure cannot write read-only capture '" + capture.name + "'");
                 if (source.immutableBorrows > 0 || source.mutableBorrowed) throw error(E_BORROW, "closure cannot capture '" + capture.name + "' mutably while borrowed");
                 if (!deferredCleanup) move(source, capture.name);
-                closure.define(
-                        capture.name,
-                        capturedState(source, source.mutable, source.rebindable, source.kind));
+                VarState kept = capturedState(source, source.mutable, source.rebindable, source.kind);
+                if (!runsOnce) kept.keptBy = KEPT_BY_LAMBDA;
+                closure.define(capture.name, kept);
             } else if (source.kind == ValueKind.MOVE_ONLY) {
                 if (!deferredCleanup) move(source, capture.name);
                 // The lambda owns the object now, and may change it if the old owner could.
-                closure.define(
-                        capture.name,
-                        capturedState(source, source.mutable && !deferredCleanup, false, ValueKind.MOVE_ONLY));
+                VarState kept = capturedState(source, source.mutable && !deferredCleanup, false, ValueKind.MOVE_ONLY);
+                if (!runsOnce) kept.keptBy = KEPT_BY_LAMBDA;
+                closure.define(capture.name, kept);
             } else {
                 closure.define(
                         capture.name,
@@ -10268,6 +10278,7 @@ public final class OwnershipChecker {
                     : test.value() instanceof Ast.CaptureExpr capture ? source.lookup(capture.name()) : null;
             Ast.TypeRef type = original == null ? Ast.TypeRef.inferred() : original.type;
             definePatternAliases(test.pattern(), type, original, destination);
+            keepInPlace(test.value(), destination);
             return;
         }
         if (condition instanceof Ast.BinaryExpr binary && binary.operator().equals("&&")) {
@@ -10477,7 +10488,10 @@ public final class OwnershipChecker {
         Ast.TypeRef matched = type != null && type.isBorrow() ? type.borrowedTarget() : type;
         boolean lends = source != null && (isEnum(type) || source.lentField) && !isCopyType(matched);
         definePatternAliases(pattern, lends ? matched : type, source, arm);
-        if (!lends) return false;
+        if (!lends) {
+            keepInPlace(subject, arm);
+            return false;
+        }
         VarState owner = source.lentField ? source.borrowSource : ownershipRoot(source);
         boolean reads = false;
         for (VarState field : arm.locals.values()) {
@@ -10503,6 +10517,16 @@ public final class OwnershipChecker {
             checkExpr(guard, arm, false);
         } finally {
             guardedFields = previous;
+        }
+    }
+
+    /** Names that a pattern reads out of a field or an element: the value stays there, so it has an owner already. */
+    private static void keepInPlace(Ast.Expr subject, Scope names) {
+        if (!(subject instanceof Ast.MemberExpr) && !(subject instanceof Ast.IndexExpr)) return;
+        for (VarState name : names.locals.values()) {
+            if (name.aliasSource == null && name.kind == ValueKind.MOVE_ONLY && name.keptBy == null) {
+                name.keptBy = "the field or element that it was read from still holds it";
+            }
         }
     }
 
@@ -11868,6 +11892,9 @@ public final class OwnershipChecker {
     private void move(VarState state, String name) {
         VarState root = ownershipRoot(state);
         requireUsable(root, name, false);
+        if (root.keptBy != null && root.kind == ValueKind.MOVE_ONLY) {
+            throw error(E_BORROW, "cannot give away '" + name + "': " + root.keptBy);
+        }
         if (root.immutableBorrows > 0 || root.mutableBorrowed) {
             throw error(E_BORROW, "cannot move '" + name + "' while it is borrowed");
         }
@@ -13791,6 +13818,8 @@ public final class OwnershipChecker {
         private boolean moved;
         /** A parameter, or a capture of one, whose signature does not let the body change it. */
         private boolean readOnlyParameter;
+        /** Why the body may use this object but not give it away, or null if it may. */
+        private String keptBy;
         private boolean taskResultTaken;
         private boolean taskResultReceipt;
         private boolean linePlan, lineStdin;
