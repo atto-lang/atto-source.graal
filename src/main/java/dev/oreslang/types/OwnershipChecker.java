@@ -799,7 +799,7 @@ public final class OwnershipChecker {
             validateCopyPolicyAnnotations(field.annotations(), "field " + klass.name() + "." + field.name());
         }
         rejectBorrowedFields(klass);
-        var init = dev.oreslang.runtime.ActorStartupProfile.init(klass);
+        var init = dev.oreslang.runtime.ActorStartupProfile.init(klass, this::isCopyEnum);
         if (init != null) {
             for (var parameter : init.parameters()) {
                 if (!isCopyType(parameter.type()))
@@ -4273,7 +4273,8 @@ public final class OwnershipChecker {
                 Ast.ClassDecl actor = findClass(created.type().name());
                 if (actor == null || actor.actorKind() == Ast.ActorKind.NONE)
                     throw error(E_UNSUPPORTED, "actor spawn target requires a resolved actor declaration");
-                var parameters = dev.oreslang.runtime.ActorStartupProfile.requireArity(actor, created.arguments().size());
+                var parameters = dev.oreslang.runtime.ActorStartupProfile.requireArity(
+                        actor, created.arguments().size(), this::isCopyEnum);
                 for (int i = 0; i < parameters.size(); i++) {
                     var argument = created.arguments().get(i);
                     ValueInfo value = checkExpr(argument, scope, false);
@@ -9684,11 +9685,11 @@ public final class OwnershipChecker {
             for (Ast.RecordFieldPattern field : fields.fields()) {
                 Ast.TypeRef type = members.get(field.name());
                 if (type == null || type.inferArguments()
-                        || !type.arguments().isEmpty()
+                        || !isVerifiedActorReference(type) && (!type.arguments().isEmpty()
                         || !java.util.Set.of(
-                                "int", "bool", "Bool", "string", "String", "Symbol")
+                                "int", "bool", "Bool", "string", "String", "Symbol", "float")
                                 .contains(type.name())
-                        && !nominalEnums.enums().containsKey(type.name())
+                        && !nominalEnums.enums().containsKey(type.name()))
                         || kindOfType(type) != ValueKind.COPY) {
                     throw error(E_BORROW, "record field pattern cannot capture a borrowed, "
                             + "hidden or move-only value: " + field.name());
@@ -9739,8 +9740,10 @@ public final class OwnershipChecker {
                     subjectType.isBorrow()
                             ? subjectType.borrowedTarget()
                             : subjectType;
+            // A name bound to one case, `val a = Level.High { .. }`, still has the enum's type.
+            NominalEnumRegistry.Case known = nominalEnums.caseOrNull(domain.name());
             if (!domain.arguments().isEmpty()
-                    || !domain.name().equals(enumCase.owner())) {
+                    || !(known == null ? domain.name() : known.owner()).equals(enumCase.owner())) {
                 throw error(E_ARITY, 
                         "enum case " + enumCase.qualifiedName()
                                 + " does not belong to match subject "
@@ -12554,6 +12557,10 @@ public final class OwnershipChecker {
             }
         }
         stack.remove(klass);
+    }
+
+    private boolean isCopyEnum(String name) {
+        return nominalEnums.enums().containsKey(name) && isCopyType(Ast.TypeRef.simple(name));
     }
 
     private boolean isCopyType(Ast.TypeRef type) {

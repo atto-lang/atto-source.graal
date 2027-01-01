@@ -385,8 +385,8 @@ final class AttoActorMigrationBlockTest {
         refused("define class Box as\nend\ndefine enum Kept as\n  None = 1\n  Some: Box = 2\nend\n"
                 + actor.formatted("actor", "Kept", "Kept.None"), isolated);
         refused("define class Box as\nend\n" + actor.formatted("actor", "Box", "new Box()"), isolated);
-        refused("define enum Kept { None }\n" + actor.formatted("untrusted actor", "Kept", "Kept.None"), isolated);
-        OresCompiler.parseAndTypeCheck("define enum Kept { None }\n" + actor.formatted("actor", "Kept", "Kept.None") + MAIN);
+        for (String kind : new String[]{"actor", "untrusted actor"})
+            OresCompiler.parseAndTypeCheck("define enum Kept { None }\n" + actor.formatted(kind, "Kept", "Kept.None") + MAIN);
     }
 
     /** Each layer names the one below twice, so expanding them would take 2^60 steps. */
