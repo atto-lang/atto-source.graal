@@ -14346,9 +14346,10 @@ public final class ActorRuntime implements AutoCloseable {
             long now = System.nanoTime();
             while (!failures.isEmpty() && now - failures.peekFirst() > RESTART_WINDOW_NANOS) failures.removeFirst();
             // A failed start is not repeated, and a second failure while the
-            // first is being cleaned up ends the actor.
+            // first is being cleaned up ends the actor. So does a failure in a
+            // pipe stage: its message is lost, and the pipe has to report that.
             boolean again = restartable && failures.size() < MAX_RESTARTS
-                    && restart == null && codeActorState != null;
+                    && restart == null && codeActorState != null && sourcePipe == null;
             if (again) {
                 codeActorState.rollbackStep();
                 again = codeExecutor.committedState(codeActorType, codeActorState) != null;
