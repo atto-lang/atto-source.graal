@@ -2,6 +2,7 @@ package dev.oreslang.runtime;
 
 import dev.oreslang.compiler.ActorImageCli;
 import dev.oreslang.compiler.HttpRootAotCompiler;
+import dev.oreslang.runtime.deploy.AttoDeployTestKey;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.DisabledOnOs;
@@ -129,6 +130,8 @@ final class AttoDeployCompiledProgramTest {
         Path store = Files.createDirectory(root.resolve("store"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
         Path entry = Files.writeString(root.resolve("main.atto"), PROGRAM), image = root.resolve("v2.image");
         try {
+            var key = new AttoDeployTestKey("Counter");
+            Path trust = AttoDeployTestKey.trust(root.resolve("keys"), key.line("test"));
             String sha256 = ActorImageCli.build(Files.writeString(root.resolve("next.atto"), PROGRAM.replace("\"v1\"", "\"v2\"")), "Counter", Map.of(), image);
             // Promotes and is killed, runs to its end, is killed three times, gives the version up.
             String[] versions = {"v1", "v2", "v2", "v2", "v2", "v1"};
@@ -139,7 +142,7 @@ final class AttoDeployCompiledProgramTest {
                 Process program = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                         "--enable-native-access=ALL-UNNAMED", "-Djava.library.path=" + Path.of("target", "native").toAbsolutePath(),
                         "-cp", classes + java.io.File.pathSeparator + System.getProperty("java.class.path"), main,
-                        "--allow-net-listen=127.0.0.1:0", "--actor-control-socket=" + socket, "--actor-control-store=" + store)
+                        "--allow-net-listen=127.0.0.1:0", "--actor-control-socket=" + socket, "--actor-control-store=" + store, "--actor-control-trust=" + trust)
                         .redirectError(ProcessBuilder.Redirect.INHERIT).start();
                 var operator = new AttoDeployOperator(socket, "Counter");
                 try (var stdout = new BufferedReader(new InputStreamReader(program.getInputStream(), StandardCharsets.UTF_8))) {
@@ -149,7 +152,10 @@ final class AttoDeployCompiledProgramTest {
                     assertEquals(versions[start], answer.version(), "start " + start);
                     assertEquals(versions[start].equals("v2") ? sha256 : "host", operator.field("stable"));
                     if (start == 0) {
-                        operator.operate(0, "stage", "--image", image.toString(), "--sha256", sha256);
+                        assertEquals("1", operator.field("trusted_keys"));
+                        String unsigned = operator.raw("stage", List.of(sha256, image.toString()));
+                        assertTrue(unsigned.contains("\nerror\tonly signed images are taken here\n"), unsigned);
+                        operator.operate(0, "stage", "--image", image.toString(), "--sha256", sha256, "--signature", key.sign(sha256));
                         operator.operate(0, "traffic", "--percent", "100");
                         operator.operate(0, "promote");
                         assertEquals(sha256, operator.field("after_restart"));
@@ -176,7 +182,8 @@ final class AttoDeployCompiledProgramTest {
     @Test void aProgramThatCannotListenForItsOperatorDoesNotStart() {
         for (String[] options : new String[][]{{"--actor-control-socket=relative"}, {"--actor-control-service=Bad Name"},
                 {"--actor-control-store=/tmp"}, {"--actor-control-service=a", "--actor-control-store=relative"},
-                {"--actor-control-service=a", "--actor-control-service=b"}}) {
+                {"--actor-control-service=a", "--actor-control-service=b"}, {"--actor-control-trust=/tmp"},
+                {"--actor-control-service=a", "--actor-control-trust=/tmp"}, {"--actor-control-service=a", "--actor-control-trust=/dev/null"}}) {
             assertThrows(Exception.class, () -> CompiledHttpGuest.run(options, List.of(), host -> fail("started")));
         }
     }
