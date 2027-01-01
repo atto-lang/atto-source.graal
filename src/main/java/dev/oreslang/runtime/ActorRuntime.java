@@ -16594,10 +16594,10 @@ public final class ActorRuntime implements AutoCloseable {
         private void settleUnstartedMail(List<MessageEnvelope> unstarted, int unanswered) {
             synchronized (lifecycleLock) {
                 if (instance != null) {
-                    // A restart runs the code that is installed now.
+                    // A restart runs the code that is installed now. Requests are not carried over.
                     ActorCodeExecutor installed = codeExecutor;
                     instance.detach(ref, unstarted, unanswered, mailInHand, instanceMayContinue,
-                            message -> reads(installed, message));
+                            message -> reads(installed, message, null));
                     return;
                 }
                 ref.abandonedMail.addAndGet(unstarted.size() + unanswered);
