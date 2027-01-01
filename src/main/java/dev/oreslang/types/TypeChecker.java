@@ -10139,7 +10139,8 @@ public final class TypeChecker {
                             // A direct explicitly typed arm-local binding has passed its
                             // own strict initializer check in this exact lexical scope.
                             Ast.Expr value = arm.value();
-                            boolean eligible = exactTrappedInt || exactIntMatchArmValue(value, arm, armEnv);
+                            boolean eligible = closedAotNominals || exactTrappedInt
+                                    || exactIntMatchArmValue(value, arm, armEnv);
                             allExactInt = eligible && "int".equals(strictNumericSource(value, armEnv));
                         }
                         // The arm contributes its checked declared type to the
@@ -14417,6 +14418,9 @@ public final class TypeChecker {
         if (pattern instanceof Ast.WildcardPattern) return;
         if (pattern instanceof Ast.BindingPattern binding) {
             bindings.define(binding.name(), subject, Ast.BindingKind.VAL);
+            // The closed compiler refuses every other integer width, so here INT is exactly `int`.
+            if (closedAotNominals && subject == Primitive.INT)
+                bindings.defineStrictSourceType(binding.name(), Ast.TypeRef.simple("int"));
             return;
         }
         if (pattern instanceof Ast.SequencePattern sequence) {
