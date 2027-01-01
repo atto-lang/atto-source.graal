@@ -1,7 +1,6 @@
 package dev.oreslang.runtime;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -622,28 +621,38 @@ final class ActorLaneIdleStealTest {
         }
     }
 
-    /** The lane that took a turn counts it once, so the actor's next turn stays there. */
+    /**
+     * The lane that took a turn counts it once. With only two lanes, no third
+     * lane's probe is counted for a moment and nothing else can take the next turn.
+     */
     @Test
     void theNextTurnOfATakenTurnStaysOnTheLaneThatTookIt() throws Exception {
-        ActorAffinityDispatcher lanes = lanes(3, TimeUnit.MICROSECONDS.toNanos(50), new ArrayList<>());
+        ActorAffinityDispatcher lanes = lanes(2, TimeUnit.MICROSECONDS.toNanos(50), new ArrayList<>());
         CountDownLatch release = new CountDownLatch(1);
         try {
             CountDownLatch entered = new CountDownLatch(1);
-            lanes.executeOnLane(0, lane -> blocker(entered, release).run());
+            AtomicInteger blocked = new AtomicInteger(-1);
+            lanes.executeOnLane(0, lane -> {
+                blocked.set(lane);
+                blocker(entered, release).run();
+            });
             assertTrue(entered.await(10, TimeUnit.SECONDS));
             CountDownLatch ran = new CountDownLatch(1);
             AtomicInteger takenBy = new AtomicInteger(-1);
             AtomicInteger counted = new AtomicInteger(-1);
-            AtomicInteger next = new AtomicInteger(-1);
-            lanes.executeOnLane(0, lane -> {
+            AtomicInteger nextRanOn = new AtomicInteger(-1);
+            lanes.executeOnLane(blocked.get(), lane -> {
                 takenBy.set(lane);
                 counted.set(lanes.outstandingTurns());
-                next.set(lanes.continueOnLane(lane, ignored -> ran.countDown()));
+                lanes.continueOnLane(lane, next -> {
+                    nextRanOn.set(next);
+                    ran.countDown();
+                });
             });
             assertTrue(ran.await(10, TimeUnit.SECONDS));
-            assertNotEquals(0, takenBy.get());
+            assertEquals(1 - blocked.get(), takenBy.get());
             assertEquals(2, counted.get(), "the blocker and the taken turn");
-            assertEquals(takenBy.get(), next.get());
+            assertEquals(takenBy.get(), nextRanOn.get());
         } finally {
             release.countDown();
             close(lanes);
