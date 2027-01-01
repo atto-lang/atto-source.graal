@@ -17061,6 +17061,18 @@ public final class TypeChecker {
     }
 
     /** One proven sized operand is enough: both sides have the same type. */
+    /** The plain synchronous function that `module.name(...)` calls, or null. */
+    private Ast.FunctionDecl importedModuleTarget(Ast.CallExpr call, Env env) {
+        if (call.origin() != Ast.CallOrigin.DIRECT || call.typeArgumentsPresent()
+                || !(call.callee() instanceof Ast.MemberExpr member)
+                || !(member.receiver() instanceof Ast.NameExpr module)
+                || env.lookup(module.name()) != null || !modules.containsKey(module.name())) return null;
+        Ast.FunctionDecl target = findQualifiedFunction(
+                module.name() + "." + member.member(), call.arguments().size());
+        return target == null || !target.genericParameters().isEmpty() || target.async()
+                || target.generator() || target.trapped() ? null : target;
+    }
+
     private String strictNumericSource(Ast.Expr expr, Env env) {
         if (expr instanceof Ast.CallExpr call && extensionCalls.containsKey(call)) expr = extensionCalls.get(call);
         if (closedAotNominals && expr instanceof Ast.RuntimeCallExpr transfer
@@ -17089,6 +17101,11 @@ public final class TypeChecker {
         }
         Ast.TypeRef declared = strictSourceRef(expr, env);
         if (declared != null) return strictNumericName(declared);
+        if (closedAotNominals && expr instanceof Ast.CallExpr call) {
+            // `policy.status(target)`: the imported function declares its result width.
+            Ast.FunctionDecl target = importedModuleTarget(call, env);
+            if (target != null && target.returnType() != null) return strictNumericName(target.returnType());
+        }
         if (expr instanceof Ast.UnaryExpr unary
                 && Set.of("+", "-", "~").contains(unary.operator())) {
             return strictNumericSource(unary.operand(), env);

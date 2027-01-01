@@ -1181,6 +1181,8 @@ public final class HttpReceiveAotCompiler {
             return expr(scalarKind(generated.returnKind()), code);
         }
         String scalar(Ast.Expr e, Kind expected, int depth) {
+            if (expected == Kind.TEXT && e instanceof Ast.RuntimeCallExpr loan && loan.operation().equals("borrow")
+                    && loan.arguments().size() == 1) e = loan.arguments().getFirst();
             Expr value = expression(e, depth + 1);
             require(value, expected);
             if (!value.after.isEmpty()) throw unsupported("effectful scalar operand");

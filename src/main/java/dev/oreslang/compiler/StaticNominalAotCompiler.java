@@ -768,6 +768,8 @@ public final class StaticNominalAotCompiler {
     private Type parameterType(Module module, Ast.Param parameter) {
         Ast.TypeRef ref = parameter.type();
         Type type = type(module, ref.isBorrow() ? ref.borrowedTarget() : ref);
+        // Text is immutable, so a read-only loan of it is the text itself.
+        if (ref.isBorrow() && type == TEXT && !ref.mutableBorrow() && !parameter.consuming()) return type;
         if (ref.isBorrow() && ((!type.reference() && type.kind != Kind.SHARED) || parameter.consuming()
                 || type.kind == Kind.SHARED && ref.mutableBorrow()))
             throw unsupported("unsupported borrowed formal");
@@ -1124,7 +1126,7 @@ public final class StaticNominalAotCompiler {
                 }
                 if (op.operation().equals("borrow")) {
                     Value value = expression(op.arguments().getFirst(), false, depth + 1);
-                    if (value.type.kind == Kind.SHARED) return value;
+                    if (value.type.kind == Kind.SHARED || value.type == TEXT) return value;
                     if (!value.type.reference() || value.mode != ValueMode.BORROW) throw unsupported("borrow requires a live reference");
                     return value;
                 }
