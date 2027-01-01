@@ -83,19 +83,23 @@ jobs:
           expect_guest_failure alloc_foundations_negative_secure_wipe 'alloc/secure: guaranteed zeroization requires backend support'
           expect_guest_failure alloc_foundations_negative_stats_budget 'alloc/stats: live byte budget outside'
       # `int a` and `a: int` must both work in fnc, routine and mtd.
-      - name: Fetch the shared parameter order programs
+      # A method outside its class writes a field only if its receiver allows it.
+      - name: Fetch the shared parameter order and receiver programs
         run: |
           set -euo pipefail
           git init -q "$RUNNER_TEMP/conformance"
           git -C "$RUNNER_TEMP/conformance" -c credential.helper= fetch -q --depth=1 --filter=blob:none \
-            https://github.com/atto-lang/atto-platform-conformance.git b35cf247913520634e1bf8bf2be173e3f9ff0f34
-          git -C "$RUNNER_TEMP/conformance" sparse-checkout set bin fixtures/parameter-order-v1
+            https://github.com/atto-lang/atto-platform-conformance.git d48261082e95f1ca21c3a60913ea5e42bb24fe8f
+          git -C "$RUNNER_TEMP/conformance" sparse-checkout set bin fixtures/parameter-order-v1 fixtures/field-receivers-v1
           git -C "$RUNNER_TEMP/conformance" checkout -q --detach FETCH_HEAD
-      - name: Run the twelve shared parameter order programs
+      - name: Run the shared parameter order and receiver programs
         run: |
-          node "$RUNNER_TEMP/conformance/bin/std-async-composition-v1.mjs" --backend java --suite parameter-order-v1 -- \
-            java --enable-native-access=ALL-UNNAMED -Dpolyglot.engine.WarnInterpreterOnly=false \
-            -cp "$PWD/target/classes:$(cat target/shared-stdlib-classpath)" dev.oreslang.launcher.OresMain
+          set -euo pipefail
+          for suite in parameter-order-v1 field-receivers-v1; do
+            node "$RUNNER_TEMP/conformance/bin/std-async-composition-v1.mjs" --backend java --suite "$suite" -- \
+              java --enable-native-access=ALL-UNNAMED -Dpolyglot.engine.WarnInterpreterOnly=false \
+              -cp "$PWD/target/classes:$(cat target/shared-stdlib-classpath)" dev.oreslang.launcher.OresMain
+          done
       - name: Prepare corpora and the solver that the full suite needs
         run: |
           set -euo pipefail
