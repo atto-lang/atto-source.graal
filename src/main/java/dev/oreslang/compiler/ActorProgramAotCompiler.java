@@ -102,12 +102,13 @@ public final class ActorProgramAotCompiler {
                     public static List<CompiledActorGuest.ActorDescriptor> actors() {
                         return List.of(%s);
                     }
-                    public static long start(CompiledActorGuest host) {
-                        %s
+                    public static CompiledFrame start(CompiledActorGuest host) {
+                        return %s;
                     }
                 %s}
                 """;
-        String start = result == VOID ? call + "; return 0;" : "return " + call + ";", members = link.members();
+        String start = main.suspends() ? call : result == VOID ? "CompiledFrame.of(() -> { " + call + "; return null; })"
+                : "CompiledFrame.of(() -> " + call + ")", members = link.members();
         String name = "ActorProgram_" + NamespaceArtifactIdentity.sourceDigest(template + descriptors + start + members);
         sources.put(PACKAGE + "." + name, template.formatted(PACKAGE, name, name, name,
                 String.join(",\n                ", descriptors), start, members));
@@ -191,6 +192,7 @@ public final class ActorProgramAotCompiler {
         var link = new StaticNominalAotCompiler.ActorLink(graph, actor.module, source, this::demand);
         String message = boxed(actor.spawned.message());
         String receive = link.call(receive(source), "mail");
+        if (receive(source).suspends()) receive = "host.receive(" + receive + ")";
         Ast.MethodDecl init = init(source);
         List<String> starts = new ArrayList<>();
         for (Type type : actor.spawned.arguments())

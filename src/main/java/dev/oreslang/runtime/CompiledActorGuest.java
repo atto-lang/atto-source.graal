@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /** Runs a directly compiled program with ordinary actors. It has no parser, syntax tree or interpreter. */
 public final class CompiledActorGuest {
@@ -18,7 +19,7 @@ public final class CompiledActorGuest {
         ActorRuntime.ActorCodeExecutor install(SharedCodeImageStore store, CompiledActorGuest host);
     }
     @FunctionalInterface
-    public interface Main { long start(CompiledActorGuest host) throws Exception; }
+    public interface Main { CompiledFrame start(CompiledActorGuest host) throws Exception; }
 
     public record ActorDescriptor(String name, ActorRuntime.ActorKind kind, Installer installer) {
         public ActorDescriptor {
@@ -36,13 +37,15 @@ public final class CompiledActorGuest {
     }
 
     private final ActorRuntime runtime;
+    private final OresTimers timers;
     private final PrintStream stdout, stderr;
     private final Map<String, Registration> actors = new LinkedHashMap<>();
-    private volatile boolean actorEnded;
+    private volatile boolean actorEnded, programEnded;
 
-    private CompiledActorGuest(ActorRuntime runtime, SharedCodeImageStore images, List<ActorDescriptor> descriptors,
-                               PrintStream stdout, PrintStream stderr) {
+    private CompiledActorGuest(ActorRuntime runtime, OresTimers timers, SharedCodeImageStore images,
+                               List<ActorDescriptor> descriptors, PrintStream stdout, PrintStream stderr) {
         this.runtime = runtime;
+        this.timers = timers;
         this.stdout = stdout;
         this.stderr = stderr;
         for (ActorDescriptor descriptor : descriptors) {
@@ -69,19 +72,23 @@ public final class CompiledActorGuest {
                 Set.of(IsolatePolicy.Capability.STDOUT, IsolatePolicy.Capability.ACTOR_SPAWN,
                         IsolatePolicy.Capability.SHARED_MEMORY),
                 512L * 1024 * 1024, 8192, Duration.ofMinutes(10), false);
-        try (SharedCodeImageStore images = new SharedCodeImageStore(); OresVM vm = OresVM.create(Runnable::run)) {
+        try (SharedCodeImageStore images = new SharedCodeImageStore(); OresVM vm = OresVM.create(Runnable::run);
+             OresTimers timers = new OresTimers(vm.nioReadiness())) {
             ActorRuntime runtime = vm.createActorRuntime(policy, ActorRuntime.DispatcherConfig.defaults(),
                     ActorRuntime.TurnExecutor.direct());
-            CompiledActorGuest host = new CompiledActorGuest(runtime, images, descriptors, stdout, stderr);
+            CompiledActorGuest host = new CompiledActorGuest(runtime, timers, images, descriptors, stdout, stderr);
             long status;
             try {
-                status = vm.rootScheduler().start((OresScheduler.Task<Long>) resume -> OresScheduler.done(main.start(host))).get();
+                Object result = vm.rootScheduler().start(new CompiledFrame.Driver(runtime, main.start(host))).get();
+                status = result == null ? 0 : (long) result;
             } catch (java.util.concurrent.ExecutionException failure) {
+                host.programEnded = true;
                 stderr.println("main failed: " + text(OresFuture.unwrap(failure)));
                 return 1;
             }
             // Messages that were sent before main returned are still handled.
             runtime.drainLinkedExit();
+            host.programEnded = true;
             if (stdout.checkError()) return 1;
             // As in native programs: an actor that could not be restarted makes the program fail.
             return host.actorEnded && status == 0 ? 2 : Math.toIntExact(status);
@@ -97,6 +104,21 @@ public final class CompiledActorGuest {
         return runtime.spawnProgramActor(actor.kind(), actor.code(), name, List.of(arguments), Map.of());
     }
 
+    /** Runs a receive that can wait. Until it ends, a serial actor takes no other message. */
+    public void receive(CompiledFrame receive) {
+        var result = runtime.startActorReceiveTask(new CompiledFrame.Driver(runtime, receive));
+        runtime.ownCurrentActorFuture(result);
+        runtime.suspendCurrentUserMailboxUntil(result);
+    }
+
+    public OresScheduler.Step<Object> sleep(long millis) {
+        if (millis < 0 || millis > 86_400_000L) throw new IllegalArgumentException("sleep milliseconds must be 0..86400000");
+        return OresScheduler.sleepNanos(timers, TimeUnit.MILLISECONDS.toNanos(millis));
+    }
+
+    /** {@code stop! actor}: it handles what it has received, and then ends. */
+    public void stop(ActorRuntime.ActorRef<Object> actor) { runtime.gracefulStop(actor); }
+
     /** One whole line, in the order of the calls. A reader that is slow slows its writers down. */
     public void println(String text) {
         synchronized (stdout) {
@@ -106,6 +128,8 @@ public final class CompiledActorGuest {
     }
 
     public void reportFailure(String actor, Throwable failure, boolean restarts) {
+        // The end of the program stops what still waits; that is no failure of an actor.
+        if (programEnded) return;
         if (!restarts) actorEnded = true;
         synchronized (stderr) {
             stderr.print("actor " + actor + (restarts ? " restarted" : " ended") + " after a failure: " + text(failure) + "\n");
