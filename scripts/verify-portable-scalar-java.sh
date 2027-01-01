@@ -37,7 +37,7 @@ while IFS='|' read -r source expected blob extra || [[ -n "$source" ]]; do
   [[ "$(git rev-parse "HEAD:$source")" == "$blob" ]] || die "reviewed Git blob mismatch"
   [[ "$(git hash-object -- "$source")" == "$blob" ]] || die "fixture bytes changed"
   launcher=(env -u _JAVA_OPTIONS -u JAVA_TOOL_OPTIONS -u JDK_JAVA_OPTIONS \
-    "$java" --enable-native-access=ALL-UNNAMED \
+    "$java" --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED \
     -Dpolyglot.engine.WarnInterpreterOnly=false \
     "-Dores.thread.native.path=$PWD/$native" -cp "$classpath" \
     dev.oreslang.launcher.OresMain --mode=aot)
