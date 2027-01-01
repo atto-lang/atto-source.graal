@@ -3517,9 +3517,9 @@ public final class Parser {
      * allocation primitive. Actor construction/spawn must still be lowered by
      * the runtime before source programs may instantiate actor classes.
      */
-    private record ActorPrefix(Ast.ActorTransport transport, boolean serial, boolean unary) {
+    private record ActorPrefix(Ast.ActorTransport transport, boolean serial, boolean unary, boolean durable) {
         private static final ActorPrefix DEFAULT =
-                new ActorPrefix(Ast.ActorTransport.GENERIC, false, false);
+                new ActorPrefix(Ast.ActorTransport.GENERIC, false, false, false);
     }
 
     /**
@@ -3530,9 +3530,22 @@ public final class Parser {
     private ActorPrefix parseActorPrefix() {
         boolean serial = false;
         boolean unary = false;
+        boolean durable = false;
         Ast.ActorTransport transport = Ast.ActorTransport.GENERIC;
         boolean recognized = false;
         for (;;) {
+            if (isContextualIdentifier("persistent") || isContextualIdentifier("durable")) {
+                Token modifier = advance();
+                if (durable || isContextualIdentifier("persistent") || isContextualIdentifier("durable"))
+                    throw error(modifier, "E_ACTOR_PERSISTENCE_MODIFIER: an actor has at most one of 'persistent' and 'durable'");
+                if (check(CLASS) || check(INTERFACE) || check(TRAIT) || check(FNC) || check(ENUM))
+                    throw error(modifier, "E_ACTOR_PERSISTENCE_MODIFIER: '" + modifier.lexeme() + "' is only for actors");
+                if (modifier.lexeme().equals("persistent"))
+                    throw error(modifier, "persistent actors, with their own load_state and save_state, are not supported yet;"
+                            + " the runtime stores the state of a 'durable actor'");
+                durable = recognized = true;
+                continue;
+            }
             if (matchContextualIdentifier("serial")) {
                 if (serial) throw error(previous(), "duplicate serial actor modifier");
                 serial = true;
@@ -3563,7 +3576,9 @@ public final class Parser {
             throw error(peek(), "serial/http/tcp/websocket modifiers require an actor declaration");
         if (unary && transport != Ast.ActorTransport.HTTP)
             throw error(peek(), "unary actor modifier requires HTTP transport in this profile");
-        return new ActorPrefix(transport, serial, unary);
+        if (durable && transport != Ast.ActorTransport.GENERIC)
+            throw error(peek(), "a durable actor cannot have a transport: its messages are stored before they run");
+        return new ActorPrefix(transport, serial, unary, durable);
     }
 
     private Ast.Decl parseDefinedActorClass(
@@ -3952,7 +3967,10 @@ public final class Parser {
         if (isAbstract && (prefix.transport() != Ast.ActorTransport.GENERIC || prefix.serial())) {
             throw error(previous(), "abstract actor parents cannot declare transport/concurrency policy");
         }
+        if (isAbstract && prefix.durable()) throw error(previous(), "a durable actor cannot be abstract");
         List<Ast.TypeRef> interfaces = match(IMPLEMENTS, IMPL) ? parseTypeRefList() : List.of();
+        if (prefix.durable() && interfaces.stream().anyMatch(type -> type.name().equals("EventSourced")))
+            throw error(previous(), "an event-sourced actor is compiled on its own, with --event-sourced-actor-v1");
 
         // A definition must not be silently treated as a body-free nominal
         // declaration. Use the explicit, static-only declare actor grammar.
@@ -4073,6 +4091,8 @@ public final class Parser {
                     else throw error(peek(), "sealed actor state requires private 'let' or 'val' fields");
                     Ast.TypeRef type = parseTypeRef();
                     boolean scalar = dev.oreslang.runtime.SealedOwnedState.scalar(type);
+                    if (!scalar && prefix.durable())
+                        throw error(previous(), "E_NON_PERSISTABLE_STATE: the state of a durable actor holds int, bool and String fields");
                     if (!scalar && !dev.oreslang.runtime.SealedOwnedState.slotShape(type))
                         throw error(previous(), "sealed actor state requires scalar int/bool/String fields or checked owned nominal slots");
                     String fieldName = consume(IDENT, "expected sealed actor state field name").lexeme();
@@ -4106,7 +4126,7 @@ public final class Parser {
                 consume(RBRACE, "unterminated sealed actor state container");
                 // Serial slots can instead be initialized by a checked,
                 // unconditional startup transfer before the actor publishes READY.
-                if (sealedStateFields.isEmpty() && !inspectMachines)
+                if (sealedStateFields.isEmpty() && !inspectMachines && !prefix.durable())
                     throw error(previous(), "sealed actor state must contain at least one field");
                 continue;
             }
@@ -4183,6 +4203,8 @@ public final class Parser {
             if (explicitFnc || explicitMethod) {
                 mods = mergeModifiers(mods, parseModifiers());
             }
+            if (prefix.durable() && check(IDENT) && java.util.Set.of("load_state", "save_state").contains(peek().lexeme()))
+                throw error(peek(), "E_DURABLE_HOOK_OVERRIDE: the runtime stores the state of a durable actor; remove " + peek().lexeme());
             validateActorMethodModifiers(mods, isAbstract);
             if (mods.isStatic && explicitMethod) {
                 throw error(previous(), "static actor functions use 'static fnc', not 'static mtd'");
@@ -4333,6 +4355,8 @@ public final class Parser {
         }
         if (declaredSealedState && !fields.isEmpty())
             throw error(previous(), "sealed actor state cannot mix ordinary actor fields");
+        if (prefix.durable() && !declaredSealedState)
+            throw error(previous(), "a durable actor needs a state block: 'state { let int count = 0; }'");
         List<Ast.MethodDecl> ownMethods = List.copyOf(methods);
         List<dev.oreslang.ast.ActorMigration> migrations = new ArrayList<>();
         for (PendingMigration pending : pendingMigrations) {
@@ -4354,7 +4378,9 @@ public final class Parser {
                 name, visibility, isAbstract, actorKind, generics, parents, interfaces, fields, null, methods,
                 new Ast.ActorConcurrency(prefix.transport(), requestConcurrency, messageConcurrency,
                         prefix.serial(), prefix.unary()),
-                sealedStateFields, List.of(), new Ast.ActorMessageContract(receives, emits, sends, initInts), migrations);
+                sealedStateFields, prefix.durable()
+                        ? List.of(new Ast.Annotation(dev.oreslang.types.TypeChecker.DURABLE, List.of())) : List.of(),
+                new Ast.ActorMessageContract(receives, emits, sends, initInts), migrations);
     }
 
     /** A migration block as written. It is checked once the actor's own fields and on_start are known. */
