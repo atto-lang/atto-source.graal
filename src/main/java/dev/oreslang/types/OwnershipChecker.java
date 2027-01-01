@@ -1478,7 +1478,7 @@ public final class OwnershipChecker {
             return;
         }
         // Moving a field out needs the whole value.
-        if (param.receives() != null && takesPartOf(body, param.name())) return;
+        if (param.receives() != null && (takesPartOf(body, param.name()) || takesMatchedPartOf(body, param.name()))) return;
         // An Array formal whose body only reads Copy elements is a shared loan.
         // Every other Array formal keeps its declared ownership.
         if (isReadOnlyArrayFormal(param, body) || isLentInvertedFormal(param, body)) {
@@ -1543,6 +1543,57 @@ public final class OwnershipChecker {
             }
         }
         return false;
+    }
+
+    /** Whether {@code body} gives away a name that a pattern reads out of a field of {@code name}. */
+    private static boolean takesMatchedPartOf(List<Ast.Stmt> body, String name) {
+        Set<String> parts = new HashSet<>();
+        namesReadOutOf(body, name, parts);
+        return parts.stream().anyMatch(part -> consumesName(body, part) || throwsName(body, part));
+    }
+
+    private static void namesReadOutOf(Object node, String name, Set<String> parts) {
+        if (node instanceof Ast.MatchStmt matched && matched.subject() instanceof Ast.MemberExpr field && rootedAt(field, name)) {
+            matched.arms().forEach(arm -> boundNames(arm.pattern(), parts));
+        } else if (node instanceof Ast.MatchExpr matched && matched.subject() instanceof Ast.MemberExpr field && rootedAt(field, name)) {
+            matched.arms().forEach(arm -> boundNames(arm.pattern(), parts));
+        } else if (node instanceof Ast.PatternTestExpr test && test.value() instanceof Ast.MemberExpr field && rootedAt(field, name)) {
+            boundNames(test.pattern(), parts);
+        }
+        eachChild(node, child -> namesReadOutOf(child, name, parts));
+    }
+
+    private static void boundNames(Ast.Pattern pattern, Set<String> names) {
+        if (pattern instanceof Ast.BindingPattern binding) names.add(binding.name());
+        else if (pattern instanceof Ast.TypePattern typed && typed.binding() != null) names.add(typed.binding());
+        else if (pattern instanceof Ast.StructuralPattern shape && shape.binding() != null) names.add(shape.binding());
+        else if (pattern instanceof Ast.ConstructorPattern constructor) constructor.arguments().forEach(each -> boundNames(each, names));
+        else if (pattern instanceof Ast.TuplePattern tuple) tuple.elements().forEach(each -> boundNames(each, names));
+        else if (pattern instanceof Ast.RecordPattern record) record.fields().forEach(each -> boundNames(each.value(), names));
+    }
+
+    private static boolean throwsName(Object node, String name) {
+        if (node instanceof Ast.RuntimeCallExpr runtime && Set.of("throw", "raise", "panic").contains(runtime.operation())
+                && runtime.arguments().stream().anyMatch(argument -> isName(argument, name))) return true;
+        boolean[] found = {false};
+        eachChild(node, child -> found[0] = found[0] || throwsName(child, name));
+        return found[0];
+    }
+
+    private static void eachChild(Object node, java.util.function.Consumer<Object> visit) {
+        if (node instanceof java.util.Collection<?> items) {
+            items.forEach(visit);
+        } else if (node instanceof Record) {
+            for (java.lang.reflect.RecordComponent component : node.getClass().getRecordComponents()) {
+                Class<?> type = component.getType();
+                if (type.isPrimitive() || type == String.class || type.isEnum()) continue;
+                try {
+                    visit.accept(component.getAccessor().invoke(node));
+                } catch (ReflectiveOperationException failure) {
+                    throw new IllegalStateException(failure);
+                }
+            }
+        }
     }
 
     /** The same parameter as a read-only loan. It keeps its mark, so a call may still write `take!`. */
@@ -2897,7 +2948,7 @@ public final class OwnershipChecker {
                     armScope.define(typed.binding(), view);
                 } else {
                     definePatternAliases(arm.pattern(), subject.type, source, armScope);
-                    keepInPlace(matched.subject(), armScope);
+                    keepInPlace(matched.subject(), scope, armScope);
                 }
                 Map<VarState, StateSnapshot> afterGuard = nextArm;
                 if (arm.guard() != null) {
@@ -4596,7 +4647,7 @@ public final class OwnershipChecker {
                 Map<VarState, StateSnapshot> afterGuard = nextArm;
                 try {
                     definePatternAliases(arm.pattern(), subject.type, source, armScope);
-                    keepInPlace(match.subject(), armScope);
+                    keepInPlace(match.subject(), scope, armScope);
                     if (arm.guard() != null) {
                         checkExpr(arm.guard(), armScope, false);
                         afterGuard = stateSnapshot(scope);
@@ -9743,6 +9794,17 @@ public final class OwnershipChecker {
                 continue;
             }
 
+            // What this function keeps, or reads in place, cannot move into a lambda
+            // inside. One that is only lent for a call can read it there.
+            if (onlyLent && !capture.write && ownershipRoot(source).keptBy != null
+                    && source.kind == ValueKind.MOVE_ONLY && !containsBorrowType(source.type)) {
+                VarState loan = new VarState(loanType(source.type, false), false, ValueKind.IMM_BORROW, Origin.CAPTURE);
+                loan.debugName = capture.name;
+                loan.borrowSource = source;
+                closure.define(capture.name, loan);
+                continue;
+            }
+
             // A lambda that is lent for one call may read what this function was
             // lent: that loan outlives the call, and nothing can move its owner.
             if (onlyLent && !capture.write && source.kind == ValueKind.IMM_BORROW
@@ -10334,7 +10396,7 @@ public final class OwnershipChecker {
                     : test.value() instanceof Ast.CaptureExpr capture ? source.lookup(capture.name()) : null;
             Ast.TypeRef type = original == null ? Ast.TypeRef.inferred() : original.type;
             definePatternAliases(test.pattern(), type, original, destination);
-            keepInPlace(test.value(), destination);
+            keepInPlace(test.value(), source, destination);
             return;
         }
         if (condition instanceof Ast.BinaryExpr binary && binary.operator().equals("&&")) {
@@ -10343,12 +10405,41 @@ public final class OwnershipChecker {
         }
     }
 
-    /** Names that a pattern reads out of a field or an element: the value stays there, so it has an owner already. */
-    private static void keepInPlace(Ast.Expr subject, Scope names) {
+    /**
+     * Names that a pattern reads out of a field or an element. The value stays
+     * there, so the body may not give it away. If this function owns everything
+     * around the field it may, and then the whole owner is used up.
+     */
+    private void keepInPlace(Ast.Expr subject, Scope scope, Scope names) {
         if (!(subject instanceof Ast.MemberExpr) && !(subject instanceof Ast.IndexExpr)) return;
+        List<VarState> parts = new ArrayList<>();
         for (VarState name : names.locals.values()) {
-            if (name.aliasSource == null && name.kind == ValueKind.MOVE_ONLY && name.keptBy == null) {
-                name.keptBy = "the field or element that it was read from still holds it";
+            if (name.aliasSource == null && name.kind == ValueKind.MOVE_ONLY && name.keptBy == null && name.partOf == null) {
+                parts.add(name);
+            }
+        }
+        if (parts.isEmpty()) return;
+        Ast.Expr place = subject;
+        boolean owned = true;
+        while (owned && place instanceof Ast.MemberExpr member) {
+            place = member.receiver();
+            Ast.TypeRef holder = syntacticType(place, scope);
+            // Shared<T> and other handles are copies: someone else can reach the value as well.
+            owned = holder != null && !holder.inferArguments() && !holder.isBorrow() && kindOfType(holder) == ValueKind.MOVE_ONLY
+                    && !holder.name().equals("Shared");
+        }
+        VarState owner = owned && place instanceof Ast.NameExpr named ? scope.lookup(named.name()) : null;
+        if (owner != null) owner = ownershipRoot(owner);
+        // A new object that no name holds has no other owner.
+        boolean fresh = owned && (place instanceof Ast.CallExpr || place instanceof Ast.AwaitExpr);
+        if (fresh) return;
+        boolean usable = owner != null && owner.kind == ValueKind.MOVE_ONLY && owner.keptBy == null && !owner.type.isBorrow();
+        for (VarState part : parts) {
+            if (usable) {
+                part.partOf = owner;
+                part.siblings = parts;
+            } else {
+                part.keptBy = "the field or element that it was read from still holds it";
             }
         }
     }
@@ -11628,6 +11719,9 @@ public final class OwnershipChecker {
     private void requireUsable(VarState state, String name, boolean write) {
         VarState root = ownershipRoot(state);
         if (root.moved) throw error(E_MOVED, "use of moved value '" + name + "'");
+        if (root.partOf != null && ownershipRoot(root.partOf).moved && root.siblings.stream().noneMatch(part -> part.moved)) {
+            throw error(E_MOVED, "use of moved value '" + name + "', which was part of '" + root.partOf.debugName + "'");
+        }
         // A live &mut view can access the object through that view, not
         // through its original owner. An incoming &mut parameter *is* its own
         // root, and forwarding it into another call must freeze that root.
@@ -11651,6 +11745,10 @@ public final class OwnershipChecker {
         requireUsable(root, name, false);
         if (root.keptBy != null && root.kind == ValueKind.MOVE_ONLY) {
             throw error(E_BORROW, "cannot give away '" + name + "': " + root.keptBy);
+        }
+        // Taking one part uses up its owner; the other parts of the same pattern can still be taken.
+        if (root.partOf != null && root.siblings.stream().noneMatch(part -> part.moved)) {
+            move(root.partOf, root.partOf.debugName);
         }
         if (root.immutableBorrows > 0 || root.mutableBorrowed) {
             throw error(E_BORROW, "cannot move '" + name + "' while it is borrowed");
@@ -13593,6 +13691,9 @@ public final class OwnershipChecker {
         private boolean readOnlyParameter;
         /** Why the body may use this object but not give it away, or null if it may. */
         private String keptBy;
+        /** The owned object that a pattern read this name out of, and every name that the pattern read. */
+        private VarState partOf;
+        private List<VarState> siblings = List.of();
         private boolean taskResultTaken;
         private boolean taskResultReceipt;
         private boolean linePlan, lineStdin;
