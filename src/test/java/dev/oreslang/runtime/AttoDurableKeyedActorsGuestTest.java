@@ -638,6 +638,30 @@ final class AttoDurableKeyedActorsGuestTest {
         run(DURABLE.replace("durable actor", "durable serial actor"), null, "k", 6, 21, 6);
     }
 
+    /** Its messages are stored all the same. .NET stores the same bytes for it. */
+    @Test void aDurableActorMayHaveNoFields() throws Exception {
+        String echo = """
+                define durable actor Counter as
+                  state { }
+
+                  receive(ActorMail<int> mail): void { self.send(mail.value); return; }
+                end
+                pub routine main(): void { return; }
+                """;
+        try (Host h = new Host(echo, 8)) {
+            h.tell("x", "m1", 5L);
+            h.awaitOut("x", "m1/0=5");
+        }
+        open.clear();
+        assertTrue(storedState().endsWith("/1/4154544F4153303100000000"), storedState());
+        try (Host h = new Host(echo, 8)) {
+            h.tell("x", "m1", 5L);
+            h.tell("x", "m2", 6L);
+            h.awaitOut("x", "m2/0=6");
+        }
+        open.clear();
+    }
+
     @Test void aDurableActorDoesNotRunInMemoryOnly() throws Exception {
         List<Context> contexts = new ArrayList<>();
         try {

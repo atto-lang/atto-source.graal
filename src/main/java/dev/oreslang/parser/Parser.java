@@ -4195,7 +4195,7 @@ public final class Parser {
                 consume(RBRACE, "unterminated sealed actor state container");
                 // Serial slots can instead be initialized by a checked,
                 // unconditional startup transfer before the actor publishes READY.
-                if (sealedStateFields.isEmpty() && !inspectMachines)
+                if (sealedStateFields.isEmpty() && !inspectMachines && !prefix.durable())
                     throw error(previous(), "sealed actor state must contain at least one field");
                 continue;
             }

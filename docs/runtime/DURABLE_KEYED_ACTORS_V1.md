@@ -25,7 +25,7 @@ end
 - `spawn Counter()` does not compile. The host starts one actor per key, with this table.
 - Any other host API that starts actors refuses it, and a running actor without
   storage cannot be upgraded to a durable version (`E_PERSISTENCE_IO`).
-- It needs a `state` block with at least one field. Its fields are `int`, `bool`
+- It needs a `state` block, which may be empty. Its fields are `int`, `bool`
   or `String` (`E_NON_PERSISTABLE_STATE`).
 - It may not declare `load_state` or `save_state` (`E_DURABLE_HOOK_OVERRIDE`), and
   `persistent`, for actors that do, is not supported yet.
