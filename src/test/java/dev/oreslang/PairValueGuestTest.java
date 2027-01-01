@@ -300,4 +300,20 @@ final class PairValueGuestTest {
     @Test void aPairPrintsItsKeyAndValue() throws Exception {
         assertEquals("Pair(x, 5)\n1", run(main("const x := 5; stdio.println(x); return 1;")));
     }
+
+    @Test void aNamedFieldCanStoreAPair() throws Exception {
+        assertEquals("42", run(main("val r = { item = age := 40, n: two := 2 }; return r.item.value + r.n.value;")));
+        refused(main("val r = { item = a := b := 2 }; return 1;"), "E_PAIR_CHAIN");
+        String polls = """
+                pub define enum Poll { Ready { item: Pair<int> }, Pending }
+                pub fnc poll(int n): Poll { if (n > 0) { return Poll.Ready { item: count := n }; } return Poll.Pending; }
+                """;
+        assertEquals("42", run("""
+                import * as lib from "./rows.atto";
+                fnc total(lib.Poll p): int { return match p over on Ready { item } -> item.value, on Pending -> 0 end; }
+                fnc answer(): int {
+                  val a = lib.poll(38); val b = lib.poll(0); val c = lib.Poll.Ready { item: two := 4 };
+                  return total(a) + total(b) + total(c);
+                }""", polls));
+    }
 }
