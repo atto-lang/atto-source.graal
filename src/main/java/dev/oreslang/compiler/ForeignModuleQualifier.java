@@ -330,6 +330,10 @@ final class ForeignModuleQualifier {
     /** Enum case payload types are qualified like any other declared type. */
     private Ast.EnumDecl rewriteEnumDecl(Ast.EnumDecl node, Set<String> scope) {
         List<Ast.EnumCase> cases = new ArrayList<>(node.cases().size());
+        if (!node.genericParameters().isEmpty()) {
+            scope = new java.util.HashSet<>(scope);
+            for (Ast.EnumParameter parameter : node.genericParameters()) scope.add(parameter.name());
+        }
         boolean changed = false;
         for (Ast.EnumCase enumCase : node.cases()) {
             Ast.TypeRef payload = enumCase.payload() == null ? null : qualifyType(enumCase.payload(), scope);
@@ -337,7 +341,7 @@ final class ForeignModuleQualifier {
             cases.add(payload == enumCase.payload() ? enumCase
                     : new Ast.EnumCase(enumCase.name(), payload, enumCase.tag()));
         }
-        return changed ? new Ast.EnumDecl(node.name(), cases) : node;
+        return changed ? new Ast.EnumDecl(node.name(), node.genericParameters(), cases) : node;
     }
 
     private Ast.TypeAliasDecl rewriteTypeAliasDecl(Ast.TypeAliasDecl node, Set<String> outer) {

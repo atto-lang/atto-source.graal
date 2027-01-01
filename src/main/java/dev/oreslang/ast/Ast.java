@@ -565,15 +565,19 @@ public final class Ast {
 
     /**
      * A source generic name, its optional compile-time default type and its
-     * optional bound. {@code Sendable} is the only bound: a compiler witness
-     * checked at every call, never a guest interface.
+     * optional bound. {@code Sendable} and {@code Eq} are the only bounds: compiler
+     * witnesses checked at every call, never guest interfaces.
      */
     public record GenericParameter(String name, TypeRef defaultType, String bound) {
         public static final String SENDABLE = "Sendable";
+        public static final String EQ = "Eq";
 
         public GenericParameter(String name, TypeRef defaultType) { this(name, defaultType, null); }
 
         public boolean sendable() { return SENDABLE.equals(bound); }
+
+        /** A call gives this parameter a type whose values {@code eq} can compare. */
+        public boolean equatable() { return EQ.equals(bound); }
 
         /** The names a body may treat as task-safe. */
         public static java.util.Set<String> sendableNames(List<GenericParameter> specs) {
@@ -582,9 +586,9 @@ public final class Ast {
         }
 
         public GenericParameter {
-            if (bound != null && !bound.equals(SENDABLE)) {
+            if (bound != null && !bound.equals(SENDABLE) && !bound.equals(EQ)) {
                 throw new IllegalArgumentException("E_GENERIC_BOUND: generic bound '" + bound
-                        + "' on '" + name + "' is not supported; the only bound is Sendable");
+                        + "' on '" + name + "' is not supported; the bounds are Sendable and Eq");
             }
             if (name == null || name.isBlank() || name.equals("_") || name.startsWith("$")) {
                 throw new IllegalArgumentException("invalid generic parameter name");
@@ -1247,9 +1251,16 @@ public final class Ast {
     public record EnumCase(String name, TypeRef payload, int tag) { }
 
     /** Closed nominal enum declaration used by compiler-owned exhaustive matching. */
-    public record EnumDecl(String name, List<EnumCase> cases) implements Decl {
-        public EnumDecl { cases = List.copyOf(cases); }
+    public record EnumDecl(String name, List<EnumParameter> genericParameters, List<EnumCase> cases) implements Decl {
+        public EnumDecl {
+            genericParameters = List.copyOf(genericParameters);
+            cases = List.copyOf(cases);
+        }
+        public EnumDecl(String name, List<EnumCase> cases) { this(name, List.of(), cases); }
     }
+
+    /** A type parameter of an enum. {@code equatable} is the bound {@code Eq}. */
+    public record EnumParameter(String name, boolean equatable) { }
 
     public record TypeAliasDecl(
             String name, Visibility visibility, List<String> genericParameters, TypeRef target) implements Decl {

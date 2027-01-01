@@ -134,6 +134,8 @@ public final class TypeChecker {
     /** Short named inference is resolved only for otherwise unbound capitalized row type names. */
     private final IdentityHashMap<Ast.BindingStmt, String> shortInferredTypeNames = new IdentityHashMap<>();
     private NominalEnumRegistry.Registry nominalEnums;
+    /** The enums whose fields a task-safety proof is looking at, so that a recursive enum ends. */
+    private final Set<Named> enumsInProof = new HashSet<>();
 
     private final IdentityHashMap<Ast.ClassDecl, String> classOwners = new IdentityHashMap<>();
     private final IdentityHashMap<Ast.InterfaceDecl, String> interfaceOwners = new IdentityHashMap<>();
@@ -1930,9 +1932,12 @@ public final class TypeChecker {
                         requireDeclaredAliasNames(alias, alias.target(), aliasGenerics);
                         resolve(alias.target(), aliasGenerics, null);
                     } else if (decl instanceof Ast.EnumDecl enumeration) {
+                        Set<String> parameters = Set.copyOf(
+                                nominalEnums.requireEnum(enumeration.name()).parameterNames());
                         for (Ast.EnumCase variant : enumeration.cases()) {
                             if (variant.payload() != null) {
-                                Type payload = resolve(variant.payload(), Set.of(), null);
+                                Type payload = resolve(variant.payload(), parameters, null);
+                                requireOwnableEnumField(payload, enumeration.name() + "." + variant.name());
                                 if (payload == Primitive.VOID) {
                                     throw new IllegalArgumentException(
                                             "enum case " + enumeration.name() + "." + variant.name()
@@ -3288,6 +3293,11 @@ public final class TypeChecker {
             // synchronous zero-argument function whose *entire* body is one
             // return of a primitive scalar expression. No user callbacks,
             // mutations, dynamic dispatch, suspension or partial-self escape.
+            // Building a variant runs nothing but its fields.
+            if (freeVariant(call.callee(), scalarInitializerArgs) != null) {
+                return call.arguments().stream()
+                        .anyMatch(value -> fieldInitializerMaySuspend(value, scalarInitializerArgs));
+            }
             return !isConstructorSafeScalarCall(call, scalarInitializerArgs);
         }
         if (expr instanceof Ast.NewExpr created) {
@@ -3318,6 +3328,7 @@ public final class TypeChecker {
             return nested.fields().stream().anyMatch(field ->
                     !(field.initializer() instanceof Ast.LiteralExpr));
         }
+        if (expr instanceof Ast.MemberExpr && freeVariant(expr, scalarInitializerArgs) != null) return false;
         if (expr instanceof Ast.MemberExpr) {
             // Evaluating a member is not merely evaluating its receiver.
             // Module exports, imported namespaces and host objects can
@@ -4306,22 +4317,225 @@ public final class TypeChecker {
                 && isPlainDataEnum(name, new java.util.HashSet<>());
     }
 
-    /** Every payload is an int, bool, String, another such enum, or a record of these. */
+    /**
+     * Every payload is an int, bool, String, another such enum, or a record of
+     * these. An enum that contains itself owns its parts, so it is not plain.
+     * A type parameter counts as plain: each type argument is checked where it is written.
+     */
     private boolean isPlainDataEnum(String name, Set<String> visited) {
+        if (nominalEnums.recursive().contains(name)) return false;
         // One visit per enum: layers of enums can name each other exponentially often.
         if (!visited.add(name)) return true;
-        for (NominalEnumRegistry.Case variant : nominalEnums.requireEnum(name).cases()) {
+        NominalEnumRegistry.EnumType enumeration = nominalEnums.requireEnum(name);
+        for (NominalEnumRegistry.Case variant : enumeration.cases()) {
             Ast.TypeRef payload = variant.payload();
             if (payload == null) continue;
             for (Ast.TypeRef part : payload.isRecordType()
                     ? payload.recordMembers().values() : List.of(payload)) {
-                if (part.isBorrow() || part.inferArguments() || !part.arguments().isEmpty()) return false;
-                if (Set.of("int", "bool", "String", "string").contains(part.name())) continue;
-                if (!nominalEnums.enums().containsKey(part.name())
-                        || !isPlainDataEnum(part.name(), visited)) return false;
+                if (!isPlainDataPart(part, enumeration.parameterNames(), visited)) return false;
             }
         }
         return true;
+    }
+
+    private boolean isPlainDataPart(Ast.TypeRef part, List<String> parameters, Set<String> visited) {
+        if (part.isBorrow() || part.inferArguments()) return false;
+        if (nominalEnums.enums().containsKey(part.name())) {
+            return isPlainDataEnum(part.name(), visited) && part.arguments().stream()
+                    .allMatch(argument -> isPlainDataPart(argument, parameters, visited));
+        }
+        return part.arguments().isEmpty() && (parameters.contains(part.name())
+                || Set.of("int", "bool", "String", "string").contains(part.name()));
+    }
+
+    /** A type of plain data: a scalar, or an enum of plain data with plain type arguments. */
+    private boolean isPlainDataType(Type type) {
+        return type == Primitive.INT || type == Primitive.BOOL || type == Primitive.STRING
+                || type instanceof StringLiteral
+                || type instanceof Named named && isPlainDataEnum(named.name())
+                        && named.arguments().stream().allMatch(this::isPlainDataType);
+    }
+
+    /** An enum owns its fields, but nothing could await, join or close one inside it. */
+    private void requireOwnableEnumField(Type type, String where) {
+        switch (type) {
+            case Named named -> {
+                if (Set.of("Future", "TaskFuture", "Generator", "Iterator", "AsyncIterator", "MutexGuard")
+                        .contains(named.name())) {
+                    throw new IllegalArgumentException("E_ENUM_FIELD: " + where + " cannot hold " + named.name()
+                            + ", which has to be awaited or closed");
+                }
+                named.arguments().forEach(argument -> requireOwnableEnumField(argument, where));
+            }
+            case ListType list -> requireOwnableEnumField(list.element(), where);
+            case Tuple tuple -> tuple.elements().forEach(each -> requireOwnableEnumField(each, where));
+            case Record record -> record.members().values().forEach(each -> requireOwnableEnumField(each, where));
+            default -> { }
+        }
+    }
+
+    /** What a variant carries in the matched enum, such as {@code Poll<int>}; null for a variant without fields. */
+    private Type variantPayload(NominalEnumRegistry.Case variant, Named of) {
+        if (variant.payload() == null) return null;
+        List<String> parameters = nominalEnums.requireEnum(variant.owner()).parameterNames();
+        Map<String, Type> bound = new HashMap<>();
+        for (int i = 0; i < parameters.size(); i++) {
+            bound.put(parameters.get(i), i < of.arguments().size() ? of.arguments().get(i) : Unknown.INSTANCE);
+        }
+        return substituteGenerics(resolve(variant.payload(), Set.copyOf(parameters), null), bound);
+    }
+
+    /**
+     * The type of {@code Poll<int>.Ready { value: 1 }}. Written type arguments come
+     * first and the fields give the rest. One that neither gives stays unknown, and
+     * the place that takes the value has to know it.
+     */
+    private Type variantType(
+            NominalEnumRegistry.Case variant, Ast.CallExpr call, Env env, Set<String> generics, Type self) {
+        rejectUnimportedTypeDependency(variant.owner());
+        List<String> parameters = nominalEnums.requireEnum(variant.owner()).parameterNames();
+        Map<String, Type> bound = new HashMap<>();
+        if (call != null && call.typeArgumentsPresent()) {
+            if (parameters.isEmpty()) {
+                throw new IllegalArgumentException("enum " + variant.owner() + " does not take type arguments");
+            }
+            GenericCallArguments.bind(parameters, call.typeArguments(), "enum " + variant.owner())
+                    .explicitTypes().forEach((name, type) -> bound.put(name, resolve(type, generics, self)));
+        }
+        List<Ast.Expr> arguments = call == null ? List.of() : call.arguments();
+        if (arguments.stream().anyMatch(argument -> argument instanceof Ast.SpreadExpr)) {
+            throw new IllegalArgumentException("enum constructors do not accept spread arguments");
+        }
+        if (call == null && variant.payload() != null) {
+            throw new IllegalArgumentException(
+                    "enum case " + variant.qualifiedName() + " requires a payload argument");
+        }
+        int expected = variant.payload() == null ? 0 : 1;
+        if (arguments.size() != expected) {
+            throw new IllegalArgumentException("enum constructor " + variant.qualifiedName()
+                    + " expects " + expected + " argument(s)");
+        }
+        if (expected == 1) {
+            String label = "payload for " + variant.qualifiedName();
+            Type pattern = resolve(variant.payload(), Set.copyOf(parameters), null);
+            Type actual = typeOf(arguments.getFirst(), env, generics, self);
+            if (!parameters.isEmpty()) {
+                Set<String> written = Set.copyOf(bound.keySet());
+                if (pattern instanceof Record fields && actual instanceof Record given) {
+                    fields.members().forEach((name, type) -> {
+                        Type value = given.members().get(name);
+                        if (value != null) inferGenericBindings(
+                                type, widenLiteralForInference(value), bound, written, label);
+                    });
+                } else {
+                    inferGenericBindings(pattern, widenLiteralForInference(actual), bound, written, label);
+                }
+                parameters.forEach(name -> bound.putIfAbsent(name, Unknown.INSTANCE));
+                pattern = substituteGenerics(pattern, bound);
+            }
+            if (pattern instanceof Record fields && actual instanceof Record given) {
+                for (String name : given.members().keySet()) {
+                    if (!fields.members().containsKey(name)) {
+                        throw new IllegalArgumentException(variant.qualifiedName() + " has no field '" + name + "'");
+                    }
+                }
+                fields.members().forEach((name, type) -> {
+                    Type value = given.members().get(name);
+                    if (value == null) {
+                        throw new IllegalArgumentException(variant.qualifiedName() + " needs its field '" + name + "'");
+                    }
+                    requireAssignable(value, type, "field '" + name + "' of " + variant.qualifiedName());
+                });
+            } else {
+                requireAssignable(actual, pattern, label);
+            }
+        }
+        return enumType(variant.owner(), parameters.stream()
+                .map(name -> bound.getOrDefault(name, Unknown.INSTANCE)).toList());
+    }
+
+    /** The variant that an expression names, unless a local binding has the first name of it. */
+    private NominalEnumRegistry.Case freeVariant(Ast.Expr expression, Env env) {
+        NominalEnumRegistry.Case variant = nominalEnums == null ? null : nominalEnums.caseOrNull(expression);
+        return variant != null && env.lookup(NominalEnumRegistry.rootName(expression)) == null ? variant : null;
+    }
+
+    /** An enum with checked type arguments. */
+    private Named enumType(String name, List<Type> arguments) {
+        List<Ast.EnumParameter> parameters = nominalEnums.requireEnum(name).parameters();
+        for (int i = 0; i < arguments.size(); i++) {
+            requireOwnableEnumField(arguments.get(i), name);
+            if (arguments.get(i) == Primitive.VOID) {
+                throw new IllegalArgumentException("enum " + name + " cannot carry void");
+            }
+            if (parameters.get(i).equatable() && ownsParts(arguments.get(i))) {
+                throw new IllegalArgumentException("E_GENERIC_BOUND: " + name + " compares "
+                        + parameters.get(i).name() + ", and " + arguments.get(i) + " has no equality");
+            }
+        }
+        return new Named(name, arguments);
+    }
+
+    /** An object, an array, or anything that holds one. Equality on it has no meaning yet. */
+    private boolean ownsParts(Type type) {
+        return switch (type) {
+            case ListType list -> true;
+            case Tuple tuple -> tuple.elements().stream().anyMatch(this::ownsParts);
+            case Record record -> record.members().values().stream().anyMatch(this::ownsParts);
+            case Named named when nominalEnums != null && nominalEnums.enums().containsKey(named.name()) ->
+                    ownsEnumParts(named);
+            case Named named when Set.of("Option", "Result").contains(named.name()) ->
+                    named.arguments().stream().anyMatch(this::ownsParts);
+            case Named named -> findClass(named.name()) != null
+                    && findClass(named.name()).actorKind() == Ast.ActorKind.NONE;
+            default -> false;
+        };
+    }
+
+    private boolean ownsEnumParts(Named named) {
+        return nominalEnums.recursive().contains(named.name())
+                || nominalEnums.requireEnum(named.name()).cases().stream().anyMatch(variant -> {
+                    Type payload = variantPayload(variant, named);
+                    return payload != null && ownsParts(payload);
+                });
+    }
+
+    /** A value whose enum still lacks a type argument: neither the fields nor the expected type gave it. */
+    private void requireKnownEnumArguments(Type type) {
+        switch (type) {
+            case Named named -> {
+                if (nominalEnums != null && nominalEnums.enums().containsKey(named.name())
+                        && named.arguments().contains(Unknown.INSTANCE)) {
+                    List<String> names = nominalEnums.requireEnum(named.name()).parameterNames();
+                    throw new IllegalArgumentException("nothing says what "
+                            + names.get(named.arguments().indexOf(Unknown.INSTANCE)) + " is; write "
+                            + named.name() + "<" + String.join(", ", names) + ">");
+                }
+                named.arguments().forEach(this::requireKnownEnumArguments);
+            }
+            case ListType list -> requireKnownEnumArguments(list.element());
+            case Tuple tuple -> tuple.elements().forEach(this::requireKnownEnumArguments);
+            case Record record -> record.members().values().forEach(this::requireKnownEnumArguments);
+            default -> { }
+        }
+    }
+
+    /** `on Ready as r` and `on Poll.Ready as r` name a variant, not a type. Its full name goes into the result. */
+    private Ast.Pattern variantPattern(Ast.Pattern pattern, Type subject) {
+        if (nominalEnums == null || !(subject instanceof Named named)
+                || !nominalEnums.enums().containsKey(named.name())) return pattern;
+        if (pattern instanceof Ast.ConstructorPattern constructor) {
+            NominalEnumRegistry.Case variant = nominalEnums.patternCase(constructor.constructor(), named.name());
+            return variant == null || variant.qualifiedName().equals(constructor.constructor()) ? pattern
+                    : new Ast.ConstructorPattern(variant.qualifiedName(), constructor.arguments());
+        }
+        if (pattern instanceof Ast.TypePattern typed && typed.binding() != null
+                && !typed.type().isComplement() && typed.type().arguments().isEmpty()) {
+            NominalEnumRegistry.Case variant = nominalEnums.patternCase(typed.type().name(), named.name());
+            if (variant != null && variant.payload() != null) return new Ast.ConstructorPattern(
+                    variant.qualifiedName(), List.of(new Ast.BindingPattern(typed.binding())));
+        }
+        return pattern;
     }
 
     /**
@@ -4608,6 +4822,7 @@ public final class TypeChecker {
                 throw new IllegalArgumentException(
                         "lexical telemetry span cannot be rebound or captured as a value");
             }
+            if (declaredAhead == null && !namedInference) requireKnownEnumArguments(actual);
             // A fresh record literal has no other alias, so `val` may bind it (its
             // readonly type still rejects every write); an existing readonly record
             // must not gain a writable-referent binding.
@@ -6651,48 +6866,8 @@ public final class TypeChecker {
                 requireAssignable(typeOf(call.arguments().getFirst(), env, generics, self), Primitive.STRING, "int.parse text");
                 return new Named("Result", List.of(Primitive.INT, new Named("Error", List.of())));
             }
-            if (call.callee() instanceof Ast.MemberExpr enumMember
-                    && enumMember.receiver() instanceof Ast.NameExpr enumOwner
-                    && env.lookup(enumOwner.name()) == null
-                    && nominalEnums != null) {
-                NominalEnumRegistry.Case enumCase =
-                        nominalEnums.caseOrNull(
-                                enumOwner.name() + "." + enumMember.member());
-                if (enumCase != null) {
-                    rejectUnimportedTypeDependency(enumCase.owner());
-                    if (call.typeArgumentsPresent()) {
-                        throw new IllegalArgumentException(
-                                "enum constructors do not accept type arguments");
-                    }
-                    if (call.arguments().stream()
-                            .anyMatch(argument -> argument instanceof Ast.SpreadExpr)) {
-                        throw new IllegalArgumentException(
-                                "enum constructors do not accept spread arguments");
-                    }
-                    int expected = enumCase.payload() == null ? 0 : 1;
-                    if (call.arguments().size() != expected) {
-                        throw new IllegalArgumentException(
-                                "enum constructor " + enumCase.qualifiedName()
-                                        + " expects " + expected + " argument(s)");
-                    }
-                    if (expected == 1) {
-                        Type actual = typeOf(
-                                call.arguments().getFirst(),
-                                env,
-                                generics,
-                                self);
-                        Type payload = resolve(
-                                enumCase.payload(),
-                                generics,
-                                self);
-                        requireAssignable(
-                                actual,
-                                payload,
-                                "payload for " + enumCase.qualifiedName());
-                    }
-                    return new Named(enumCase.owner(), List.of());
-                }
-            }
+            NominalEnumRegistry.Case constructed = freeVariant(call.callee(), env);
+            if (constructed != null) return variantType(constructed, call, env, generics, self);
 
             if (call.callee() instanceof Ast.NameExpr name && name.name().equals("emit")
                     && env.lookup(name.name()) == null
@@ -8806,22 +8981,9 @@ public final class TypeChecker {
             // Nullary enum variants are immutable, nominal values. A payload-bearing
             // variant remains a constructor and cannot be referenced as a constant.
             // Resolve only a free enum namespace, never a shadowing local binding.
-            if (member.receiver() instanceof Ast.NameExpr enumOwner
-                    && env.lookup(enumOwner.name()) == null
-                    && nominalEnums != null) {
-                NominalEnumRegistry.Case enumCase = nominalEnums.caseOrNull(
-                        enumOwner.name() + "." + member.member());
-                if (enumCase != null) {
-                    rejectUnimportedTypeDependency(enumCase.owner());
-                    if (enumCase.payload() != null) {
-                        throw new IllegalArgumentException(
-                                "enum case " + enumCase.qualifiedName()
-                                        + " requires a payload argument");
-                    }
-                    // A nullary case value has its enum type, so `let l = E.A; l = E.B;` is valid.
-                    return new Named(enumCase.owner(), List.of());
-                }
-            }
+            NominalEnumRegistry.Case constant = freeVariant(member, env);
+            // A nullary case value has its enum type, so `let l = E.A; l = E.B;` is valid.
+            if (constant != null) return variantType(constant, null, env, generics, self);
             if (member.receiver() instanceof Ast.NameExpr importedNamespace
                     && env.lookup(importedNamespace.name()) == null) {
                 String diagnostic = linkedDirectOnlyValueDiagnostics.get(
@@ -11146,10 +11308,11 @@ public final class TypeChecker {
         if (type.isRecordType()) return type.recordMembers().values().stream().allMatch(part -> crossesThreads(part, visited));
         if (type.isTupleType() || Set.of("Option", "Result", "Array", "List").contains(type.name()))
             return !type.arguments().isEmpty() && type.arguments().stream().allMatch(part -> crossesThreads(part, visited));
+        NominalEnumRegistry.EnumType sum = nominalEnums == null ? null : nominalEnums.enums().get(type.name());
+        if (sum != null)
+            return !visited.add(type.toString()) || sum.cases().stream().allMatch(one -> one.payload() == null
+                    || crossesThreads(sum.payload(one, type.arguments()), visited));
         if (!type.arguments().isEmpty()) return false;
-        if (nominalEnums != null && nominalEnums.enums().containsKey(type.name()))
-            return !visited.add(type.name()) || nominalEnums.requireEnum(type.name()).cases().stream()
-                    .allMatch(one -> one.payload() == null || crossesThreads(one.payload(), visited));
         Ast.ClassDecl klass = classes.get(type.name());
         if (klass == null || klass.actorKind() != Ast.ActorKind.NONE || klass.isAbstract()
                 || !klass.genericParameters().isEmpty() || ambiguousClasses.contains(type.name())) return false;
@@ -13633,7 +13796,7 @@ public final class TypeChecker {
         // A declared enum is not an opaque runtime capability. Only closed
         // families with exact immutable scalar payloads are candidates for
         // trusted local transport; check every case, even inactive cases.
-        if (nominalEnums != null && named.arguments().isEmpty()) {
+        if (nominalEnums != null) {
             NominalEnumRegistry.EnumType enumeration =
                     nominalEnums.enums().get(named.name());
             if (enumeration == null) {
@@ -13775,14 +13938,14 @@ public final class TypeChecker {
         }
         if (!(type instanceof Named named)) return false;
 
-        if (named.arguments().isEmpty() && nominalEnums != null) {
+        if (nominalEnums != null) {
             NominalEnumRegistry.EnumType enumeration =
                     nominalEnums.enums().get(named.name());
             if (enumeration != null) {
-                return enumeration.cases().stream().allMatch(
+                return !nominalEnums.recursive().contains(named.name()) && enumeration.cases().stream().allMatch(
                         variant -> variant.payload() == null
                                 || isSharedMutexPayloadSafe(
-                                        resolve(variant.payload(), Set.of(), null),
+                                        variantPayload(variant, named),
                                         seen,
                                         genericBindings));
             }
@@ -13948,6 +14111,20 @@ public final class TypeChecker {
 
         if (!(type instanceof Named named)) {
             return new AutoTraitRules.Capabilities(false, false, false);
+        }
+
+        // An enum moves between tasks when everything it can carry does.
+        if (nominalEnums != null && nominalEnums.enums().containsKey(named.name())) {
+            if (!enumsInProof.add(named)) return new AutoTraitRules.Capabilities(true, false, false);
+            try {
+                boolean send = nominalEnums.requireEnum(named.name()).cases().stream()
+                        .filter(variant -> variant.payload() != null)
+                        .allMatch(variant -> inferBoundaryAutoTraits(
+                                variantPayload(variant, named), seen, genericBindings).send());
+                return new AutoTraitRules.Capabilities(send, false, false);
+            } finally {
+                enumsInProof.remove(named);
+            }
         }
 
         Ast.ClassDecl klass = findClass(named.name());
@@ -14245,6 +14422,7 @@ public final class TypeChecker {
 
     private void checkPattern(
             Ast.Pattern pattern, Type subject, Env bindings, Set<String> generics, Type self) {
+        pattern = variantPattern(pattern, subject);
         if (pattern instanceof Ast.WildcardPattern) return;
         if (pattern instanceof Ast.BindingPattern binding) {
             bindings.define(binding.name(), subject, Ast.BindingKind.VAL);
@@ -14394,15 +14572,14 @@ public final class TypeChecker {
                     nominalEnums == null ? null
                             : nominalEnums.caseOrNull(constructor.constructor());
             if (enumCase != null) {
-                if (!named.arguments().isEmpty()
-                        || !named.name().equals(enumCase.owner())) {
+                if (!named.name().equals(enumCase.owner())) {
                     throw new IllegalArgumentException(
                             "enum case " + enumCase.qualifiedName()
                                     + " does not belong to match subject " + subject);
                 }
                 List<Type> enumArgs = enumCase.payload() == null
                         ? List.of()
-                        : List.of(resolve(enumCase.payload(), generics, self));
+                        : List.of(variantPayload(enumCase, named));
                 if (enumArgs.size() != constructor.arguments().size()) {
                     throw new IllegalArgumentException(
                             "constructor pattern " + enumCase.qualifiedName()
@@ -14411,13 +14588,26 @@ public final class TypeChecker {
                                     + constructor.arguments().size());
                 }
                 for (int i = 0; i < enumArgs.size(); i++) {
-                    checkPattern(
-                            constructor.arguments().get(i),
-                            enumArgs.get(i),
-                            bindings,
-                            generics,
-                            self);
-                    if (strictAttoEquality) {
+                    if (constructor.arguments().get(i) instanceof Ast.RecordPattern fields && !fields.structural()
+                            && enumArgs.get(i) instanceof Record record) {
+                        // The enum owns its fields, so an arm may lend or take any of them.
+                        for (Ast.RecordFieldPattern field : fields.fields()) {
+                            Type type = record.members().get(field.name());
+                            if (type == null) {
+                                throw new IllegalArgumentException("record pattern field '" + field.name()
+                                        + "' is not statically visible");
+                            }
+                            checkPattern(field.value(), type, bindings, generics, self);
+                        }
+                    } else {
+                        checkPattern(
+                                constructor.arguments().get(i),
+                                enumArgs.get(i),
+                                bindings,
+                                generics,
+                                self);
+                    }
+                    if (strictAttoEquality && nominalEnums.requireEnum(enumCase.owner()).parameters().isEmpty()) {
                         defineEnumPayloadSources(
                                 constructor.arguments().get(i), enumCase.payload(), bindings);
                     }
@@ -14627,7 +14817,8 @@ public final class TypeChecker {
                     || a.arguments().size() != b.arguments().size()) return false;
             NominalEnumRegistry.Case enumCase = nominalEnums == null ? null
                     : nominalEnums.caseOrNull(a.constructor());
-            if (enumCase != null && enumConstructorCoversPayload(a, enumCase, generics, self)) {
+            if (enumCase != null && enumConstructorCoversPayload(a, enumCase,
+                    subject instanceof Named of ? of : new Named(enumCase.owner(), List.of()), generics, self)) {
                 return true;
             }
             for (int i = 0; i < a.arguments().size(); i++) {
@@ -14645,6 +14836,8 @@ public final class TypeChecker {
 
     private boolean patternsProvablyDisjoint(
             Ast.Pattern left, Ast.Pattern right, Type subject, Set<String> generics, Type self) {
+        left = variantPattern(left, subject);
+        right = variantPattern(right, subject);
         if (left instanceof Ast.WildcardPattern || right instanceof Ast.WildcardPattern
                 || left instanceof Ast.BindingPattern || right instanceof Ast.BindingPattern) return false;
         if (left instanceof Ast.RecordPattern a && right instanceof Ast.RecordPattern b
@@ -14803,18 +14996,18 @@ public final class TypeChecker {
         }
 
         if (subject instanceof Named enumSubject
-                && enumSubject.arguments().isEmpty()
                 && nominalEnums != null
                 && nominalEnums.enums().containsKey(enumSubject.name())) {
             NominalEnumRegistry.EnumType enumeration =
                     nominalEnums.requireEnum(enumSubject.name());
             return enumeration.cases().stream().allMatch(enumCase ->
-                    patterns.stream().anyMatch(pattern ->
+                    patterns.stream().map(each -> variantPattern(each, subject)).anyMatch(pattern ->
                             pattern instanceof Ast.ConstructorPattern constructor
                                     && constructor.constructor().equals(enumCase.qualifiedName())
                                     && enumConstructorCoversPayload(
                                             constructor,
                                             enumCase,
+                                            enumSubject,
                                             generics,
                                             self)));
         }
@@ -14900,23 +15093,21 @@ public final class TypeChecker {
     private boolean enumConstructorCoversPayload(
             Ast.ConstructorPattern constructor,
             NominalEnumRegistry.Case enumCase,
+            Named subject,
             Set<String> generics,
             Type self) {
         if (enumCase.payload() == null) {
             return constructor.arguments().isEmpty();
         }
         if (constructor.arguments().size() != 1) return false;
-        Type payload = resolve(enumCase.payload(), generics, self);
+        Type payload = variantPayload(enumCase, subject);
         if (constructor.arguments().getFirst() instanceof Ast.RecordPattern fields
                 && payload instanceof Record record && record.kind() == AggregateKind.RECORD
                 && !fields.structural()) {
-            // Only irrefutable, statically visible scalar captures cover a case.
-            // Literal, nested, hidden and move-only fields cannot prove coverage.
-            return fields.fields().stream().allMatch(field -> {
-                Type type = record.members().get(field.name());
-                return isCopyableRecordField(type) && (field.value() instanceof Ast.BindingPattern
-                        || field.value() instanceof Ast.WildcardPattern);
-            });
+            // Names and `_` cover a case. A literal or nested pattern does not.
+            return fields.fields().stream().allMatch(field -> record.members().containsKey(field.name())
+                    && (field.value() instanceof Ast.BindingPattern
+                        || field.value() instanceof Ast.WildcardPattern));
         }
         return patternCoversType(
                 constructor.arguments().getFirst(),
@@ -14929,8 +15120,8 @@ public final class TypeChecker {
     private boolean isCopyableRecordField(Type type) {
         return type == Primitive.INT || type == Primitive.BOOL || type == Primitive.STRING
                 || type instanceof StringLiteral
-                || type instanceof Named named && named.arguments().isEmpty()
-                && (named.name().equals("$builtin$Symbol") || isPlainDataEnum(named.name()));
+                || type instanceof Named named && named.name().equals("$builtin$Symbol")
+                || isPlainDataType(type);
     }
 
     private boolean patternCoversType(
@@ -16513,9 +16704,22 @@ public final class TypeChecker {
             // capability carried by the equivalent right-hand value. This is
             // recursive, so List<Record>, Tuple<Record>, Option<Record>, etc.
             // cannot erase nested readonly-record capability during joins.
-            return overlayReadonlyCapabilities(b, a);
+            return overlayReadonlyCapabilities(b, fillEnumArguments(a, b));
         }
         return null;
+    }
+
+    /** `Poll.Pending` joined with a `Poll<int>` is a `Poll<int>`, whichever comes first. */
+    private Type fillEnumArguments(Type a, Type b) {
+        if (nominalEnums == null || !(a instanceof Named left) || !(b instanceof Named right)
+                || !left.name().equals(right.name()) || !nominalEnums.enums().containsKey(left.name())) return a;
+        List<Type> filled = new ArrayList<>();
+        for (int i = 0; i < left.arguments().size(); i++) {
+            Type argument = left.arguments().get(i);
+            filled.add(argument == Unknown.INSTANCE ? right.arguments().get(i)
+                    : fillEnumArguments(argument, right.arguments().get(i)));
+        }
+        return new Named(left.name(), filled);
     }
 
     private Type collectionElementJoin(Type a, Type b) {
@@ -17263,6 +17467,13 @@ public final class TypeChecker {
     private void requireEqualityComparable(Type left, Type right) {
         Type a = deref(left);
         Type b = deref(right);
+        for (Type side : List.of(a, b)) {
+            if (side instanceof Named named && nominalEnums != null
+                    && nominalEnums.enums().containsKey(named.name()) && ownsEnumParts(named)) {
+                throw new IllegalArgumentException("E_EQUALITY: an enum that holds an object, an array "
+                        + "or itself cannot be compared yet; use match");
+            }
+        }
         if (strictAttoEquality
                 && (Types.containsUncertainType(a) || Types.containsUncertainType(b))) {
             // Generic/unknown equality is not AOT-safe until all generic
@@ -18982,6 +19193,10 @@ public final class TypeChecker {
                         + spec.name() + "' to be Sendable; '" + bindings.get(spec.name())
                         + "' cannot be handed to a task");
             }
+            if (spec.equatable() && ownsParts(bindings.get(spec.name()))) {
+                throw new IllegalArgumentException("E_GENERIC_BOUND: " + label + " requires generic '"
+                        + spec.name() + "' to have equality, and " + bindings.get(spec.name()) + " has none");
+            }
         }
         Set<String> unbound = new HashSet<>(unique);
         unbound.removeAll(bindings.keySet());
@@ -20524,11 +20739,9 @@ public final class TypeChecker {
             }
             default -> {
                 if (nominalEnums != null && nominalEnums.enums().containsKey(ref.name())) {
-                    if (ref.inferArguments() || !ref.arguments().isEmpty()) {
-                        throw new IllegalArgumentException(
-                                "nominal enum '" + ref.name() + "' does not accept type arguments");
-                    }
-                    yield new Named(ref.name(), List.of());
+                    yield enumType(ref.name(), orderedNominalTypeArguments(ref,
+                                    nominalEnums.requireEnum(ref.name()).parameterNames(), "enum " + ref.name())
+                            .stream().map(argument -> resolve(argument, generics, self)).toList());
                 }
                 Ast.ClassDecl knownClass = findClass(ref.name());
                 if (knownClass != null) {

@@ -5552,7 +5552,26 @@ public final class Parser {
      * Explicit stable tags and enum methods retain the existing as/end syntax.
      * Both forms enter the same nominal enum registry and payload checks.
      */
-    private Ast.EnumDecl parseCanonicalEnum(String name) {
+    /** `<T, K: Eq>` after the name of an enum. */
+    private List<Ast.EnumParameter> parseEnumParameters() {
+        if (!match(LT)) return List.of();
+        List<Ast.EnumParameter> parameters = new ArrayList<>();
+        do {
+            Token name = consume(IDENT, "expected generic parameter name");
+            if (name.lexeme().equals("_") || parameters.stream().anyMatch(each -> each.name().equals(name.lexeme()))) {
+                throw error(name, "invalid or duplicate generic parameter '" + name.lexeme() + "'");
+            }
+            Token bound = match(COLON) ? consume(IDENT, "expected a generic bound after ':'") : null;
+            if (bound != null && !bound.lexeme().equals("Eq")) {
+                throw error(bound, "E_GENERIC_BOUND: an enum takes the bound Eq, not " + bound.lexeme());
+            }
+            parameters.add(new Ast.EnumParameter(name.lexeme(), bound != null));
+        } while (match(COMMA));
+        consume(GT, "expected '>' after generic parameters");
+        return parameters;
+    }
+
+    private Ast.EnumDecl parseCanonicalEnum(String name, List<Ast.EnumParameter> parameters) {
         List<Ast.EnumCase> cases = new ArrayList<>();
         java.util.Set<String> names = new java.util.HashSet<>();
         while (!check(RBRACE) && !check(EOF)) {
@@ -5576,12 +5595,13 @@ public final class Parser {
         if (cases.isEmpty()) {
             throw error(previous(), "enum must declare at least one case");
         }
-        return new Ast.EnumDecl(name, cases);
+        return new Ast.EnumDecl(name, parameters, cases);
     }
 
     private Ast.EnumDecl parseTaggedEnum() {
         String name = consume(IDENT, "expected enum name").lexeme();
-        if (match(LBRACE)) return parseCanonicalEnum(name);
+        List<Ast.EnumParameter> parameters = parseEnumParameters();
+        if (match(LBRACE)) return parseCanonicalEnum(name, parameters);
         consume(AS, "expected 'as' after enum name");
         List<Ast.EnumCase> cases = new ArrayList<>();
         java.util.Set<String> names = new java.util.HashSet<>();
@@ -5589,6 +5609,7 @@ public final class Parser {
         int nextTag = 1;
         while (!check(END) && !check(EOF)) {
             if (check(IDENT) && checkNext(LPAREN)) {
+                if (!parameters.isEmpty()) throw error(peek(), "methods of a generic enum are not supported");
                 parseEnumMethod(name, names);
                 continue;
             }
@@ -5596,7 +5617,7 @@ public final class Parser {
             if (!names.add(start.lexeme())) {
                 throw error(start, "duplicate enum case " + start.lexeme());
             }
-            Ast.TypeRef payload = match(COLON) ? parseTypeRef() : null;
+            Ast.TypeRef payload = match(COLON) || check(LBRACE) ? parseTypeRef() : null;
             int tag;
             if (match(EQUAL)) {
                 long raw = Long.parseLong(
@@ -5641,7 +5662,7 @@ public final class Parser {
         if (cases.size() > 4096) {
             throw error(previous(), "enum exceeds 4096 cases");
         }
-        return new Ast.EnumDecl(name, cases);
+        return new Ast.EnumDecl(name, parameters, cases);
     }
 
     private Ast.TypeAliasDecl parseTypeDenotation(List<Ast.Annotation> annotations, Modifiers before) {
@@ -13710,6 +13731,33 @@ public final class Parser {
             } else if (expr instanceof Ast.MemberExpr enumCase && startsEnumPayload(enumCase)) {
                 // `Level.High { by: 1 }` is `Level.High({ by: 1 })`.
                 expr = new Ast.CallExpr(expr, List.of(parseAnonymousRecord(true)));
+            } else if (startsVariantTypeArguments(expr)) {
+                // `Poll<int>.Ready { value: 1 }`: the call carries the type arguments of the enum.
+                List<Ast.TypeRef> types = parseCallTypeArguments();
+                consume(DOT, "expected '.' after the type arguments of an enum");
+                Ast.MemberExpr variant = new Ast.MemberExpr(expr, consume(IDENT, "expected an enum variant").lexeme());
+                List<Ast.Expr> fields = List.of();
+                if (startsEnumPayload(variant)) {
+                    fields = List.of(parseAnonymousRecord(true));
+                } else if (match(LPAREN)) {
+                    fields = parseCallArgumentsUntil(RPAREN);
+                    consume(RPAREN, "expected ')' after arguments");
+                }
+                expr = new Ast.CallExpr(variant, types, true, fields);
+            } else if (isContextualIdentifier("with") && checkNext(LT) && namesVariant(
+                    expr instanceof Ast.CallExpr made ? made.callee() : expr)) {
+                // `Poll.Pending with <T=int>` says the same as `Poll<int>.Pending`.
+                Token clause = advance();
+                List<Ast.TypeRef> types = parseCallTypeArguments();
+                if (expr instanceof Ast.CallExpr made) {
+                    if (made.typeArgumentsPresent()) {
+                        throw error(clause, "the type arguments of this variant are written twice; "
+                                + "keep the ones after the enum or the `with` clause");
+                    }
+                    expr = new Ast.CallExpr(made.callee(), types, true, made.arguments());
+                } else {
+                    expr = new Ast.CallExpr(expr, types, true, List.of());
+                }
             } else if (expr instanceof Ast.NameExpr name
                     && check(LBRACE) && isLocalTypeName(name.name())) {
                 expr = parseLocalAggregateConstructor(name.name());
@@ -16733,9 +16781,35 @@ public final class Parser {
 
     /** {@code Enum.Case { field:}. Whether the name is an enum case is the type checker's question. */
     private boolean startsEnumPayload(Ast.MemberExpr member) {
-        return member.receiver() instanceof Ast.NameExpr owner && Character.isUpperCase(owner.name().charAt(0))
-                && Character.isUpperCase(member.member().charAt(0)) && check(LBRACE) && current + 2 < tokens.size()
+        return namesVariant(member) && check(LBRACE) && current + 2 < tokens.size()
                 && tokens.get(current + 1).type() == IDENT && tokens.get(current + 2).type() == COLON;
+    }
+
+    /** {@code Poll.Ready} or {@code lib.Poll.Ready}. */
+    private static boolean namesVariant(Ast.Expr expression) {
+        return expression instanceof Ast.MemberExpr member && Character.isUpperCase(member.member().charAt(0))
+                && namesEnum(member.receiver());
+    }
+
+    private static boolean namesEnum(Ast.Expr expression) {
+        return expression instanceof Ast.NameExpr owner && Character.isUpperCase(owner.name().charAt(0))
+                || expression instanceof Ast.MemberExpr imported && imported.receiver() instanceof Ast.NameExpr
+                        && Character.isUpperCase(imported.member().charAt(0));
+    }
+
+    /** {@code <int>.Ready} directly after the name of an enum. */
+    private boolean startsVariantTypeArguments(Ast.Expr owner) {
+        if (!namesEnum(owner) || !check(LT) || !adjacent(previous(), peek())) return false;
+        int depth = 0;
+        for (int i = current; i + 2 < tokens.size() && i - current <= 256; i++) {
+            Token.Type type = tokens.get(i).type();
+            if (type == LT) depth++;
+            else if (type == GT && --depth == 0) {
+                return tokens.get(i + 1).type() == DOT && tokens.get(i + 2).type() == IDENT
+                        && Character.isUpperCase(tokens.get(i + 2).lexeme().charAt(0));
+            } else if (type == SEMICOLON || type == LPAREN || type == RBRACE || type == EOF) return false;
+        }
+        return false;
     }
 
     private Ast.ObjectExpr parseAnonymousRecord(boolean explicit) {

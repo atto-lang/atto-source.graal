@@ -200,6 +200,8 @@ public final class EventSourcedActorSourceV1 {
     }
 
     private static EventSourcedTypeV1 enumType(Ast.EnumDecl enumeration) {
+        if (!enumeration.genericParameters().isEmpty())
+            throw deny("generic enum " + enumeration.name() + " is not supported in an event-sourced actor");
         StringBuilder text = new StringBuilder("enum\n");
         for (Ast.EnumCase one : enumeration.cases())
             text.append(one.name()).append('{')
