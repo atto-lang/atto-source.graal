@@ -16052,10 +16052,7 @@ public final class Parser {
         do {
             if (check(terminator)) throw error(peek(), "empty call argument");
             if (match(ELLIPSIS)) {
-                if (namedStarted) {
-                    throw error(previous(),
-                            "positional spread arguments cannot follow named arguments");
-                }
+                // A record may follow a label; the type checker refuses a tuple there.
                 args.add(new Ast.SpreadExpr(parseExpression()));
                 continue;
             }
