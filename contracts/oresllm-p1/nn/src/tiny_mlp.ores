@@ -15,23 +15,23 @@ define module tiny_mlp as
     return 0.0;
   }
 
-  pub fnc hidden(&TinyState state, float input): float {
+  pub fnc hidden(TinyState state, float input): float {
     return relu(state.w0 * input + state.b0);
   }
 
-  pub fnc predict(&TinyState state, float input): float {
-    return state.w1 * hidden(&state, input) + state.b1;
+  pub fnc predict(TinyState state, float input): float {
+    return state.w1 * hidden(borrow! state, input) + state.b1;
   }
 
-  pub fnc squared_loss(&TinyState state, float input, float target): float {
-    val float delta = predict(&state, input) - target;
+  pub fnc squared_loss(TinyState state, float input, float target): float {
+    val float delta = predict(borrow! state, input) - target;
     return delta * delta;
   }
 
-  pub fnc train_step(&TinyState state, float input, float target, float learning_rate): TinyState {
+  pub fnc train_step(TinyState state, float input, float target, float learning_rate): TinyState {
     // Fail closed on zero, negative, out-of-bound or NaN learning rates.
     if !(learning_rate > 0.0 && learning_rate <= 1.0); do
-      rt fail("invalid learning rate");
+      throw! new Error("invalid learning rate");
     fi
     val float preactivation = state.w0 * input + state.b0;
     val float activation = relu(preactivation);

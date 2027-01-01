@@ -7,11 +7,11 @@ pub routine main(): void {
   val float input = 2.0;
   for let step = 0; step < 8; step++ do
     val float preactivation = state.w0 * input + state.b0;
-    if preactivation <= 0.0; do rt fail("invalid mutable-state preactivation"); fi
+    if preactivation <= 0.0; do throw! new Error("invalid mutable-state preactivation"); fi
     state = new TinyState(state.w0 + 0.125, state.b0, state.w1, state.b1);
   done
   val float result = state.w0 * input + state.b0;
-  if result != 3.0; do rt fail("mutable-state numeric field mismatch"); fi
+  if result != 3.0; do throw! new Error("mutable-state numeric field mismatch"); fi
   stdio.stdout.println("ORES-MUTABLE-STATE-LOOP-NATIVE-PASS");
   return;
 }

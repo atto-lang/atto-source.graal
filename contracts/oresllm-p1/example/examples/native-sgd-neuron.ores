@@ -42,10 +42,10 @@ pub routine main(): void {
   );
 
   if final_loss >= initial_loss; do
-    rt fail("training did not reduce squared error");
+    throw! new Error("training did not reduce squared error");
   fi
   if weight <= 0.0; do
-    rt fail("optimizer never updated its weight");
+    throw! new Error("optimizer never updated its weight");
   fi
 
   // Held-out input: same y = 3*x rule, not one of the optimization steps.
@@ -53,7 +53,7 @@ pub routine main(): void {
   val float heldout_prediction = scalar_training.predict(4.0, weight);
   val float heldout_loss = scalar_training.squared_error(heldout_prediction, 12.0);
   if heldout_loss >= 0.001; do
-    rt fail("held-out linear extrapolation error too large");
+    throw! new Error("held-out linear extrapolation error too large");
   fi
 
   // Analytic gradient checked against a numerical directional derivative.
@@ -67,7 +67,7 @@ pub routine main(): void {
   val float finite_difference = (upper - lower) / (2.0 * epsilon);
   val float analytic = scalar_training.gradient_w(2.0, 1.0, 6.0);
   if finite_difference < analytic - 0.02 || finite_difference > analytic + 0.02; do
-    rt fail("analytic gradient disagrees with numerical gradient");
+    throw! new Error("analytic gradient disagrees with numerical gradient");
   fi
 
   stdio.stdout.write("ORES-LLM-SCALAR-TRAIN|weight=");

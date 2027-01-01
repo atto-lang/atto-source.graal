@@ -2,9 +2,15 @@
 
 This is a **CI test-only**, temporary mirror of 5 real OresLLM source/guest
 program pairs (9 blobs total). Every file's Git blob SHA is verified against
-the original, pinned PR head before invoking the actual Java/Graal compiler.
+`source-blobs.sha` before invoking the actual Java/Graal compiler.
 
-| Source | Pinned PR head | Test |
+The files were copied from the PR heads below and have since been updated here
+to current syntax, so they no longer match those heads byte for byte:
+`rt fail(...)` is now `throw! new Error(...)`, `&x` at a call is now
+`borrow! x`, and parameter types no longer carry `&`. Values, control flow and
+messages are unchanged.
+
+| Source | Original PR head | Test |
 | --- | --- | --- |
 | [ores-llm-tensor.ores](https://github.com/ores-llm/ores-llm-tensor.ores) | `c0373e3565d5b8d6124139121df3b3934761682b` | `tests/native-tensor2-smoke.ores` |
 | [ores-autograd.ores](https://github.com/ores-llm/ores-autograd.ores) | `dbdb5596965daf5bf8a6e03fb497f30457191efd` | `tests/native-affine2-grad-smoke.ores` |

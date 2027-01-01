@@ -48,9 +48,9 @@ jobs:
           echo "BLOB_VERIFIED=9/9"
           integrated=contracts/oresllm-p1/integrated/tests/native-integrated-train.ores
           test -f "$integrated" && test ! -L "$integrated"
-          test "$(git hash-object "$integrated")" = "82afada05a21d011c375737038c885179763787a"
-          echo "INTEGRATED_FIXTURE_BLOB_VERIFIED=82afada05a21d011c375737038c885179763787a"
-          for entry in "84d3c190765351da12d77a07714086f6d143f75b contracts/oresllm-p1/regression/tests/native-mutable-state-loop.ores" "3a2b43ef8b6d992a0eee5ff118f770bf46a9915e contracts/oresllm-p1/regression/tests/reject-nonnumeric-multiply.ores"; do
+          test "$(git hash-object "$integrated")" = "1066f8df437a816b703c24a7ff34f8d3f69f0029"
+          echo "INTEGRATED_FIXTURE_BLOB_VERIFIED=1066f8df437a816b703c24a7ff34f8d3f69f0029"
+          for entry in "591a1469c2b5396ddd85196cc1a09c53a4917545 contracts/oresllm-p1/regression/tests/native-mutable-state-loop.ores" "3a2b43ef8b6d992a0eee5ff118f770bf46a9915e contracts/oresllm-p1/regression/tests/reject-nonnumeric-multiply.ores"; do
             read -r want path <<< "$entry"
             test -f "$path" && test ! -L "$path"
             test "$(git hash-object "$path")" = "$want" || { echo "REGRESSION_FIXTURE_BLOB_MISMATCH $path" >&2; exit 1; }
@@ -99,6 +99,6 @@ jobs:
           if (( rejected == 0 || rejected == 124 )); then
             echo "INVALID_NUMERIC_REJECTION_FAILED exit=$rejected" >&2; exit 1
           fi
-          grep -Eqi "operator.*needs numeric operands|numeric operands" /tmp/oresllm-invalid-numeric.log || { cat /tmp/oresllm-invalid-numeric.log >&2; exit 1; }
+          grep -Eqi "operator.*needs (identical )?numeric operand" /tmp/oresllm-invalid-numeric.log || { cat /tmp/oresllm-invalid-numeric.log >&2; exit 1; }
           echo "INVALID_NUMERIC_REJECTED exit=$rejected"
           echo "GUEST_SUMMARY=7/7 original plus integrated and mutable-state regression; 1 negative rejected"

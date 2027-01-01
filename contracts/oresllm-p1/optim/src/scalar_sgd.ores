@@ -6,7 +6,7 @@ define module scalar_sgd as
     pub val float max_gradient;
   end
 
-  pub fnc valid_policy(&SgdPolicy policy): bool {
+  pub fnc valid_policy(SgdPolicy policy): bool {
     // Negated comparisons also reject IEEE NaN values.
     if !(policy.learning_rate > 0.0 && policy.learning_rate <= 1.0); do
       return false;
@@ -19,10 +19,10 @@ define module scalar_sgd as
 
   pub fnc clip_gradient(float gradient, float maximum): float {
     if !(maximum > 0.0 && maximum - maximum == 0.0); do
-      rt fail("invalid gradient clipping range");
+      throw! new Error("invalid gradient clipping range");
     fi
     if gradient - gradient != 0.0; do
-      rt fail("non-finite gradient");
+      throw! new Error("non-finite gradient");
     fi
     if gradient > maximum; do
       return maximum;
@@ -33,17 +33,17 @@ define module scalar_sgd as
     return gradient;
   }
 
-  pub fnc update_scalar(float weight, float gradient, &SgdPolicy policy): float {
-    if !valid_policy(&policy); do
-      rt fail("invalid SGD policy");
+  pub fnc update_scalar(float weight, float gradient, SgdPolicy policy): float {
+    if !valid_policy(borrow! policy); do
+      throw! new Error("invalid SGD policy");
     fi
     if weight - weight != 0.0; do
-      rt fail("non-finite model weight");
+      throw! new Error("non-finite model weight");
     fi
     val float next_weight = weight - policy.learning_rate *
       clip_gradient(gradient, policy.max_gradient);
     if next_weight - next_weight != 0.0; do
-      rt fail("non-finite SGD result");
+      throw! new Error("non-finite SGD result");
     fi
     return next_weight;
   }
