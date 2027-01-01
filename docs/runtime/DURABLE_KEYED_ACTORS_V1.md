@@ -72,7 +72,8 @@ owner's writes are refused, even if it was only slow and not dead.
 - `takeOver` does not wait. A message that was running runs again.
 
 Tables in different processes may share a store, and it keeps two of them from
-both writing a key. Nothing here decides which one *should* own a shard.
+both writing a key. Which one should own a shard is up to the host, or to
+`shareShards`: see "Several processes".
 
 ## When a key stops
 
