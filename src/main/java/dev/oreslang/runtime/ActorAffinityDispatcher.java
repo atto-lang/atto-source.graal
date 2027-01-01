@@ -468,8 +468,10 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
         }
         // Work that reached the lane after the checks above may be ahead of the
         // probe and block it, so offer the turn to another lane as well. Work
-        // that arrives after the probe finds its turn behind it instead.
-        return queuedByLane.get(slot) == 0 && runningByLane.get(slot) == 0;
+        // that arrives after the probe finds its turn behind it instead. If the
+        // turn has started, the lane may be busy only because it took it.
+        return !task.pending()
+                || queuedByLane.get(slot) == 0 && runningByLane.get(slot) == 0;
     }
 
     /** Waits out the grace on an idle lane, then runs the turn if it is still pending. */
@@ -500,6 +502,9 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
                     }
                 } finally {
                     probeWaiters.set(thief, null);
+                    // Busy before the slot is free: the next probe offered here
+                    // would wait behind the turn this one is about to run.
+                    runningByLane.incrementAndGet(thief * PAD);
                     probesByLane.set(thief * PAD, 0);
                 }
                 if (task.runOn(thief, true)) steals.incrementAndGet();
@@ -583,17 +588,18 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
 
         /**
          * Runs the turn on {@code lane} if nobody claimed it first. With
-         * {@code onlyIfIdle}, a lane that has been given work of its own
-         * leaves the turn queued and runs its own work first.
+         * {@code fromProbe}, a lane that has been given work of its own
+         * leaves the turn queued and runs its own work first. The probe has
+         * already marked its lane as running; the mark is cleared here.
          */
-        private boolean runOn(int lane, boolean onlyIfIdle) {
+        private boolean runOn(int lane, boolean fromProbe) {
             // Mark running before reading or leaving the queued count. The lane
             // never looks idle while this turn is on its carrier, and a turn
             // submitted here meanwhile either stops the steal or sees it.
             int slot = lane * PAD;
-            runningByLane.incrementAndGet(slot);
+            if (!fromProbe) runningByLane.incrementAndGet(slot);
             try {
-                if (onlyIfIdle && (queuedByLane.get(slot) != 0 || closed.get())) return false;
+                if (fromProbe && (queuedByLane.get(slot) != 0 || closed.get())) return false;
                 synchronized (this) {
                     if (claim != 0) return false;
                     claim = 1;

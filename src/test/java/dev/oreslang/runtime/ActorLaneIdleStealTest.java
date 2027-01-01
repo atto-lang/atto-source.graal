@@ -1,6 +1,7 @@
 package dev.oreslang.runtime;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -615,6 +616,34 @@ final class ActorLaneIdleStealTest {
             assertEquals(0, probedEntered.getCount(), "a blocking turn must get ahead of the probe");
             assertTrue(ran.await(5, TimeUnit.SECONDS), "the third lane must take the waiting turn");
             assertEquals(3 - probedLane.get(), ranOn.get());
+        } finally {
+            release.countDown();
+            close(lanes);
+        }
+    }
+
+    /** The lane that took a turn counts it once, so the actor's next turn stays there. */
+    @Test
+    void theNextTurnOfATakenTurnStaysOnTheLaneThatTookIt() throws Exception {
+        ActorAffinityDispatcher lanes = lanes(3, TimeUnit.MICROSECONDS.toNanos(50), new ArrayList<>());
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            CountDownLatch entered = new CountDownLatch(1);
+            lanes.executeOnLane(0, lane -> blocker(entered, release).run());
+            assertTrue(entered.await(10, TimeUnit.SECONDS));
+            CountDownLatch ran = new CountDownLatch(1);
+            AtomicInteger takenBy = new AtomicInteger(-1);
+            AtomicInteger counted = new AtomicInteger(-1);
+            AtomicInteger next = new AtomicInteger(-1);
+            lanes.executeOnLane(0, lane -> {
+                takenBy.set(lane);
+                counted.set(lanes.outstandingTurns());
+                next.set(lanes.continueOnLane(lane, ignored -> ran.countDown()));
+            });
+            assertTrue(ran.await(10, TimeUnit.SECONDS));
+            assertNotEquals(0, takenBy.get());
+            assertEquals(2, counted.get(), "the blocker and the taken turn");
+            assertEquals(takenBy.get(), next.get());
         } finally {
             release.countDown();
             close(lanes);
