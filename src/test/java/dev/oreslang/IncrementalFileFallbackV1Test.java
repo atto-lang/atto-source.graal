@@ -244,12 +244,16 @@ final class IncrementalFileFallbackV1Test {
                 pub fnc main(): int { return step(); }
                 """);
         files.put("other.atto", TWO);
-        compiler.compile(files);
+        var first = compiler.compile(files);
+        assertTrue(first.units().get("caller.atto").program().toString().contains("LiteralExpr[value=1]"));
 
         Map<String, String> changed = new LinkedHashMap<>(files);
         changed.put("lib.atto", "pub fnc step(int by? = 2): int { return by; }\n");
         var result = compiler.compile(changed);
         assertTrue(result.rebuilt("caller.atto"), "the caller holds the old default");
+        String caller = result.units().get("caller.atto").program().toString();
+        assertTrue(caller.contains("LiteralExpr[value=2]"), caller);
+        assertFalse(caller.contains("LiteralExpr[value=1]"), caller);
         assertTrue(result.reused("other.atto"));
     }
 

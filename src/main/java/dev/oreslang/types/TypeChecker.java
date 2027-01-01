@@ -291,7 +291,8 @@ public final class TypeChecker {
     }
 
 
-    public enum RequestCallKind { SAFE, FUNCTION, METHOD, CONSTRUCTOR, UNKNOWN }
+    /** NO_WAIT: the call returns without waiting, but it can have effects that a typed request must not have. */
+    public enum RequestCallKind { SAFE, NO_WAIT, FUNCTION, METHOD, CONSTRUCTOR, UNKNOWN }
     public record RequestCallFact(RequestCallKind kind, String symbol, int arity, String detail) { }
 
     /** Resolved call facts from this exact successful type check. */
@@ -354,6 +355,9 @@ public final class TypeChecker {
                 return unknownRequestEffect("unresolved function owner " + name.name());
             }
             if (Set.of("Some", "None", "Ok", "Err").contains(name.name())) return safeRequestEffect("core sum constructor");
+            String imported = Parser.IMPORTS_NAMESPACE + "." + name.name();
+            if (findQualifiedFunction(imported, arity) != null)
+                return new RequestCallFact(RequestCallKind.FUNCTION, imported, arity, name.name());
             return unknownRequestEffect("unresolved callable " + name.name());
         }
         if (!(call.callee() instanceof Ast.MemberExpr member)) return unknownRequestEffect("dynamic call");
@@ -380,6 +384,8 @@ public final class TypeChecker {
                 return safeRequestEffect("checked correlated reply stage");
             Ast.ClassDecl klass = findClass(nominal.name());
             if (klass != null) return methodRequestEffect(klass, method, arity);
+            if (nominal.name().equals("HttpExchange") && EXCHANGE_CALLS_WITHOUT_WAIT.contains(method))
+                return new RequestCallFact(RequestCallKind.NO_WAIT, "", 0, "HttpExchange." + method);
             if (Set.of("Option", "Result").contains(nominal.name()) && Set.of("is_some", "is_none", "is_ok", "is_err",
                     "unwrap", "unwrap_safe", "unwrap_err", "unwrap_or", "expect", "ok", "err", "transpose").contains(method))
                 return safeRequestEffect("core sum operation " + method);
@@ -393,6 +399,11 @@ public final class TypeChecker {
             return safeRequestEffect("core string operation " + method);
         return unknownRequestEffect("unproved member " + receiver + "." + method);
     }
+
+    /** These read or stage data in memory. The responses return a Future, and only its await waits. */
+    private static final Set<String> EXCHANGE_CALLS_WITHOUT_WAIT = Set.of(
+            "header", "query", "param", "param_size", "param_at", "cookie", "path_at",
+            "set_header", "add_param", "set_route", "respond", "respond_bytes", "respond_response");
 
     private static boolean safeSequenceEffect(String method) {
         return Set.of("size", "length", "add", "set", "get", "get_copy", "pop", "remove", "clear", "is_empty", "contains").contains(method);
