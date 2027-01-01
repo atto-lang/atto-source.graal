@@ -267,8 +267,17 @@ data unchanged.
 accept, one to save, and one per output delivered. Writes are not grouped yet.
 
 Payloads are dropped once a message is consumed or an output is acknowledged.
-Their IDs stay, because they are what recognizes a repeat, so the file still
-grows slowly with the number of messages.
+Their IDs stay for 7 days after the message was accepted, because they are what
+recognizes a repeat. After that the same ID runs again. `table.remember(Duration)`
+sets another time, and null keeps them for ever. An ID also stays until its message
+has run and its outputs were acknowledged.
+
+Old IDs are removed while the table accepts messages, 256 at a time, and a search
+starts at most once an hour. There is no thread for it, so a table that accepts nothing
+removes nothing. The table `durable_inbox_times` notes which message was the newest at
+each search. A file that is older than this rule is therefore cleaned 7 days after its
+first note. Owners that share a file should use the same time: the shortest one counts
+for all. `PostgresDurableActorStore` does not remove IDs yet.
 
 The table `durable_state_schemas` holds the fields and types of every state schema
 that was saved, with a fingerprint for each enum. A conversion needs it, because the
