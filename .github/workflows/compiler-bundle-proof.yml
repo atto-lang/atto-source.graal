@@ -41,7 +41,7 @@ jobs:
           echo "SOURCE_COMMIT=$EXPECTED_COMMIT" >> "$GITHUB_ENV"
           echo "SOURCE_TREE=$(git show -s --format=%T HEAD)" >> "$GITHUB_ENV"
       - name: Run isolated, source-free admission regressions
-        run: python3 -m unittest discover -s scripts/ci -p 'test_compiler_bundle.py' -v
+        run: python3 -B -m unittest discover -s scripts/ci -p 'test_compiler_bundle.py' -v
       - name: Prepare approved existing GraalVM toolchain
         uses: graalvm/setup-graalvm@27b360dbb857524eaf0b4c4cef364d38e5b4f173 # v1
         with:
