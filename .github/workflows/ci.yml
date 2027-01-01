@@ -16,9 +16,9 @@ concurrency:
 
 jobs:
   shared-source:
-    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@f52d6a5dbbf2813046fe6df86324a36fbdd7def6
+    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@60b0b163f4fcf3e950bee3526b5dec3dc937e8b9
     with:
-      tool_revision: 'f52d6a5dbbf2813046fe6df86324a36fbdd7def6'
+      tool_revision: '60b0b163f4fcf3e950bee3526b5dec3dc937e8b9'
       require_lock: true
       compare_base: true
       profile_backend: 'java'

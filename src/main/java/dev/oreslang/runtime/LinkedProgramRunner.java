@@ -870,7 +870,7 @@ public final class LinkedProgramRunner {
         String id = library.unitId();
         if (units.containsKey(id)) return;
         budget.checkCanAdmitUnit(depth);
-        String source = CoreLibrarySources.librarySource(library);
+        String source = CoreLibrarySources.linkedLibrarySource(library);
         budget.admit(source.getBytes(java.nio.charset.StandardCharsets.UTF_8).length, depth);
         MixedSourceUnit mixed = MixedSourceUnit.parse(id, library.fileName(), source);
         if (mixed.hasJavaSource()) {

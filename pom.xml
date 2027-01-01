@@ -117,6 +117,18 @@
           <include>html_text_width_v1.atto</include>
         </includes>
       </resource>
+      <!-- The original text of every shared file, and the lock that lists them.
+           Programs import these files by their names in atto-common-source. -->
+      <resource>
+        <directory>vendor/atto-stdlib/upstream/stdlib</directory>
+        <targetPath>dev/oreslang/shared</targetPath>
+        <includes><include>**/*.atto</include></includes>
+      </resource>
+      <resource>
+        <directory>vendor/atto-stdlib</directory>
+        <targetPath>dev/oreslang/shared</targetPath>
+        <includes><include>lock.json</include></includes>
+      </resource>
       <!-- The alloc tier has a separate closed, compiler-owned registry. -->
       <resource>
         <directory>stdlib/alloc</directory>
