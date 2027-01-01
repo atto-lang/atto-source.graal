@@ -37,6 +37,9 @@ final class ImportFreeTypeNamesTest {
                 "define class Box1 as pub val @ v; constructor(@ v) { self.v = v; } end "
                         + "pub fnc main(): int { val Box1 b = new Box1(42); return b.v; }",
                 "fnc apply(fnc(@)->@ f, @ x): @ { return f(x); } pub fnc main(): int { return apply(|@ n| -> { ^ n + 1; }, 41); }",
+                // The dot of `end.` does not make the next word a member.
+                "@ <- foo()\nbegin\n  return 40;\nend.\n@ <- bar()\nbegin\n  return 2;\nend.\n"
+                        + "pub fnc main(): int { return foo() + bar(); }",
                 // `/` on two of them gives a double.
                 "pub fnc main(): int { val @ a = 7; val @ b = 2; if a / b eq 3.5 then return 42; fi return 1; }")) {
             assertEquals(42, run(source.replace("@", name)), () -> name + ": " + source);
