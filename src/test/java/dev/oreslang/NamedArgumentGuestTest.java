@@ -67,7 +67,7 @@ class NamedArgumentGuestTest {
         refused("return sub(c: 1, a: 9);", "unknown named argument 'c'");
         refused("return sub(a: 1, a: 9);", "duplicate named argument 'a'");
         refused("return sub(9, a: 1);", "'a'");
-        refused("return sub(a: 9);", "NAMED_CALL_BINDING_UNSUPPORTED");
+        refused("return sub(a: 9);", "'sub' takes 2 argument(s), got 1");
         refused("return name(b: 1, a: 9);", "expected STRING");
         refused("const List<int> l = [4]; return two(b: l, a: l);", "E_MOVED");
         refused("val f = |int a, int b| -> a - b; return f(b: 1, a: 9);", "NAMED_CALL_BINDING_UNSUPPORTED");

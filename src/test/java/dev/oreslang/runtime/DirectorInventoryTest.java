@@ -110,6 +110,9 @@ final class DirectorInventoryTest {
             } finally {
                 http.stop(0);
             }
+            // The last reply arrives mid-turn, and a context cannot close while a turn runs in it.
+            root.cancel();
+            assertTrue(root.awaitTermination(5, TimeUnit.SECONDS));
         }
     }
 
