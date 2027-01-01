@@ -3546,7 +3546,7 @@ public final class OwnershipChecker {
         borrower.borrowSource = lender;
         borrower.borrowLease = true;
         borrower.arrowLenders = List.of(lender);
-        if (borrower.arrowFlow == null) borrower.arrowFlow = ArrowFlow.of(borrower, scope);
+        if (borrower.arrowFlow == null) borrower.arrowFlow = ArrowFlow.of(borrower, scope, arrowNames);
         if (!arrowBorrowers.contains(borrower)) arrowBorrowers.add(borrower);
         for (Map<VarState, Set<VarState>> observer : tryArrowObservers) {
             observer.computeIfAbsent(borrower, key -> identitySet()).add(lender);
@@ -3597,6 +3597,8 @@ public final class OwnershipChecker {
         return borrower.arrowLenders.size() > 1 && borrower.borrowSource.immutableBorrows > 0;
     }
 
+    /** Every string in a statement of a block, collected once for all bindings of the block. */
+    private final IdentityHashMap<Ast.Stmt, Set<String>> arrowNames = new IdentityHashMap<>();
     /** The local bindings that hold, or held, a {@code <-} loan. */
     private final List<VarState> arrowBorrowers = new ArrayList<>();
     /** For each open try: what was lent in it, because an error can leave it after any step. */
@@ -3805,38 +3807,70 @@ public final class OwnershipChecker {
                 THROWN, new IdentityHashMap<>(), FINALLY, new IdentityHashMap<>(), LEFT, new IdentityHashMap<>());
         /** For each statement of the block: a closure, defer or task in it names the binding. */
         private final List<Boolean> deferred = new ArrayList<>();
+        private final boolean readLater;
         private boolean setsReplace = true;
 
-        private ArrowFlow(String name, List<Ast.Stmt> block) {
+        private ArrowFlow(String name, List<Ast.Stmt> block, IdentityHashMap<Ast.Stmt, Set<String>> index) {
             this.name = name;
             this.block = block;
-            if (block == null) return;
+            if (block == null) {
+                readLater = false;
+                return;
+            }
             for (Ast.Stmt stmt : block) {
+                if (!index.computeIfAbsent(stmt, ArrowFlow::strings).contains(name)) {
+                    deferred.add(false);
+                    continue;
+                }
                 boolean declares = stmt instanceof Ast.BindingStmt declared && declared.name().equals(name);
                 deferred.add(names(stmt, true, false));
                 // Another binding of this name: a set may mean that one.
                 if (!declares && bindsName(stmt)) setsReplace = false;
             }
-            before(block, false, new Exits(false, false, false, false));
+            readLater = deferred.contains(true);
+            // The binding ends with its block, so a jump or error out of it reads nothing.
+            Exits gone = new Exits(false, false, false, false);
+            boolean live = false;
+            for (int i = block.size() - 1; i >= 0; i--) {
+                Ast.Stmt stmt = block.get(i);
+                if (index.get(stmt).contains(name)) live = before(List.of(stmt), live, gone);
+                else read.merge(stmt, live, Boolean::logicalOr);
+            }
         }
 
-        private static ArrowFlow of(VarState binding, Scope scope) {
+        private static Set<String> strings(Object node) {
+            Set<String> found = new HashSet<>();
+            collect(node, found);
+            return found;
+        }
+
+        private static void collect(Object node, Set<String> found) {
+            if (node instanceof String text) found.add(text);
+            else if (node instanceof java.util.Collection<?> items) items.forEach(item -> collect(item, found));
+            else if (node instanceof Map<?, ?> entries) {
+                collect(entries.keySet(), found);
+                collect(entries.values(), found);
+            } else if (node instanceof java.util.Optional<?> option) option.ifPresent(value -> collect(value, found));
+            else if (node instanceof Record record) parts(record).forEach(part -> collect(part, found));
+        }
+
+        private static ArrowFlow of(VarState binding, Scope scope, IdentityHashMap<Ast.Stmt, Set<String>> index) {
             for (Scope at = scope; at != null; at = at.parent) {
                 for (Map.Entry<String, VarState> local : at.locals.entrySet()) {
-                    if (local.getValue() == binding) return new ArrowFlow(local.getKey(), at.body);
+                    if (local.getValue() == binding) return new ArrowFlow(local.getKey(), at.body, index);
                 }
             }
-            return new ArrowFlow(binding.debugName, null);
+            return new ArrowFlow(binding.debugName, null, index);
         }
 
         private boolean known(Object place) { return read.containsKey(place); }
 
         private boolean unread(Object place) {
-            return Boolean.FALSE.equals(read.get(place)) && !deferred.contains(true);
+            return !readLater && Boolean.FALSE.equals(read.get(place));
         }
 
         private boolean mayRead(String where, Ast.TryStmt attempted) {
-            return !Boolean.FALSE.equals(aroundTry.get(where).get(attempted)) || deferred.contains(true);
+            return !Boolean.FALSE.equals(aroundTry.get(where).get(attempted)) || readLater;
         }
 
         private boolean before(List<Ast.Stmt> body, boolean after, Exits exits) {
@@ -4075,7 +4109,7 @@ public final class OwnershipChecker {
      */
     private void requireKnownLoanChange(Ast.AssignExpr assignment, String name, VarState state, Scope scope) {
         ArrowFlow flow = state.arrowFlow;
-        if (flow == null) flow = state.arrowFlow = ArrowFlow.of(state, scope);
+        if (flow == null) flow = state.arrowFlow = ArrowFlow.of(state, scope, arrowNames);
         if (arrowStatement == null || assignment != arrowStatement.expression() || !flow.known(arrowStatement)) {
             throw error(E_LIFETIME, "'" + name + "' can start or end a loan only in the block that declares it"
                     + " and in the branches and loops of that block; use take! or copy! here");
@@ -4084,7 +4118,7 @@ public final class OwnershipChecker {
         int at = 0;
         while (at < flow.block.size() && flow.block.get(at) != arrowStatement) at++;
         boolean direct = at < flow.block.size();
-        if (direct ? flow.deferred.subList(0, at).contains(true) : flow.deferred.contains(true)) {
+        if (direct ? flow.deferred.subList(0, at).contains(true) : flow.readLater) {
             throw error(E_LIFETIME, "'" + name + "' cannot start a loan: "
                     + (direct ? "an earlier" : "a") + " closure or defer in this block"
                     + (direct ? " still" : "") + " uses it");
