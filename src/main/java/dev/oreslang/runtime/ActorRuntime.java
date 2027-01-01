@@ -4379,6 +4379,9 @@ public final class ActorRuntime implements AutoCloseable {
                     "actor executor does not describe checkpoints");
         }
 
+        /** The state fields that can hold an {@code ActorRef}, also inside an enum. Such state cannot be stored. */
+        default List<String> stateFieldsWithReferences(String actorTypeName) { return List.of(); }
+
         /**
          * Rebuild actor-owned state from a checkpoint produced under the same
          * state schema, instead of running the candidate's initializer. The

@@ -103,7 +103,10 @@ family as a type-only protocol dependency. It does not authorize unrelated
 same-file declarations, ambient state, untrusted schema import or CONTROL.
 All declared variants must fit the supported slice even if inactive.
 Since 2026-12-31 a trusted actor may also use any plain-data enum of its file, as
-state or in its code (atto-spec S-73). What may be sent as mail did not change.
+state or in its code (atto-spec S-73). Since 2027-01-01 a payload may also be the
+`ActorRef` of a declared actor. Such an enum is copied like the reference itself,
+survives a hot upgrade, and cannot be saved with the state of a durable actor.
+What may be sent as mail did not change.
 Named multi-field payloads, recursive ADT transport, cross-source nominal
 imports, hot-load schema evolution and sends-effect checking remain out of
 scope. The source syntax currently exercised uses the existing

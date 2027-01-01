@@ -241,14 +241,19 @@ public final class Types {
     // Shared package-internal proof query for both type relations.
     /** Data that can hold an actor handle. A function type only describes one, so it does not count. */
     static boolean containsActorRef(Type type) {
+        return containsNamed(type, name -> name.equals("ActorRef"));
+    }
+
+    /** Whether {@code type} names, as data that it holds, a type that {@code wanted} accepts. */
+    static boolean containsNamed(Type type, java.util.function.Predicate<String> wanted) {
         return switch (type) {
-            case Named named -> named.name().equals("ActorRef")
-                    || named.arguments().stream().anyMatch(Types::containsActorRef);
-            case Union union -> union.options().stream().anyMatch(Types::containsActorRef);
-            case Record record -> record.members().values().stream().anyMatch(Types::containsActorRef);
-            case ListType list -> containsActorRef(list.element());
-            case Tuple tuple -> tuple.elements().stream().anyMatch(Types::containsActorRef);
-            case Borrow borrow -> containsActorRef(borrow.target());
+            case Named named -> wanted.test(named.name())
+                    || named.arguments().stream().anyMatch(each -> containsNamed(each, wanted));
+            case Union union -> union.options().stream().anyMatch(each -> containsNamed(each, wanted));
+            case Record record -> record.members().values().stream().anyMatch(each -> containsNamed(each, wanted));
+            case ListType list -> containsNamed(list.element(), wanted);
+            case Tuple tuple -> tuple.elements().stream().anyMatch(each -> containsNamed(each, wanted));
+            case Borrow borrow -> containsNamed(borrow.target(), wanted);
             default -> false;
         };
     }
