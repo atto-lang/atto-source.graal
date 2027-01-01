@@ -225,6 +225,10 @@ final class AttoDurableKeyedActorsGuestTest {
         var refused = assertThrows(IllegalArgumentException.class,
                 () -> new Host(AttoActorMigrationBlockTest.LOGS_TO + "\npub routine main(): void { return; }\n", 8));
         assertEquals("actor Counter cannot be saved: field 'log' holds an ActorRef", refused.getMessage());
+        // It starts as Link.Nobody, which could be stored, but that is not what it will hold.
+        var inEnum = assertThrows(IllegalArgumentException.class,
+                () -> new Host(AttoActorMigrationBlockTest.LINKS_TO + "\npub routine main(): void { return; }\n", 8));
+        assertEquals("actor Counter cannot be saved: field 'link' holds an ActorRef", inEnum.getMessage());
     }
 
     @Test void messagesSentTogetherToANewKeyKeepTheirOrder() throws Exception {
