@@ -146,7 +146,8 @@ final class NioReadinessGroup implements AutoCloseable, LocalityCarrierPool.Carr
     }
 
     OresFuture<Integer> watchDirection(SelectableChannel channel, int interestOps, long deadlineNanos) {
-        if (interestOps != SelectionKey.OP_READ && interestOps != SelectionKey.OP_WRITE) {
+        if (interestOps != SelectionKey.OP_READ && interestOps != SelectionKey.OP_WRITE
+                && interestOps != SelectionKey.OP_CONNECT) {
             throw new IllegalArgumentException("a duplex watch must select one socket direction");
         }
         return watch(channel, interestOps, true, deadlineNanos);
