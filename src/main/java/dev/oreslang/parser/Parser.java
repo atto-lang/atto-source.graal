@@ -1523,15 +1523,19 @@ public final class Parser {
                         || typeFirstReceiverAhead())) {
                 // Out-of-line receiver method: `mtd (self: Owner) name(...) ...`
                 // or `mtd (Owner self) name(...) ...` attaches an ordinary
-                // instance method to the nominal class or actor Owner.
+                // instance method to the nominal class or actor Owner. With `mut` it may
+                // write the object, without it may not, and `mtd (Owner)` leaves that to
+                // the body, as a method without a written receiver does.
                 Token head = advance(); // contextual mtd
                 consume(LPAREN, "expected '(' before out-of-line method receiver");
                 String owner;
+                boolean writable = match(MUT);
+                boolean readonly = !writable;
                 if (check(IDENT)) {
                     owner = consumeTypeDeclarationName("expected receiver class name");
-                    consume(SELF, "out-of-line method receiver must be named 'self'");
+                    if (!writable && check(RPAREN)) readonly = false;
+                    else consume(SELF, "out-of-line method receiver must be named 'self'");
                 } else {
-                    match(MUT); // `mut self`: an exclusive receiver (also inferred for field-mutating bodies)
                     if (!match(SELF)) {
                         throw error(peek(), "out-of-line method receiver must be named 'self'");
                     }
@@ -1540,6 +1544,14 @@ public final class Parser {
                 }
                 consume(RPAREN, "expected ')' after out-of-line method receiver");
                 Ast.MethodDecl method = parseMethod(annotations, modifiers);
+                if (readonly && method.annotations().stream().noneMatch(a -> a.name().equals("$ReadonlySelf"))) {
+                    List<Ast.Annotation> promised = new ArrayList<>(method.annotations());
+                    promised.add(new Ast.Annotation("$ReadonlySelf", List.of()));
+                    method = new Ast.MethodDecl(method.name(), method.visibility(), method.isStatic(), method.isAbstract(),
+                            method.async(), method.suspends(), method.structural(), method.explicitReceiverType(),
+                            method.genericParameters(), method.parameters(), method.returnType(), promised,
+                            method.body(), method.effects(), method.critical());
+                }
                 outOfLineMethods.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(method);
                 outOfLineHeads.putIfAbsent(owner, head);
                 continue;
@@ -3020,13 +3032,17 @@ public final class Parser {
     }
 
     /**
-     * `mtd (Owner self)` whose Owner this file defines. With an Owner from
-     * another file the method stays on the cross-file binding path.
+     * `mtd (Owner self)`, `mtd (mut Owner self)` or `mtd (Owner)` whose Owner this file
+     * defines. With an Owner from another file the method stays on the cross-file binding path.
      */
     private boolean typeFirstReceiverAhead() {
-        if (current + 4 >= tokens.size() || tokens.get(current + 2).type() != IDENT
-                || tokens.get(current + 3).type() != SELF || tokens.get(current + 4).type() != RPAREN) return false;
-        String owner = tokens.get(current + 2).lexeme();
+        int at = current + 2;
+        boolean writable = tokens.get(at).type() == MUT;
+        if (writable) at++;
+        if (at + 2 >= tokens.size() || tokens.get(at).type() != IDENT) return false;
+        boolean named = tokens.get(at + 1).type() == SELF && tokens.get(at + 2).type() == RPAREN;
+        if (!named && (writable || tokens.get(at + 1).type() != RPAREN)) return false;
+        String owner = tokens.get(at).lexeme();
         for (int i = 1; i + 1 < tokens.size(); i++) {
             Token.Type kind = tokens.get(i).type();
             if ((kind != CLASS && kind != ACTOR) || !tokens.get(i + 1).lexeme().equals(owner)) continue;
@@ -7566,6 +7582,7 @@ public final class Parser {
     private Ast.Stmt parseStatement() {
         rejectUnsupportedAcceleratorSyntax();
         if (conditionalReturnHere()) return parseConditionalReturn();
+        rejectArrowWithoutSet();
         if (insideStateContainer() && isContextualIdentifier("handle_state") && checkNext(LPAREN)) {
             Object lowered = parseHandleState(true);
             match(SEMICOLON);
@@ -8938,7 +8955,42 @@ public final class Parser {
         return new Ast.NameExpr(((Ast.NameExpr) place).name());
     }
 
+    /**
+     * {@code a <- b;} is not an assignment. Without this check it reads as the comparison {@code a < -b},
+     * whose result nobody uses, so a forgotten {@code set} would lose the update without an error.
+     */
+    private void rejectArrowWithoutSet() {
+        if (!check(IDENT) && !check(SELF)) return;
+        int at = current + 1;
+        boolean element = false;
+        while (true) {
+            Token.Type type = tokens.get(at).type();
+            if (type == DOT && tokens.get(at + 1).type() == IDENT) {
+                element = false;
+                at += 2;
+            } else if (type == LBRACKET) {
+                int depth = 0;
+                do {
+                    type = tokens.get(at++).type();
+                    if (type == LBRACKET) depth++;
+                    else if (type == RBRACKET) depth--;
+                    else if (type == EOF) return;
+                } while (depth > 0);
+                element = true;
+            } else {
+                break;
+            }
+        }
+        if (tokens.get(at).type() != LT || tokens.get(at + 1).type() != MINUS
+                || !adjacent(tokens.get(at), tokens.get(at + 1))) return;
+        throw error(tokens.get(at), element
+                ? "E_ARROW_NEEDS_SET: an element is replaced with '=', as in 'items[0] = value'"
+                : "E_ARROW_NEEDS_SET: write 'set' before the name, as in 'set a <- value', "
+                        + "or 'let' to declare a new name");
+    }
+
     private Ast.Expr parseForUpdate() {
+        rejectArrowWithoutSet();
         if (explicitLocalUpdateHere()) return parseExplicitLocalUpdate();
         int mark = current;
         if (check(IDENT)) {
