@@ -4288,9 +4288,9 @@ public final class TypeChecker {
 
         if (nominalEnums != null
                 && nominalEnums.enums().containsKey(name)) {
-            // An enum of plain data is only a type (atto-spec S-73). It gives the
-            // actor no function, state or authority. Mail is checked separately.
-            // An ActorRef is authority, which an untrusted actor may not hold.
+            // Such an enum is only a type (atto-spec S-73). It gives the actor no
+            // function or state, and an ActorRef in it only what the actor could
+            // hold in a field of its own. An untrusted actor may not hold one.
             if (isPlainDataEnum(name, lexicalClassOrigin.actorKind() != Ast.ActorKind.UNTRUSTED)) return;
             throw new IllegalArgumentException(
                     "actor '" + lexicalClassOrigin.name()
@@ -4309,8 +4309,10 @@ public final class TypeChecker {
     }
 
     /**
-     * Every payload is an int, bool, String, double, ActorRef, another such enum,
-     * or a record of these. This is the one rule for an enum in an actor: as
+     * Every payload is an int, bool, String, double, the ActorRef of a
+     * declared actor, another such enum, or a record of these. All of them may be
+     * copied, so the enum may be too: an ActorRef is a handle and not the owner of
+     * its actor. This is the one rule for an enum in an actor: as
      * state, as mail, as an argument of init and in its code.
      */
     private boolean isPlainDataEnum(String name, boolean actorRefs, Set<String> visited) {
@@ -4322,9 +4324,8 @@ public final class TypeChecker {
             for (Ast.TypeRef part : payload.isRecordType()
                     ? payload.recordMembers().values() : List.of(payload)) {
                 if (part.isBorrow() || part.inferArguments()) return false;
-                if (part.name().equals("ActorRef") && part.arguments().size() == 1) {
-                    if (!actorRefs || findClass("ActorRef") != null) return false;
-                    actorClassForRef((Named) resolve(part, Set.of(), null));
+                if (isDeclaredActorRef(part)) {
+                    if (!actorRefs) return false;
                     continue;
                 }
                 if (!part.arguments().isEmpty()) return false;
@@ -4335,6 +4336,46 @@ public final class TypeChecker {
             }
         }
         return true;
+    }
+
+    /** ActorRef itself, or an enum of this program with one in the payload of any case. */
+    private boolean holdsActorRef(String name, Set<String> visited) {
+        if (name.equals("ActorRef")) return true;
+        if (nominalEnums == null || !visited.add(name)) return false;
+        NominalEnumRegistry.EnumType enumeration = nominalEnums.enums().get(name);
+        if (enumeration == null) {
+            NominalEnumRegistry.Case variant = nominalEnums.caseOrNull(name);
+            return variant != null && holdsActorRef(variant.owner(), visited);
+        }
+        return enumeration.cases().stream().anyMatch(each -> holdsActorRef(each.payload(), visited));
+    }
+
+    private boolean holdsActorRef(Ast.TypeRef type, Set<String> visited) {
+        if (type == null) return false;
+        if (type.isRecordType()) {
+            return type.recordMembers().values().stream().anyMatch(each -> holdsActorRef(each, visited));
+        }
+        Ast.TypeAliasDecl alias = findTypeAlias(type.name());
+        return holdsActorRef(type.name(), visited)
+                || alias != null && visited.add("alias " + type.name()) && holdsActorRef(alias.target(), visited)
+                || type.arguments().stream().anyMatch(each -> holdsActorRef(each, visited));
+    }
+
+    private boolean isDeclaredActorRef(Type type) {
+        if (!(type instanceof Named ref) || !ref.name().equals("ActorRef") || ref.arguments().size() != 1
+                || findClass("ActorRef") != null || findTypeAlias("ActorRef") != null
+                || !(ref.arguments().getFirst() instanceof Named target) || !target.arguments().isEmpty()) return false;
+        Ast.ClassDecl actor = findClass(target.name());
+        return actor != null && actor.actorKind() != Ast.ActorKind.NONE;
+    }
+
+    private boolean isDeclaredActorRef(Ast.TypeRef type) {
+        if (!type.name().equals("ActorRef") || type.arguments().size() != 1
+                || findClass("ActorRef") != null || findTypeAlias("ActorRef") != null) return false;
+        Ast.TypeRef target = type.arguments().getFirst();
+        if (target.isBorrow() || target.inferArguments() || !target.arguments().isEmpty()) return false;
+        Ast.ClassDecl actor = findClass(target.name());
+        return actor != null && actor.actorKind() != Ast.ActorKind.NONE;
     }
 
     /**
@@ -14949,11 +14990,10 @@ public final class TypeChecker {
                 self);
     }
 
-    /** A record pattern may copy an immutable scalar, an ActorRef or an enum of plain data out of the record. */
+    /** A record pattern may copy an immutable scalar, an ActorRef or an enum of these out of the record. */
     private boolean isCopyableRecordField(Type type) {
-        return type == Primitive.INT || type == Primitive.BOOL || type == Primitive.STRING
-                || type == Primitive.FLOAT || type instanceof StringLiteral
-                || type instanceof Named ref && ref.name().equals("ActorRef") && ref.arguments().size() == 1
+        return type == Primitive.INT || type == Primitive.BOOL || type == Primitive.STRING || type == Primitive.FLOAT
+                || type instanceof StringLiteral || isDeclaredActorRef(type)
                 || type instanceof Named named && named.arguments().isEmpty()
                 && (named.name().equals("$builtin$Symbol") || isPlainDataEnum(named.name()));
     }
@@ -20653,8 +20693,9 @@ public final class TypeChecker {
     private boolean assignable(Type actual, Type expected) {
         // Any is the open top type for owned values (borrows never widen to Any).
         if (isAnyTop(expected) && !(actual instanceof Borrow)) return true;
-        // A value of unproven type T is not evidence of an actor handle, also inside Option or Array.
-        if (Types.containsGeneric(actual) && Types.containsActorRef(expected) && !actual.equals(expected)) return false;
+        // A value of unproven type T is not evidence of an actor handle, also inside Option, Array or an enum.
+        if (Types.containsGeneric(actual) && !actual.equals(expected)
+                && Types.containsNamed(expected, name -> holdsActorRef(name, new java.util.HashSet<>()))) return false;
         // A negative constraint requires positive evidence that values are disjoint.
         // The generic/Unknown and dynamic compatibility paths below are not evidence.
         if (expected instanceof Types.Not) return Types.isAssignable(actual, expected);

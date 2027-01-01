@@ -287,7 +287,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         synchronized (membership) {
             if (nodes.containsKey(node.name())) throw new IllegalArgumentException("duplicate node " + node.name());
             ActorRuntime.SourceUpgradeIdentity code = node.executor().upgradeIdentity(actorType);
-            requireSavable(actorType, code);
+            requireSavable(actorType, node.executor());
             for (AttoKeyedActorShardsV1.Node other : nodes.values()) {
                 ActorRuntime.SourceUpgradeIdentity present = other.executor().upgradeIdentity(actorType);
                 requireSwitch(present, other.name(), code, node.name());
@@ -323,7 +323,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         synchronized (membership) {
             if (used || closed) return false;
             ActorRuntime.SourceUpgradeIdentity code = start.getFirst().executor().upgradeIdentity(actorType);
-            requireSavable(actorType, code);
+            requireSavable(actorType, start.getFirst().executor());
             // The host goes on sending what it was built to send.
             if (!code.messageAbiSha256().equals(nodes.values().iterator().next().executor().upgradeIdentity(actorType).messageAbiSha256()))
                 throw new IllegalArgumentException("the version receives other messages");
@@ -473,7 +473,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 ActorRuntime.SourceUpgradeIdentity code = version.upgradeIdentity(actorType);
                 descriptor = saved.codeGeneration().equals(schema(code)) ? code.stateDescriptor()
                         : version.checkpointStateDescriptor(actorType, saved.sample());
-                requireSavable(actorType, code);
+                requireSavable(actorType, version);
                 conversion(actorType, saved.codeGeneration(), saved.sample(), version, versions);
             } catch (RuntimeException failure) {
                 problem = failure.getMessage();
@@ -502,11 +502,10 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     }
 
     /** Saved state outlives the actors it names, so refuse before the first message is accepted. */
-    private static void requireSavable(String actorType, ActorRuntime.SourceUpgradeIdentity code) {
-        if (code.stateDescriptor() == null) return;
-        for (var field : AttoActorStateMigratorV1.Descriptor.parse(code.stateDescriptor()).fields())
-            if (field.type().startsWith("ActorRef<")) throw new IllegalArgumentException(
-                    "actor " + actorType + " cannot be saved: field '" + field.name() + "' holds an ActorRef");
+    private static void requireSavable(String actorType, ActorRuntime.ActorCodeExecutor version) {
+        if (version.upgradeIdentity(actorType).stateDescriptor() == null) return;
+        for (String field : version.stateFieldsWithReferences(actorType))
+            throw new IllegalArgumentException("actor " + actorType + " cannot be saved: field '" + field + "' holds an ActorRef");
     }
 
     private static String schema(ActorRuntime.SourceUpgradeIdentity code) { return "state:" + code.stateSchemaSha256(); }

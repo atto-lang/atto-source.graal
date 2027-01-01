@@ -90,6 +90,10 @@ abstract class AttoDelegatingActorExecutorV1 implements ActorRuntime.ActorCodeEx
         return delegate.checkpointStateDescriptor(type, snapshot);
     }
 
+    @Override public java.util.List<String> stateFieldsWithReferences(String type) {
+        return delegate.stateFieldsWithReferences(type);
+    }
+
     @Override public ActorRuntime.ActorOwnedGuestState restoreActorState(
             String type, byte[] snapshot, ActorRuntime.ActorContext<Object> context) throws Exception {
         return delegate.restoreActorState(type, snapshot, context);

@@ -1191,6 +1191,13 @@ public final class OresEvalRootNode extends RootNode {
             return new dev.oreslang.runtime.AttoActorStateMigratorV1.Descriptor(actorTypeName, fields).canonical();
         }
 
+        @Override
+        public List<String> stateFieldsWithReferences(String actorTypeName) {
+            return checkpointFields(requireLocalActorClass(actorTypeName)).stream()
+                    .filter(SourceActorCheckpointCodecV1.Field::mayHoldReference)
+                    .map(SourceActorCheckpointCodecV1.Field::name).toList();
+        }
+
         /** The {@code upgrade from} or {@code downgrade to} block of {@code klass} that names this schema. */
         private ActorMigration migrationBlock(Ast.ClassDecl klass, boolean reverse, String descriptor) {
             Map<String, String> schema = ActorMigration.schema(migrationFields(descriptor));
