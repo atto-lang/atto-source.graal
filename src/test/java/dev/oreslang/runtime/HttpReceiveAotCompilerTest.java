@@ -29,7 +29,7 @@ final class HttpReceiveAotCompilerTest {
     void generatedSharedAndIsolatedReceivesRunImportedHelpersOverRealHttp() throws Exception {
         write("wire.atto", """
                 define pub module wire as
-                  pub fnc send(take! HttpExchange mut exchange, int status, String body): Future<void> {
+                  pub fnc send(mut HttpExchange exchange, int status, String body): Future<void> {
                     return exchange.respond(status, "text/plain; charset=utf-8", body);
                   }
                 end
@@ -48,7 +48,7 @@ final class HttpReceiveAotCompilerTest {
                 import module wire from "./wire.atto";
                 import module view from "./view.atto";
                 define pub module reply as
-                  pub fnc text(take! HttpExchange mut exchange, int status, String body): Future<void> {
+                  pub fnc text(mut HttpExchange exchange, int status, String body): Future<void> {
                     return wire.send(take! exchange, status, body);
                   }
                   pub fnc rendered(mut HttpExchange exchange, int status, view.Message message): Future<void> {
