@@ -4379,6 +4379,9 @@ public final class ActorRuntime implements AutoCloseable {
                     "actor executor does not describe checkpoints");
         }
 
+        /** The state fields that can hold an {@code ActorRef}, also inside an enum. Such state cannot be stored. */
+        default List<String> stateFieldsWithReferences(String actorTypeName) { return List.of(); }
+
         /**
          * Rebuild actor-owned state from a checkpoint produced under the same
          * state schema, instead of running the candidate's initializer. The
@@ -9659,8 +9662,14 @@ public final class ActorRuntime implements AutoCloseable {
                 bytes = Math.addExact(bytes, 32L);
             } else if (value instanceof Long || value instanceof Boolean) {
                 bytes = Math.addExact(bytes, 16L);
+            } else if (value instanceof NominalEnumValue nominal && nominal.isPlainData()) {
+                for (ActorRuntime.ActorRef<?> ref : nominal.actorRefs())
+                    if (!ref.ownedBy(this)) throw new SecurityException("foreign runtime ActorRef startup argument");
+                // A saturated size must fail the bound below, not overflow.
+                bytes = Math.addExact(bytes, Math.min(nominal.transportLogicalBytes(), Integer.MAX_VALUE));
             } else {
-                throw new IllegalArgumentException("actor startup argument must be immutable scalar or local ActorRef");
+                throw new IllegalArgumentException(
+                        "actor startup argument must be an immutable scalar, a local ActorRef or an enum of plain data");
             }
         }
         if (bytes > 1024L * 1024L) throw new IllegalArgumentException("actor startup packet exceeds byte bound");
@@ -11891,7 +11900,7 @@ public final class ActorRuntime implements AutoCloseable {
             int depth) {
         requireGraphDepth(depth);
         if (value == null || isScalar(value)
-                || value instanceof ActorRuntime.ActorRef<?>) return;
+                || value instanceof ActorRuntime.ActorRef<?> || holdsActorRefs(value)) return;
         // Raw ActorGroup join authority belongs to the CONTROL plane. Keep
         // this transport-specific walker fail-closed on its own so a future
         // validation-order refactor cannot reopen DATA capability transport.
@@ -11974,6 +11983,11 @@ public final class ActorRuntime implements AutoCloseable {
             int depth) {
         requireGraphDepth(depth);
         if (value == null || isScalar(value)) return;
+        if (holdsActorRefs(value)) {
+            for (ActorRuntime.ActorRef<?> ref : ((NominalEnumValue) value).actorRefs())
+                requireSharedMutexPayloadSafe(ref, visiting, depth + 1);
+            return;
+        }
 
         // SharedMutex payload inspection is an independent DATA authorization
         // boundary. Do not rely on requireOwnedActorRefs() running later.
@@ -12061,6 +12075,11 @@ public final class ActorRuntime implements AutoCloseable {
             int depth) {
         requireGraphDepth(depth);
         if (value == null || isScalar(value)) return;
+        if (holdsActorRefs(value)) {
+            for (ActorRuntime.ActorRef<?> ref : ((NominalEnumValue) value).actorRefs())
+                requireOwnedActorRefs(ref, visiting, depth + 1);
+            return;
+        }
         if (value instanceof ActorRuntime.ActorRef<?> ref) {
             if (!ref.ownedBy(this)) {
                 throw new IllegalArgumentException(
@@ -12115,6 +12134,11 @@ public final class ActorRuntime implements AutoCloseable {
             int depth) {
         requireGraphDepth(depth);
         if (value == null || isScalar(value)) return;
+        if (holdsActorRefs(value)) {
+            for (ActorRuntime.ActorRef<?> ref : ((NominalEnumValue) value).actorRefs())
+                requireOwnedSharedHandles(ref, visiting, depth + 1);
+            return;
+        }
         if (value instanceof ActorRuntime.ActorRef<?> ref) {
             if (!ref.ownedBy(this)) {
                 throw new IllegalArgumentException(
@@ -12204,7 +12228,7 @@ public final class ActorRuntime implements AutoCloseable {
             int depth) {
         requireGraphDepth(depth);
         if (value == null || isScalar(value)
-                || value instanceof ActorRuntime.ActorRef<?>
+                || value instanceof ActorRuntime.ActorRef<?> || holdsActorRefs(value)
                 || value instanceof SyncCell<?>) return;
         if (value instanceof OresMutex.Shared<?> sharedMutex) {
             if (!out.add(sharedMutex)) return;
@@ -12323,7 +12347,8 @@ public final class ActorRuntime implements AutoCloseable {
             IdentityHashMap<Object, Boolean> visiting,
             int depth) {
         requireGraphDepth(depth);
-        if (value == null || isScalar(value) || value instanceof ActorRuntime.ActorRef<?>) return;
+        if (value == null || isScalar(value) || value instanceof ActorRuntime.ActorRef<?>
+                || holdsActorRefs(value)) return;
         if (value instanceof ActorRuntime.ActorHandle<?>
                 || value instanceof ActorRuntime.ActorControlHandle
                 || value instanceof ActorRuntime.ContinuationTarget
@@ -12419,7 +12444,7 @@ public final class ActorRuntime implements AutoCloseable {
                     + "they cannot cross actor mailboxes");
         }
         if (value == null || isScalar(value)
-                || value instanceof ActorRuntime.ActorRef<?>
+                || value instanceof ActorRuntime.ActorRef<?> || holdsActorRefs(value)
                 || value instanceof Shared<?>
                 || value instanceof SyncCell<?>
                 || value instanceof OresMutex.Shared<?>) {
@@ -12495,7 +12520,7 @@ public final class ActorRuntime implements AutoCloseable {
             int depth) {
         requireGraphDepth(depth);
         if (value == null || isScalar(value)) return;
-        if (value instanceof ActorRuntime.ActorRef<?>
+        if (value instanceof ActorRuntime.ActorRef<?> || holdsActorRefs(value)
                 || value instanceof ActorRuntime.ActorGroupJoinCapability
                 || value instanceof Shared<?>
                 || value instanceof SyncCell<?>
@@ -12543,7 +12568,7 @@ public final class ActorRuntime implements AutoCloseable {
         requireGraphDepth(depth);
         requireGraphNodeCapacity(budget[0], 1L);
         budget[0]++;
-        if (isScalar(value)) return value;
+        if (isScalar(value) || holdsActorRefs(value)) return value;
         // This concrete HAMT accepts only runtime-verified immutable values.
         // Shared transport may retain its root; PRIVATE/UNTRUSTED still
         // descend through Map in isolateCopy and obtain fresh containers.
@@ -12636,7 +12661,7 @@ public final class ActorRuntime implements AutoCloseable {
         requireGraphNodeCapacity(state.visited, 1L);
         state.visited++;
         state.deepest = Math.max(state.deepest, depth);
-        if (isScalar(value)) return value;
+        if (isScalar(value) || holdsActorRefs(value)) return value;
         if (value instanceof ActorRuntime.SyncCell<?>) {
             throw new IllegalArgumentException("private actors cannot receive shared SyncCell values");
         }
@@ -13036,6 +13061,14 @@ public final class ActorRuntime implements AutoCloseable {
             return bytes;
         }
         return 64L;
+    }
+
+    /**
+     * An enum of plain data with an ActorRef in it. Like an ActorRef it is
+     * shared and never copied, and each check of an ActorRef applies to its refs.
+     */
+    private static boolean holdsActorRefs(Object value) {
+        return value instanceof NominalEnumValue nominal && !nominal.actorRefs().isEmpty();
     }
 
     private static boolean isScalar(Object value) {

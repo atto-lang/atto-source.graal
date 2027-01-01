@@ -2973,7 +2973,7 @@ public final class TypeChecker {
         // State metadata must NEVER be typechecked as ordinary actor fields.
         // Only a compiler-issued, turn/incarnation-bound physical state region
         // and verified non-suspending critical loan may lower these fields.
-        dev.oreslang.runtime.ActorStartupProfile.init(klass);
+        dev.oreslang.runtime.ActorStartupProfile.init(klass, this::isPlainDataEnum);
         dev.oreslang.runtime.SealedScalarState.validateActor(klass);
         Ast.ActorMessageContract protocol = klass.actorMessageContract();
         boolean unaryHttp = klass.actorConcurrency().unaryHttp();
@@ -3463,7 +3463,7 @@ public final class TypeChecker {
             throw new IllegalArgumentException(
                     "actor superclasses must be stateless actor types: " + parent.name());
         }
-        if (dev.oreslang.runtime.ActorStartupProfile.init(parent) != null)
+        if (dev.oreslang.runtime.ActorStartupProfile.init(parent, this::isPlainDataEnum) != null)
             throw new IllegalArgumentException("actor superclasses cannot declare positional init hooks");
         for (Ast.TypeRef ancestor : parent.parents()) {
             Ast.ClassDecl next = resolveClassParent(ancestor, parent);
@@ -4257,10 +4257,10 @@ public final class TypeChecker {
 
         if (nominalEnums != null
                 && nominalEnums.enums().containsKey(name)) {
-            // An enum of plain data is only a type (atto-spec S-73). It gives the
-            // actor no function, state or authority. Mail is checked separately.
-            if (isPlainDataEnum(name)
-                    && lexicalClassOrigin.actorKind() != Ast.ActorKind.UNTRUSTED) return;
+            // Such an enum is only a type (atto-spec S-73). It gives the actor no
+            // function or state, and an ActorRef in it only what the actor could
+            // hold in a field of its own. An untrusted actor may not hold one.
+            if (isPlainDataEnum(name, lexicalClassOrigin.actorKind() != Ast.ActorKind.UNTRUSTED)) return;
             throw new IllegalArgumentException(
                     "actor '" + lexicalClassOrigin.name()
                             + "' cannot use same-file nominal enum '" + name
@@ -4269,12 +4269,22 @@ public final class TypeChecker {
     }
 
     private boolean isPlainDataEnum(String name) {
-        return nominalEnums != null && nominalEnums.enums().containsKey(name)
-                && isPlainDataEnum(name, new java.util.HashSet<>());
+        return isPlainDataEnum(name, true);
     }
 
-    /** Every payload is an int, bool, String, another such enum, or a record of these. */
-    private boolean isPlainDataEnum(String name, Set<String> visited) {
+    private boolean isPlainDataEnum(String name, boolean actorRefs) {
+        return nominalEnums != null && nominalEnums.enums().containsKey(name)
+                && isPlainDataEnum(name, actorRefs, new java.util.HashSet<>());
+    }
+
+    /**
+     * Every payload is an int, bool, String, double, the ActorRef of a
+     * declared actor, another such enum, or a record of these. All of them may be
+     * copied, so the enum may be too: an ActorRef is a handle and not the owner of
+     * its actor. This is the one rule for an enum in an actor: as
+     * state, as mail, as an argument of init and in its code.
+     */
+    private boolean isPlainDataEnum(String name, boolean actorRefs, Set<String> visited) {
         // One visit per enum: layers of enums can name each other exponentially often.
         if (!visited.add(name)) return true;
         for (NominalEnumRegistry.Case variant : nominalEnums.requireEnum(name).cases()) {
@@ -4282,13 +4292,59 @@ public final class TypeChecker {
             if (payload == null) continue;
             for (Ast.TypeRef part : payload.isRecordType()
                     ? payload.recordMembers().values() : List.of(payload)) {
-                if (part.isBorrow() || part.inferArguments() || !part.arguments().isEmpty()) return false;
-                if (Set.of("int", "bool", "String", "string").contains(part.name())) continue;
+                if (part.isBorrow() || part.inferArguments()) return false;
+                if (isDeclaredActorRef(part)) {
+                    if (!actorRefs) return false;
+                    continue;
+                }
+                if (!part.arguments().isEmpty()) return false;
+                // The parser reads `double` as float.
+                if (Set.of("int", "bool", "String", "string", "float").contains(part.name())) continue;
                 if (!nominalEnums.enums().containsKey(part.name())
-                        || !isPlainDataEnum(part.name(), visited)) return false;
+                        || !isPlainDataEnum(part.name(), actorRefs, visited)) return false;
             }
         }
         return true;
+    }
+
+    /** ActorRef itself, or an enum of this program with one in the payload of any case. */
+    private boolean holdsActorRef(String name, Set<String> visited) {
+        if (name.equals("ActorRef")) return true;
+        if (nominalEnums == null || !visited.add(name)) return false;
+        NominalEnumRegistry.EnumType enumeration = nominalEnums.enums().get(name);
+        if (enumeration == null) {
+            NominalEnumRegistry.Case variant = nominalEnums.caseOrNull(name);
+            return variant != null && holdsActorRef(variant.owner(), visited);
+        }
+        return enumeration.cases().stream().anyMatch(each -> holdsActorRef(each.payload(), visited));
+    }
+
+    private boolean holdsActorRef(Ast.TypeRef type, Set<String> visited) {
+        if (type == null) return false;
+        if (type.isRecordType()) {
+            return type.recordMembers().values().stream().anyMatch(each -> holdsActorRef(each, visited));
+        }
+        Ast.TypeAliasDecl alias = findTypeAlias(type.name());
+        return holdsActorRef(type.name(), visited)
+                || alias != null && visited.add("alias " + type.name()) && holdsActorRef(alias.target(), visited)
+                || type.arguments().stream().anyMatch(each -> holdsActorRef(each, visited));
+    }
+
+    private boolean isDeclaredActorRef(Type type) {
+        if (!(type instanceof Named ref) || !ref.name().equals("ActorRef") || ref.arguments().size() != 1
+                || findClass("ActorRef") != null || findTypeAlias("ActorRef") != null
+                || !(ref.arguments().getFirst() instanceof Named target) || !target.arguments().isEmpty()) return false;
+        Ast.ClassDecl actor = findClass(target.name());
+        return actor != null && actor.actorKind() != Ast.ActorKind.NONE;
+    }
+
+    private boolean isDeclaredActorRef(Ast.TypeRef type) {
+        if (!type.name().equals("ActorRef") || type.arguments().size() != 1
+                || findClass("ActorRef") != null || findTypeAlias("ActorRef") != null) return false;
+        Ast.TypeRef target = type.arguments().getFirst();
+        if (target.isBorrow() || target.inferArguments() || !target.arguments().isEmpty()) return false;
+        Ast.ClassDecl actor = findClass(target.name());
+        return actor != null && actor.actorKind() != Ast.ActorKind.NONE;
     }
 
     /**
@@ -6364,7 +6420,8 @@ public final class TypeChecker {
                                     + "request-dispatch adapter yet. Use an explicit transport "
                                     + "binding once the runtime provides one.");
                 }
-                var startup = dev.oreslang.runtime.ActorStartupProfile.requireArity(actorClass, created.arguments().size());
+                var startup = dev.oreslang.runtime.ActorStartupProfile.requireArity(
+                        actorClass, created.arguments().size(), this::isPlainDataEnum);
                 for (int i = 0; i < startup.size(); i++) {
                     var expression = created.arguments().get(i);
                     if (expression instanceof Ast.NamedArgExpr || expression instanceof Ast.SpreadExpr)
@@ -10051,6 +10108,9 @@ public final class TypeChecker {
                     } else if (result == null) {
                         result = actual;
                     } else {
+                        // One arm with a String literal and one with another String is a String.
+                        if (actual instanceof StringLiteral && result == Primitive.STRING) actual = result;
+                        else if (actual == Primitive.STRING && result instanceof StringLiteral) result = actual;
                         requireReadonlyCapabilityPreserved(actual, result, "value match arm");
                         requireAssignable(actual, result, "value match arm");
                         requireAssignable(result, actual, "value match arm");
@@ -13575,9 +13635,8 @@ public final class TypeChecker {
             validateActorCallableBoundaryType(argument, actorKind, false, where + " type argument", depth + 1, budget);
         }
 
-        // A declared enum is not an opaque runtime capability. Only closed
-        // families with exact immutable scalar payloads are candidates for
-        // trusted local transport; check every case, even inactive cases.
+        // A declared enum is not an opaque runtime capability. Every case must
+        // be plain data, even one that is never sent.
         if (nominalEnums != null && named.arguments().isEmpty()) {
             NominalEnumRegistry.EnumType enumeration =
                     nominalEnums.enums().get(named.name());
@@ -13586,11 +13645,11 @@ public final class TypeChecker {
                 if (variant != null) enumeration = nominalEnums.requireEnum(variant.owner());
             }
             if (enumeration != null) {
-                if (!isLocalScalarEnumFamily(enumeration)) {
+                if (!isPlainDataEnum(enumeration.name())) {
                     throw new IllegalArgumentException(
                             "ACTOR_ADT_PAYLOAD_TRANSPORT_UNSUPPORTED: " + where
-                                    + " cannot use non-scalar enum family '" + enumeration.name()
-                                    + "' across an actor boundary until its transport is verified");
+                                    + " cannot use enum '" + enumeration.name()
+                                    + "' across an actor boundary; each payload must be plain data");
                 }
                 // Untrusted inbound transport rejects even nominal enum
                 // symbols, pending authenticated schema/capability import.
@@ -13653,19 +13712,6 @@ public final class TypeChecker {
                         + "or an explicit serialization/copy contract");
     }
 
-    /** The initial guest transport slice uses exactly the same immutable
-     * payload domain as runtime NominalEnumValue, not a structural guess.
-     * Explicit built-in spellings only; aliases, generics and wrappers wait
-     * for their independently checked transfer profiles.
-     */
-    private static boolean isLocalScalarEnumFamily(NominalEnumRegistry.EnumType enumeration) {
-        return enumeration.cases().stream().allMatch(variant -> {
-            Ast.TypeRef payload = variant.payload();
-            return payload == null || (!payload.isBorrow() && !payload.inferArguments()
-                    && payload.arguments().isEmpty()
-                    && Set.of("int", "bool", "String", "string").contains(payload.name()));
-        });
-    }
 
     private boolean isSharedMutexPayloadSafe(
             Type type,
@@ -14870,10 +14916,10 @@ public final class TypeChecker {
                 self);
     }
 
-    /** A record pattern may copy an immutable scalar or an enum of plain data out of the record. */
+    /** A record pattern may copy an immutable scalar, an ActorRef or an enum of these out of the record. */
     private boolean isCopyableRecordField(Type type) {
-        return type == Primitive.INT || type == Primitive.BOOL || type == Primitive.STRING
-                || type instanceof StringLiteral
+        return type == Primitive.INT || type == Primitive.BOOL || type == Primitive.STRING || type == Primitive.FLOAT
+                || type instanceof StringLiteral || isDeclaredActorRef(type)
                 || type instanceof Named named && named.arguments().isEmpty()
                 && (named.name().equals("$builtin$Symbol") || isPlainDataEnum(named.name()));
     }
@@ -20530,8 +20576,9 @@ public final class TypeChecker {
     private boolean assignable(Type actual, Type expected) {
         // Any is the open top type for owned values (borrows never widen to Any).
         if (isAnyTop(expected) && !(actual instanceof Borrow)) return true;
-        // A value of unproven type T is not evidence of an actor handle, also inside Option or Array.
-        if (Types.containsGeneric(actual) && Types.containsActorRef(expected) && !actual.equals(expected)) return false;
+        // A value of unproven type T is not evidence of an actor handle, also inside Option, Array or an enum.
+        if (Types.containsGeneric(actual) && !actual.equals(expected)
+                && Types.containsNamed(expected, name -> holdsActorRef(name, new java.util.HashSet<>()))) return false;
         // A negative constraint requires positive evidence that values are disjoint.
         // The generic/Unknown and dynamic compatibility paths below are not evidence.
         if (expected instanceof Types.Not) return Types.isAssignable(actual, expected);
