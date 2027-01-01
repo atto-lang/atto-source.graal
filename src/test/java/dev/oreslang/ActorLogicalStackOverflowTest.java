@@ -136,7 +136,7 @@ final class ActorLogicalStackOverflowTest {
         int depth = LogicalStackQuota.segmentFrames() * 50;
         Run run = run("""
                 fnc count(n: int, acc: int): int {
-                  if (n == 0) { return acc; } fi
+                  if (n == 0) { return acc; }
                   return count(n - 1, acc + 1);
                 }
                 pub fnc main(): void {
@@ -153,7 +153,7 @@ final class ActorLogicalStackOverflowTest {
         int depth = LogicalStackQuota.segmentFrames() - 8;
         Run run = run("""
                 fnc sum(n: int): int {
-                  if (n == 0) { return 0; } fi
+                  if (n == 0) { return 0; }
                   return sum(n - 1) + 1;
                 }
                 pub fnc main(): void {
