@@ -13203,6 +13203,7 @@ public final class ActorRuntime implements AutoCloseable {
             // until their executor finally exits.
             for (ActorCell<?> cell : snapshot) cell.cancelQueuedScheduleOnShutdown();
         }
+        for (ActorCell<?> cell : snapshot) cell.discardSourceTurnsAfterClose();
         // A nested retirement handoff may have been queued before shutdownNow.
         // Claim publication here if no carrier won it; every actor stays rooted.
         for (ActorCell<?> cell : snapshot) cell.completeFinalizationOutsideLock();
@@ -15429,6 +15430,25 @@ public final class ActorRuntime implements AutoCloseable {
             completeFinalizationOutsideLock();
         }
 
+        /**
+         * No carrier takes a turn after the runtime closed. A source task whose next
+         * step is still queued must hear that, as if the step had been refused:
+         * otherwise this actor waits for a task that waits for a carrier.
+         * Nothing is queued later, because admission checks closed under the same lock.
+         */
+        private void discardSourceTurnsAfterClose() {
+            List<ActorContinuationLedger.Admission> unrun = new ArrayList<>();
+            synchronized (lifecycleLock) {
+                if (!closed.get() || carrierActive || finalized) return;
+                while (sourceTaskMailbox.drainOne(envelope -> {
+                    releaseMailboxSlot(true);
+                    unrun.add((ActorContinuationLedger.Admission) envelope.continuation());
+                })) { }
+            }
+            for (ActorContinuationLedger.Admission turn : unrun) turn.discard();
+            if (!unrun.isEmpty()) sourceTaskCleanupQuiesced();
+        }
+
         /** Caller must hold lifecycleLock. Both output reservation and
          * actual commit enforce this same revocable actor authority. */
         private boolean acceptsActorOutputLocked() {
@@ -15770,6 +15790,7 @@ public final class ActorRuntime implements AutoCloseable {
                         ref.physicalCarrierExitsPending.decrementAndGet();
                     }
                 }
+                if (closed.get()) discardSourceTurnsAfterClose();
                 completeFinalizationOutsideLock();
                 if (reschedule) schedule(carrierEntered);
             }
