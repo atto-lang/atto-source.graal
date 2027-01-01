@@ -3,7 +3,7 @@ fnc scalar(bool first): int {
     let int count = 0;
     value = sync task<int> {
         value = 100;
-        if first { count = 2; return 40; }
+        if first { count = 2; return 40; } fi
         count = 3;
         return 39;
     };

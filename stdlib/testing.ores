@@ -191,7 +191,7 @@ pub fnc run_suite(borrow TestSuite suite, borrow TestOptions options): RunSummar
   loop {
     if case_index >= suite.tests.size {
       break;
-    }
+    } fi
     val TestCase test_case = borrow! suite.tests[case_index];
     case_index = case_index + 1;
     let String full_name = suite_name + "/" + test_case.name;
@@ -309,7 +309,7 @@ pub fnc check_fuzz_int_cases(
   loop {
     if index >= samples {
       break;
-    }
+    } fi
 
     state = Integer.rem(state * 48271, 2147483647);
     let int generated = (Integer.rem(state, 200001)) - 100000;
