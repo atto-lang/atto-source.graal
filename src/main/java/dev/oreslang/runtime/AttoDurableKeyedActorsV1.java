@@ -1120,6 +1120,8 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
 
         Provisioner(ActorRuntime.ActorCodeExecutor delegate) { super(delegate); }
 
+        @Override public boolean lacksStorage(String type) { return false; }
+
         @Override ActorRuntime.ActorOwnedGuestState begin(
                 String type, ActorRuntime.ActorContext<Object> context, Start start) throws Exception {
             var state = super.begin(type, context, start);
@@ -1138,6 +1140,8 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             super(active.node.executor());
             this.active = active;
         }
+
+        @Override public boolean lacksStorage(String type) { return false; }
 
         @Override ActorRuntime.ActorOwnedGuestState begin(
                 String type, ActorRuntime.ActorContext<Object> context, Start start) throws Exception {
