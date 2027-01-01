@@ -213,6 +213,9 @@ atto-deploy stage  --cohort orders --image order-v2 --sha256 "$DIGEST"
 atto-deploy canary --cohort orders --steps 1,10,50,100 --samples 500 --step-timeout 120
 ```
 
+With `endpoint.trust(file)` it takes only signed versions, see
+[SOURCE_ACTOR_HOT_UPGRADE_V1](../SOURCE_ACTOR_HOT_UPGRADE_V1.md#signed-versions).
+
 - **The host loads the code.** `nodesFor` must check that the file has this
   SHA-256, and return nodes with names that the table does not use. What kind of
   file it is, is up to the host.

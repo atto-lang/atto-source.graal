@@ -1464,15 +1464,19 @@ public final class Parser {
                         || typeFirstReceiverAhead())) {
                 // Out-of-line receiver method: `mtd (self: Owner) name(...) ...`
                 // or `mtd (Owner self) name(...) ...` attaches an ordinary
-                // instance method to the nominal class or actor Owner.
+                // instance method to the nominal class or actor Owner. With `mut` it may
+                // write the object, without it may not, and `mtd (Owner)` leaves that to
+                // the body, as a method without a written receiver does.
                 Token head = advance(); // contextual mtd
                 consume(LPAREN, "expected '(' before out-of-line method receiver");
                 String owner;
+                boolean writable = match(MUT);
+                boolean readonly = !writable;
                 if (check(IDENT)) {
                     owner = consumeTypeDeclarationName("expected receiver class name");
-                    consume(SELF, "out-of-line method receiver must be named 'self'");
+                    if (!writable && check(RPAREN)) readonly = false;
+                    else consume(SELF, "out-of-line method receiver must be named 'self'");
                 } else {
-                    match(MUT); // `mut self`: an exclusive receiver (also inferred for field-mutating bodies)
                     if (!match(SELF)) {
                         throw error(peek(), "out-of-line method receiver must be named 'self'");
                     }
@@ -1481,6 +1485,14 @@ public final class Parser {
                 }
                 consume(RPAREN, "expected ')' after out-of-line method receiver");
                 Ast.MethodDecl method = parseMethod(annotations, modifiers);
+                if (readonly && method.annotations().stream().noneMatch(a -> a.name().equals("$ReadonlySelf"))) {
+                    List<Ast.Annotation> promised = new ArrayList<>(method.annotations());
+                    promised.add(new Ast.Annotation("$ReadonlySelf", List.of()));
+                    method = new Ast.MethodDecl(method.name(), method.visibility(), method.isStatic(), method.isAbstract(),
+                            method.async(), method.suspends(), method.structural(), method.explicitReceiverType(),
+                            method.genericParameters(), method.parameters(), method.returnType(), promised,
+                            method.body(), method.effects(), method.critical());
+                }
                 outOfLineMethods.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(method);
                 outOfLineHeads.putIfAbsent(owner, head);
                 continue;
@@ -2951,13 +2963,17 @@ public final class Parser {
     }
 
     /**
-     * `mtd (Owner self)` whose Owner this file defines. With an Owner from
-     * another file the method stays on the cross-file binding path.
+     * `mtd (Owner self)`, `mtd (mut Owner self)` or `mtd (Owner)` whose Owner this file
+     * defines. With an Owner from another file the method stays on the cross-file binding path.
      */
     private boolean typeFirstReceiverAhead() {
-        if (current + 4 >= tokens.size() || tokens.get(current + 2).type() != IDENT
-                || tokens.get(current + 3).type() != SELF || tokens.get(current + 4).type() != RPAREN) return false;
-        String owner = tokens.get(current + 2).lexeme();
+        int at = current + 2;
+        boolean writable = tokens.get(at).type() == MUT;
+        if (writable) at++;
+        if (at + 2 >= tokens.size() || tokens.get(at).type() != IDENT) return false;
+        boolean named = tokens.get(at + 1).type() == SELF && tokens.get(at + 2).type() == RPAREN;
+        if (!named && (writable || tokens.get(at + 1).type() != RPAREN)) return false;
+        String owner = tokens.get(at).lexeme();
         for (int i = 1; i + 1 < tokens.size(); i++) {
             Token.Type kind = tokens.get(i).type();
             if ((kind != CLASS && kind != ACTOR) || !tokens.get(i + 1).lexeme().equals(owner)) continue;
