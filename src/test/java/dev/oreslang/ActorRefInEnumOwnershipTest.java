@@ -107,6 +107,8 @@ final class ActorRefInEnumOwnershipTest {
         "susp fnc forge<T>(T x): void { val d = await spawn Started(x); } | task-safe data",
         "fnc forge(Mixed x, ActorRef<Desk> to): void { to.send(x); } | mailbox value",
         "susp fnc forge(): void { val Mixed x = Mixed.None; val d = await spawn Started(x); } | actor init argument",
+        "define enum Twin { Nobody, Peer { to: ActorRef<Log>, name: String } } fnc swap(Twin x, ActorRef<Desk> to): void { to.send(x); } | mailbox value",
+        "define enum Twin { Nobody, Peer { to: ActorRef<Log>, name: String } } susp fnc swap(): void { val d = await spawn Started(Twin.Nobody); } | actor init argument",
         "fnc pass(Link x, ActorRef<Desk> to): int { to.send(x); return look(x); } | ",
         "susp fnc pass(): int { val Link x = Link.Nobody; val d = await spawn Started(x); return look(x); } | ",
         "fnc pass(Link x, ActorRef<Desk> to): int { to.send(take! x); return look(x); } | E_MOVED"})

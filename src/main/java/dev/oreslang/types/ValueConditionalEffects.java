@@ -257,7 +257,9 @@ final class ValueConditionalEffects {
             if (dispatch != null) overrides(dispatch);
             // A closure that is called, or passed to a call, may run.
             if (call.callee() instanceof Ast.LambdaExpr lambda) closure(lambda);
-            for (var argument : call.arguments()) if (argument instanceof Ast.LambdaExpr lambda) closure(lambda);
+            for (var argument : DirectNamedCallV1.sourceArguments(call.arguments())) {
+                if (argument instanceof Ast.LambdaExpr lambda) closure(lambda);
+            }
         }
 
         private void closure(Ast.LambdaExpr lambda) {
