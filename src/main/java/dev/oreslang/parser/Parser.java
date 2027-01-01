@@ -1464,15 +1464,19 @@ public final class Parser {
                         || typeFirstReceiverAhead())) {
                 // Out-of-line receiver method: `mtd (self: Owner) name(...) ...`
                 // or `mtd (Owner self) name(...) ...` attaches an ordinary
-                // instance method to the nominal class or actor Owner.
+                // instance method to the nominal class or actor Owner. With `mut` it may
+                // write the object, without it may not, and `mtd (Owner)` leaves that to
+                // the body, as a method without a written receiver does.
                 Token head = advance(); // contextual mtd
                 consume(LPAREN, "expected '(' before out-of-line method receiver");
                 String owner;
+                boolean writable = match(MUT);
+                boolean readonly = !writable;
                 if (check(IDENT)) {
                     owner = consumeTypeDeclarationName("expected receiver class name");
-                    consume(SELF, "out-of-line method receiver must be named 'self'");
+                    if (!writable && check(RPAREN)) readonly = false;
+                    else consume(SELF, "out-of-line method receiver must be named 'self'");
                 } else {
-                    match(MUT); // `mut self`: an exclusive receiver (also inferred for field-mutating bodies)
                     if (!match(SELF)) {
                         throw error(peek(), "out-of-line method receiver must be named 'self'");
                     }
@@ -1481,6 +1485,14 @@ public final class Parser {
                 }
                 consume(RPAREN, "expected ')' after out-of-line method receiver");
                 Ast.MethodDecl method = parseMethod(annotations, modifiers);
+                if (readonly && method.annotations().stream().noneMatch(a -> a.name().equals("$ReadonlySelf"))) {
+                    List<Ast.Annotation> promised = new ArrayList<>(method.annotations());
+                    promised.add(new Ast.Annotation("$ReadonlySelf", List.of()));
+                    method = new Ast.MethodDecl(method.name(), method.visibility(), method.isStatic(), method.isAbstract(),
+                            method.async(), method.suspends(), method.structural(), method.explicitReceiverType(),
+                            method.genericParameters(), method.parameters(), method.returnType(), promised,
+                            method.body(), method.effects(), method.critical());
+                }
                 outOfLineMethods.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(method);
                 outOfLineHeads.putIfAbsent(owner, head);
                 continue;
@@ -1843,8 +1855,9 @@ public final class Parser {
         } while (match(COMMA));
         if (grouped) consume(RPAREN, "expected ')' after grouped imports");
         Token from = consume(FROM, "expected 'from' in import");
-        if (!check(STRING)) throw error(from, "E_UNSUPPORTED: this compiler imports extensions and grouped names from files only");
-        String path = advance().lexeme();
+        String library = matchLibraryName();
+        if (library == null && !check(STRING)) throw error(from, "E_UNSUPPORTED: this compiler imports extensions and grouped names from files only");
+        String path = library == null ? advance().lexeme() : libraryPath(library);
         if (path.isBlank()) throw error(previous(), "import path cannot be empty");
         if (path.startsWith(dev.oreslang.imports.ImportRules.JAVA_PREFIX)
                 || path.startsWith(dev.oreslang.imports.ImportRules.PACKAGE_PREFIX)) {
@@ -2041,6 +2054,11 @@ public final class Parser {
         }
 
         consume(FROM, "expected 'from' in import");
+        String library = matchLibraryName();
+        if (library != null) {
+            consume(SEMICOLON, "expected ';' after library import");
+            return new Ast.ImportDecl(kind, names, wildcard, namespace, libraryPath(library));
+        }
         boolean isPackage = check(IDENT) && "pkg".equals(peek().lexeme());
         if (isPackage) advance();
         String path = consume(STRING, "expected quoted import path").lexeme();
@@ -2087,18 +2105,18 @@ public final class Parser {
     }
 
     /**
-     * Parses a compiler-owned source after {@code from}, or returns null and
-     * consumes nothing when the source is a file or a package.
+     * Reads a library name after {@code from}, as in {@code std.fs} or {@code "std.fs"}.
+     * Returns null and consumes nothing when the source is a file or a package.
      */
+    private String matchLibraryName() {
+        if (check(IDENT) && isLibraryLayer(peek().lexeme())) return parseLibraryName();
+        if (check(STRING) && peek().lexeme().matches("(core|alloc|std)\\.[^/]*")) return advance().lexeme();
+        return null;
+    }
+
     private Ast.ImportDecl parseLibraryNamespace(String selected, String alias) {
-        String name;
-        if (check(IDENT) && isLibraryLayer(peek().lexeme())) {
-            name = parseLibraryName();
-        } else if (check(STRING) && peek().lexeme().matches("(core|alloc|std)\\.[^/]*")) {
-            name = advance().lexeme();
-        } else {
-            return null;
-        }
+        String name = matchLibraryName();
+        if (name == null) return null;
         String path = libraryPath(name);
         String unit = path.substring(path.lastIndexOf('/') + 1);
         if (!selected.equals(unit))
@@ -2896,7 +2914,7 @@ public final class Parser {
         if (annotated && !sameType(type, annotationType)) {
             throw error(previous(), "@Ret type and return-first declared type disagree");
         }
-        return type;
+        return type.equals(Ast.TypeRef.simple("this")) ? Ast.TypeRef.receiver() : type;
     }
 
     /**
@@ -2945,13 +2963,17 @@ public final class Parser {
     }
 
     /**
-     * `mtd (Owner self)` whose Owner this file defines. With an Owner from
-     * another file the method stays on the cross-file binding path.
+     * `mtd (Owner self)`, `mtd (mut Owner self)` or `mtd (Owner)` whose Owner this file
+     * defines. With an Owner from another file the method stays on the cross-file binding path.
      */
     private boolean typeFirstReceiverAhead() {
-        if (current + 4 >= tokens.size() || tokens.get(current + 2).type() != IDENT
-                || tokens.get(current + 3).type() != SELF || tokens.get(current + 4).type() != RPAREN) return false;
-        String owner = tokens.get(current + 2).lexeme();
+        int at = current + 2;
+        boolean writable = tokens.get(at).type() == MUT;
+        if (writable) at++;
+        if (at + 2 >= tokens.size() || tokens.get(at).type() != IDENT) return false;
+        boolean named = tokens.get(at + 1).type() == SELF && tokens.get(at + 2).type() == RPAREN;
+        if (!named && (writable || tokens.get(at + 1).type() != RPAREN)) return false;
+        String owner = tokens.get(at).lexeme();
         for (int i = 1; i + 1 < tokens.size(); i++) {
             Token.Type kind = tokens.get(i).type();
             if ((kind != CLASS && kind != ACTOR) || !tokens.get(i + 1).lexeme().equals(owner)) continue;
@@ -4671,7 +4693,7 @@ public final class Parser {
                 if (parameters.stream().anyMatch(Ast.Param::structural)) {
                     throw error(previous(), "structural arguments cannot cross an actor receiver boundary");
                 }
-                Ast.TypeRef returns = match(FAT_ARROW, COLON) ? parseTypeRef() : omittedNamedCallableReturn();
+                Ast.TypeRef returns = match(FAT_ARROW, COLON) ? parseResultType() : omittedNamedCallableReturn();
                 if (!parseCheckedEffects().isEmpty()) {
                     throw error(previous(), "receiver contract checked effects require typed actor-effect lowering");
                 }
@@ -4725,7 +4747,7 @@ public final class Parser {
                 consume(RPAREN, "expected ')' after interface parameters");
                 Ast.TypeRef returns = prefixResult != null
                         ? validateReturnFirstType(prefixResult, List.of())
-                        : match(FAT_ARROW, COLON) ? parseTypeRef() : omittedNamedCallableReturn();
+                        : match(FAT_ARROW, COLON) ? parseResultType() : omittedNamedCallableReturn();
                 Ast.EffectSpec effects = parseCheckedEffects();
                 if (prefixResult != null) {
                     consume(SEMICOLON, "return-first interface/trait signature should end with ';'");
@@ -6068,6 +6090,18 @@ public final class Parser {
         return Ast.TypeRef.simple("void");
     }
 
+    /**
+     * A whole result type {@code this} promises the receiver itself; {@code self}
+     * promises only its type. Inside {@code name(mut this)(...)} the token is the
+     * receiver token, which a type position reads as {@code self}.
+     */
+    private Ast.TypeRef parseResultType() {
+        boolean receiver = (check(IDENT) || check(SELF)) && peek().lexeme().equals("this");
+        int start = current;
+        Ast.TypeRef type = parseTypeRef();
+        return receiver && current == start + 1 ? Ast.TypeRef.receiver() : type;
+    }
+
     private Ast.TypeRef parseReturnType(List<Ast.Annotation> annotations) {
         Ast.TypeRef annotated = null;
         for (Ast.Annotation annotation : annotations) {
@@ -6086,7 +6120,7 @@ public final class Parser {
 
         Ast.TypeRef declared = null;
         if (match(COLON) || match(ARROW)) {
-            declared = parseTypeRef();
+            declared = parseResultType();
             // Canonical `: T -> { ... }`: the arrow before a brace body is redundant.
             if (check(ARROW) && checkNext(LBRACE)) advance();
         }
