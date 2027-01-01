@@ -507,4 +507,69 @@ final class ActorLaneIdleStealTest {
             close(lanes);
         }
     }
+
+    /**
+     * Other work slips in ahead of a turn that has just decided to stay, and
+     * starts before its submitter looks whether anything waits. That submitter
+     * then has nothing to offer, so the staying turn must be offered itself.
+     */
+    @Test
+    void aStayingTurnBehindWorkThatSlippedInIsTakenByAnIdleLane() throws Exception {
+        AtomicReference<Runnable> beforeStayingTurnIsQueued = new AtomicReference<>();
+        CountDownLatch blockerQueued = new CountDownLatch(1);
+        CountDownLatch blockerEntered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ActorAffinityDispatcher lanes = new ActorAffinityDispatcher(2, CAPACITY, new int[0], lane -> {
+            ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+                    new LinkedBlockingQueue<>(CAPACITY),
+                    r -> Thread.ofPlatform().daemon(true).name("slip-lane-" + lane).unstarted(r)) {
+                @Override public void execute(Runnable entry) {
+                    String caller = Thread.currentThread().getName();
+                    if (caller.equals("slip-lane-0")) {
+                        Runnable first = beforeStayingTurnIsQueued.getAndSet(null);
+                        if (first != null) first.run();
+                    }
+                    super.execute(entry);
+                    if (caller.equals("slip-submitter")) {
+                        blockerQueued.countDown();
+                        awaitQuietly(blockerEntered);
+                    }
+                }
+            };
+            pool.prestartAllCoreThreads();
+            return pool;
+        }, false, TimeUnit.MICROSECONDS.toNanos(50));
+        try {
+            CountDownLatch ran = new CountDownLatch(1);
+            AtomicInteger ranOn = new AtomicInteger(-1);
+            AtomicInteger blockedLane = new AtomicInteger(-1);
+            beforeStayingTurnIsQueued.set(() -> {
+                Thread.ofPlatform().daemon(true).name("slip-submitter").start(() ->
+                        lanes.executeOnLane(0, lane -> {
+                            blockedLane.set(lane);
+                            blocker(blockerEntered, release).run();
+                        }));
+                awaitQuietly(blockerQueued);
+            });
+            lanes.executeOnLane(0, lane -> lanes.continueOnLane(lane, next -> {
+                ranOn.set(next);
+                ran.countDown();
+            }));
+            assertTrue(blockerEntered.await(10, TimeUnit.SECONDS));
+            assertTrue(ran.await(5, TimeUnit.SECONDS), "the idle lane must take the staying turn");
+            assertEquals(0, blockedLane.get());
+            assertEquals(1, ranOn.get());
+        } finally {
+            release.countDown();
+            close(lanes);
+        }
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
 }

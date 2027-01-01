@@ -327,8 +327,11 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
             // Checked only after the turn is in the lane's queue: a lane that
             // goes idle first looks there (see offerWaitingTurnTo), so either
             // this thread sees that lane idle or that lane sees this turn.
-            // A turn that stays is behind only the turn that is ending here.
-            if (!stay && stealGraceNanos >= 0 && hasTurnBehindOtherWork(target) && task.pending()) {
+            // A turn that stays is normally behind only the turn that is ending
+            // here. If other work slipped in ahead of it, its submitter may find
+            // that work already started and offer nothing, so offer this turn.
+            if (stealGraceNanos >= 0 && (!stay || queuedByLane.get(target * PAD) > 1)
+                    && hasTurnBehindOtherWork(target) && task.pending()) {
                 offerToIdleLane(task, target, failedStarts);
             }
             return target;
