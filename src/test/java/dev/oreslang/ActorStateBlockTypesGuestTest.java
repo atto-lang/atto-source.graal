@@ -181,6 +181,29 @@ final class ActorStateBlockTypesGuestTest {
                 """, 42, List.of("total 30"), List.of());
     }
 
+    @Test void tearDownChangesTheState() throws Exception {
+        check("""
+                define actor Worker as
+                  state { let int count = 0; let String name = "none"; }
+                  receive(ActorMail<int> mail): void using state.read, state.write {
+                    val n = mail.value;
+                    self.handle_state(critical-write |s| -> { s.count = s.count + n; s.name = "worker"; });
+                  }
+                  tear_down(): void using state.read, state.write {
+                    self.handle_state(critical-write |s| -> { s.count = s.count + 100; });
+                    stdio.println(self.handle_state(critical-read |s| -> s.name));
+                    stdio.println(to_string(self.handle_state(critical-read |s| -> s.count)));
+                  }
+                end
+                pub susp fnc main(): int {
+                  val w = spawn Worker();
+                  w.send(1); w.send(2);
+                  stop! w; await w.get_done();
+                  return 0;
+                }
+                """, 0, List.of("worker", "103"), List.of());
+    }
+
     @Test void tearDownReadsABlockWithAnEnum() throws Exception {
         check("""
                 define enum Level { Low, High { by: int } }
