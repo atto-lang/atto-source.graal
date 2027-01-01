@@ -1326,6 +1326,8 @@ public final class IncrementalCompiler {
             if (param.receives() != null) abi.append(' ').append(param.receives());
             // Named arguments make source parameter names observable API.
             appendLengthPrefixed(abi, param.name());
+            // A caller that leaves the argument out has this value compiled into it.
+            if (param.defaultValue() != null) appendLengthPrefixed(abi.append(" default "), param.defaultValue().toString());
             abi.append(',');
         }
         abi.append(')');
