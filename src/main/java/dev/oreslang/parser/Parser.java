@@ -1357,7 +1357,10 @@ public final class Parser {
                 // Class hierarchy markers: sealed / non-sealed / final (checked by
                 // TypeChecker.validateSealedHierarchies, ported from #1023).
                 String classMarker = null;
-                if (isContextualIdentifier("sealed") && checkNext(CLASS)) {
+                if (isContextualIdentifier("inverted") && checkNext(CLASS)) {
+                    advance();
+                    classMarker = INVERTED;
+                } else if (isContextualIdentifier("sealed") && checkNext(CLASS)) {
                     advance();
                     classMarker = "$Sealed";
                 } else if (isContextualIdentifier("final") && checkNext(CLASS)) {
@@ -1378,14 +1381,7 @@ public final class Parser {
                     validateCopyPolicyClassAnnotations(annotations);
                     validateClassModifiers(modifiers);
                     Ast.ClassDecl klass = parseClass(modifiers.visibility, modifiers.isAbstract, modifiers.visibility != Ast.Visibility.PUBLIC, annotations);
-                    if (classMarker != null) {
-                        List<Ast.Annotation> marked = new ArrayList<>(klass.annotations());
-                        marked.add(new Ast.Annotation(classMarker, List.of()));
-                        klass = new Ast.ClassDecl(klass.name(), klass.visibility(), klass.isAbstract(),
-                                klass.actorKind(), klass.genericParameters(), klass.parents(), klass.interfaces(),
-                                klass.fields(), klass.constructor(), klass.methods(), klass.actorConcurrency(),
-                                klass.sealedStateFields(), marked, klass.actorMessageContract(), klass.migrations());
-                    }
+                    if (classMarker != null) klass = withMarker(klass, classMarker);
                     rootDeclarations.add(recordVisibility(klass, modifiers));
                     continue;
                 }
@@ -1568,6 +1564,7 @@ public final class Parser {
                 }
             }
         }
+        List<Ast.Annotation> rootMarkers = resolveInvertedElements(rootDeclarations, modules, imports);
         validateForwardTypes(rootForwards, rootDeclarations, "file root");
         resolveExtensions(rootDeclarations, imports);
         for (int i = 0; i < tokens.size(); i++) {
@@ -1578,7 +1575,7 @@ public final class Parser {
         }
         validateExports(exports, rootDeclarations);
         if (!rootDeclarations.isEmpty()) {
-            modules.add(new Ast.ModuleDecl(ROOT_MODULE, List.of(), List.of(), rootDeclarations));
+            modules.add(new Ast.ModuleDecl(ROOT_MODULE, rootMarkers, List.of(), rootDeclarations));
         }
         if (modules.isEmpty() && imports.stream().anyMatch(dev.oreslang.imports.ImportRules::isReexport)) {
             // A facade file may do nothing but publish other files' declarations.
@@ -2432,12 +2429,14 @@ public final class Parser {
                 rejectDiscardedDeclarationAnnotations(annotations, "contract declarations");
                 return recordVisibility(parseContract(modifiers.visibility), modifiers);
             }
+            boolean inverted = isContextualIdentifier("inverted") && checkNext(CLASS) && advance() != null;
             if (match(CLASS)) {
                 modifiers = mergeModifiers(modifiers, parseModifiers());
                 rejectCallableStructuralAnnotation(annotations, "class declarations");
                 validateCopyPolicyClassAnnotations(annotations);
                 validateClassModifiers(modifiers);
-                return parseClass(modifiers.visibility, modifiers.isAbstract, false, annotations);
+                Ast.ClassDecl klass = parseClass(modifiers.visibility, modifiers.isAbstract, false, annotations);
+                return inverted ? withMarker(klass, INVERTED) : klass;
             }
             if (match(INTERFACE, TRAIT)) {
                 Token.Type declarationKind = previous().type();
@@ -3435,21 +3434,90 @@ public final class Parser {
     /**
      * `inverted` is a contextual keyword: it only means something directly after
      * `define` (and visibility/abstract modifiers), so `inverted` stays a legal
-     * identifier elsewhere. `define inverted class|struct` is specified by
-     * docs/INVERTED_CLASS_DOP_V1.md but has no lowering yet, so it fails closed
-     * with a precise diagnostic instead of the generic `define` error or a silent
-     * fallback to ordinary row-wise (AoS) class storage.
+     * identifier elsewhere. Classes were handled before this point. `define
+     * inverted struct` has no lowering yet, so it fails closed with a precise
+     * diagnostic instead of a silent fallback to ordinary row-wise storage.
      */
+    private static final String INVERTED = dev.oreslang.types.TypeChecker.INVERTED;
+    /** What InvertedArray<T>, and every other array type, is used with; and where first. */
+    private final java.util.LinkedHashMap<Ast.TypeRef, Token> invertedElements = new java.util.LinkedHashMap<>();
+    private final java.util.LinkedHashMap<Ast.TypeRef, Token> plainElements = new java.util.LinkedHashMap<>();
+
+    /**
+     * The storage follows the class of the elements, so a class in this file that
+     * is used with InvertedArray becomes inverted too. Each class then has one
+     * kind of array in a file. Returns markers for the classes that come from
+     * elsewhere: TypeChecker asks whether those are inverted.
+     */
+    private List<Ast.Annotation> resolveInvertedElements(
+            List<Ast.Decl> declarations, List<Ast.ModuleDecl> modules, List<Ast.ImportDecl> imports) {
+        List<Ast.Annotation> imported = new ArrayList<>();
+        for (var use : invertedElements.entrySet()) {
+            String name = use.getKey().name();
+            boolean here = false;
+            for (int i = 0; i < declarations.size(); i++) {
+                if (!(declarations.get(i) instanceof Ast.ClassDecl klass) || !klass.name().equals(name)) continue;
+                here = true;
+                if (klass.actorKind() != Ast.ActorKind.NONE) {
+                    throw error(use.getValue(), "E_INVERTED_ACTOR: an actor is not an array element; "
+                            + "an actor may hold an InvertedArray in its state");
+                }
+                if (!dev.oreslang.types.TypeChecker.isInverted(klass)) {
+                    declarations.set(i, withMarker(klass, INVERTED));
+                }
+            }
+            for (Ast.ModuleDecl module : modules) {
+                for (Ast.Decl declaration : module.declarations()) {
+                    here |= declaration instanceof Ast.ClassDecl klass && klass.name().equals(name)
+                            && dev.oreslang.types.TypeChecker.isInverted(klass);
+                }
+            }
+            if (here) continue;
+            if (imports.stream().noneMatch(each ->
+                    dev.oreslang.imports.ImportRules.exposedBindings(each).contains(name))) {
+                throw error(use.getValue(), "E_INVERTED_ELEMENT: InvertedArray needs a class that is declared in this"
+                        + " file or imported, not " + name);
+            }
+            imported.add(new Ast.Annotation(dev.oreslang.types.TypeChecker.INVERTED_ELEMENT, List.of(use.getKey())));
+        }
+        List<Ast.Decl> everywhere = new ArrayList<>(declarations);
+        for (Ast.ModuleDecl module : modules) everywhere.addAll(module.declarations());
+        for (Ast.Decl declaration : everywhere) {
+            if (!(declaration instanceof Ast.ClassDecl klass)
+                    || !dev.oreslang.types.TypeChecker.isInverted(klass)) continue;
+            for (var use : plainElements.entrySet()) {
+                if (!use.getKey().name().equals(klass.name())) continue;
+                throw error(use.getValue(), "E_INVERTED_COLLECTION: objects of " + klass.name()
+                        + " are stored in columns here; write InvertedArray<" + klass.name() + ">");
+            }
+        }
+        if (!imported.isEmpty() && declarations.isEmpty()) {
+            throw error(peek(), "E_INVERTED_ELEMENT: InvertedArray of an imported class is supported at file level only");
+        }
+        return imported;
+    }
+
+    private static Ast.ClassDecl withMarker(Ast.ClassDecl klass, String marker) {
+        List<Ast.Annotation> marked = new ArrayList<>(klass.annotations());
+        marked.add(new Ast.Annotation(marker, List.of()));
+        return new Ast.ClassDecl(klass.name(), klass.visibility(), klass.isAbstract(),
+                klass.actorKind(), klass.genericParameters(), klass.parents(), klass.interfaces(),
+                klass.fields(), klass.constructor(), klass.methods(), klass.actorConcurrency(),
+                klass.sealedStateFields(), marked, klass.actorMessageContract(), klass.migrations());
+    }
+
     private void rejectUnimplementedInvertedAggregate() {
         if (!check(IDENT) || !peek().lexeme().equals("inverted")) return;
         Token keyword = peek();
-        String kind = checkNext(CLASS) ? "class" : checkNext(STRUCT) ? "struct" : null;
-        if (kind == null) {
-            throw error(keyword, "'inverted' must be followed by 'class' or 'struct'");
+        if (checkNext(ACTOR)) {
+            throw error(keyword, "E_INVERTED_ACTOR: 'inverted' must be followed by 'class' or 'struct'; "
+                    + "an actor may hold an InvertedArray in its state");
         }
-        throw error(keyword, "'define inverted " + kind + "' is specified (INVERTED_CLASS_DOP_V1) but not yet"
-                + " executable on this backend; it is rejected rather than silently lowered to row-wise"
-                + " (AoS) storage. Until lowering lands, keep one explicit array per field");
+        if (!checkNext(STRUCT)) {
+            throw error(keyword, "E_INVERTED_SYNTAX: 'inverted' must be followed by 'class' or 'struct'");
+        }
+        throw error(keyword, "'define inverted struct' is not yet executable on this backend; it is rejected"
+                + " rather than silently lowered to row-wise (AoS) storage. Use 'define inverted class'");
     }
 
     private void validateClassModifiers(Modifiers modifiers) {
@@ -6810,6 +6878,15 @@ public final class Parser {
 
         // The spec's name for binary64, which this compiler calls float.
         if (name.equals("double") && args.isEmpty() && !infer) name = "float";
+        if (name.equals("InvertedArray")) {
+            // The element's class decides the storage, so every rule for arrays of objects applies as it is.
+            if (infer || args.size() != 1) throw error(previous(), "InvertedArray<T> needs one element class");
+            invertedElements.putIfAbsent(args.getFirst(), previous());
+            return new Ast.TypeRef("Array", args, false);
+        }
+        if (args.size() == 1 && List.of("Array", "List", "Vector", "Slice").contains(name)) {
+            plainElements.putIfAbsent(args.getFirst(), previous());
+        }
         return new Ast.TypeRef(name, args, infer);
     }
 
@@ -8381,6 +8458,9 @@ public final class Parser {
             advance(); // contextual in
             return parseIteratorLoopRest(Ast.BindingKind.VAL, name, asyncIteration, true, false);
         }
+        if (looksLikeBorrowingForOf(current) || check(LPAREN) && looksLikeBorrowingForOf(current + 1)) {
+            return parseBorrowingForOf(asyncIteration);
+        }
         if (!match(LPAREN)) {
             if (looksLikeUnparenthesizedForOf()) {
                 if (!isBindingKind(peek().type())) {
@@ -8509,6 +8589,29 @@ public final class Parser {
         Ast.Expr update = check(RPAREN) ? null : parseForUpdate();
         consume(RPAREN, "expected ')' after for header");
         return new Ast.ForStmt(initializer, condition, update, parseLoopBody());
+    }
+
+    private boolean looksLikeBorrowingForOf(int at) {
+        return at + 1 < tokens.size() && tokens.get(at).type() == IDENT && tokens.get(at).lexeme().equals("borrow")
+                && tokens.get(at + 1).type() == BANG && adjacent(tokens.get(at), tokens.get(at + 1));
+    }
+
+    /**
+     * {@code for (borrow! mut p of ps)} and {@code for (borrow! p: T in ps)}: the
+     * loop variable says that it borrows each element. That is what a loop over
+     * objects does anyway, so this is the loop with `const mut p` or `const p`.
+     */
+    private Ast.Stmt parseBorrowingForOf(boolean asyncIteration) {
+        boolean parenthesized = match(LPAREN);
+        advance();
+        advance();
+        boolean mutable = match(MUT);
+        String name = consume(IDENT, "expected the name of the borrowed element").lexeme();
+        if (match(COLON)) parseTypeRef();
+        if (!(check(IDENT) && peek().lexeme().equals("in") && advance() != null)) {
+            consume(OF, "expected 'of' after the borrowed element");
+        }
+        return parseIteratorLoopRest(Ast.BindingKind.CONST, name, asyncIteration, mutable, parenthesized);
     }
 
     /** The rest of an iterator loop, from its iterable on. A range there becomes a counting loop. */
@@ -14787,6 +14890,17 @@ public final class Parser {
     }
 
     private Ast.Expr parsePrimary() {
+        if (isContextualIdentifier("InvertedArray") && checkNext(LT)) {
+            // InvertedArray<T>.with_capacity(n): a new array with room for n rows.
+            Ast.TypeRef type = parseTypeRef();
+            consume(DOT, "expected '.with_capacity(n)' after InvertedArray<T>");
+            consumeContextualIdentifier("with_capacity", "expected 'with_capacity(n)' after InvertedArray<T>");
+            consume(LPAREN, "expected '(' after with_capacity");
+            Ast.Expr capacity = parseExpression();
+            consume(RPAREN, "expected ')' after the capacity");
+            return new Ast.CallExpr(new Ast.MemberExpr(new Ast.NewExpr(type, List.of()),
+                    dev.oreslang.types.TypeChecker.WITH_CAPACITY), List.of(capacity));
+        }
         if (startsStdComp(LPAREN)) return parseComprehensionExpr();
         Ast.TypeRef leadingResult = tryLeadingLambdaResult();
         if (leadingResult != null) return parsePipeLambda(false, false, leadingResult);
