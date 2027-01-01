@@ -14208,6 +14208,7 @@ public final class ActorRuntime implements AutoCloseable {
             ActorCodeExecutor previous = codeExecutor;
             ActorOwnedGuestState previousState = codeActorState;
             ActorOwnedGuestState restored = null;
+            boolean undoable = false;
             @SuppressWarnings("unchecked")
             ActorContext<Object> sourceContext = (ActorContext<Object>) (ActorContext<?>) context;
             try {
@@ -14252,6 +14253,7 @@ public final class ActorRuntime implements AutoCloseable {
                         || restoredReentrant != reentrantSourceReceives) {
                     throw new SecurityException("source upgrade changes the receive admission contract");
                 }
+                undoable = restartable && restored.trackSteps();
             } catch (VirtualMachineError | ThreadDeath fatal) {
                 closeSourceStateQuietly(restored);
                 throw fatal;
@@ -14277,6 +14279,7 @@ public final class ActorRuntime implements AutoCloseable {
                     codeExecutor = candidate;
                     codeImage = candidate.codeImage();
                     codeActorState = restored;
+                    restartable = undoable;
                     codeGeneration++;
                     turnFence++;
                     if (directorSourceSlot != null) {
