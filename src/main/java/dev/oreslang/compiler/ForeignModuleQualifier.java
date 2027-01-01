@@ -41,10 +41,10 @@ final class ForeignModuleQualifier {
     }
 
     private static ForeignModuleQualifier of(String alias, Ast.ModuleDecl module, String pair) {
-        return new ForeignModuleQualifier(alias, nominalNames(module), pair);
+        return new ForeignModuleQualifier(alias, qualifiedNames(module), pair);
     }
 
-    /** Names of the nominal declarations a module owns. */
+    /** Names of the classes and interfaces a module owns. A file cannot re-export an enum yet. */
     static Set<String> nominalNames(Ast.ModuleDecl module) {
         LinkedHashSet<String> names = new LinkedHashSet<>();
         for (Ast.Decl declaration : module.declarations()) {
@@ -56,6 +56,14 @@ final class ForeignModuleQualifier {
             else if (declaration instanceof Ast.InterfaceDecl iface) names.add(iface.name());
         }
         return Set.copyOf(names);
+    }
+
+    private static Set<String> qualifiedNames(Ast.ModuleDecl module) {
+        LinkedHashSet<String> names = new LinkedHashSet<>(nominalNames(module));
+        for (Ast.Decl declaration : module.declarations()) {
+            if (declaration instanceof Ast.EnumDecl enumeration) names.add(enumeration.name());
+        }
+        return names;
     }
 
     /** True when a signature of {@code module} names one of {@code nominals}. */
@@ -351,6 +359,10 @@ final class ForeignModuleQualifier {
     /** Enum case payload types are qualified like any other declared type. */
     private Ast.EnumDecl rewriteEnumDecl(Ast.EnumDecl node, Set<String> scope) {
         List<Ast.EnumCase> cases = new ArrayList<>(node.cases().size());
+        if (!node.genericParameters().isEmpty()) {
+            scope = new java.util.HashSet<>(scope);
+            for (Ast.EnumParameter parameter : node.genericParameters()) scope.add(parameter.name());
+        }
         boolean changed = false;
         for (Ast.EnumCase enumCase : node.cases()) {
             Ast.TypeRef payload = enumCase.payload() == null ? null : qualifyType(enumCase.payload(), scope);
@@ -358,7 +370,7 @@ final class ForeignModuleQualifier {
             cases.add(payload == enumCase.payload() ? enumCase
                     : new Ast.EnumCase(enumCase.name(), payload, enumCase.tag()));
         }
-        return changed ? new Ast.EnumDecl(node.name(), cases) : node;
+        return changed ? new Ast.EnumDecl(node.name(), node.visibility(), node.genericParameters(), cases, node.origin()) : node;
     }
 
     private Ast.TypeAliasDecl rewriteTypeAliasDecl(Ast.TypeAliasDecl node, Set<String> outer) {
