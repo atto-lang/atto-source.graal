@@ -3452,7 +3452,8 @@ public final class ActorRuntime implements AutoCloseable {
      * being replaced, and reaches the successor in its original order, before
      * anything newer. The message that was running is not redelivered. Between
      * incarnations a send joins the held mail; a full one fails like a full
-     * mailbox. Once the supervisor gives up on the child, or stops itself, the
+     * mailbox, and one that the successor's code cannot read fails as it would
+     * on a running actor. Once the supervisor gives up on the child, or stops itself, the
      * instance has ended: sends fail as TERMINATED, also after a later child
      * takes the same slot, and held mail is dropped and counted.</p>
      *
@@ -3472,6 +3473,8 @@ public final class ActorRuntime implements AutoCloseable {
         /** The incarnation that receives mail, or null between incarnations. */
         private ActorRef<M> current;
         private ActorRef<M> latest;
+        /** Whether the code the successor starts on reads a message; set when an incarnation stops. */
+        private java.util.function.Predicate<Object> successorReads = message -> true;
         private boolean ended;
         private long abandoned;
 
@@ -3582,6 +3585,7 @@ public final class ActorRuntime implements AutoCloseable {
                     if (kind == ActorKind.SHARED) mutexes = reserveSharedMutexBindings(prepared);
                     synchronized (this) {
                         if (ended || current != null) return false;
+                        if (!successorReads.test(prepared)) throw new ActorMessageClosedException(id);
                         if (full()) throw new ActorMailboxFullException(id);
                         if (bytes > policy.maxHeapBytes() - heldBytes) {
                             throw new IllegalStateException("held actor mail memory limit exceeded for " + id);
@@ -3630,15 +3634,21 @@ public final class ActorRuntime implements AutoCloseable {
 
         /** STOP of one incarnation. Its caller holds that actor's lifecycleLock. */
         private synchronized void detach(ActorRef<?> from, List<MessageEnvelope> unstarted, int unanswered,
-                                         boolean inHand, boolean mayContinue) {
+                                         boolean inHand, boolean mayContinue,
+                                         java.util.function.Predicate<Object> reads) {
             if (current == from) {
                 current = null;
+                successorReads = reads;
                 returning = inHand;
                 if (!mayContinue) end();
             }
             abandon(unanswered);
             if (ended) abandon(unstarted.size());
-            else for (MessageEnvelope envelope : unstarted) held.addLast(takeOver(envelope));
+            else for (MessageEnvelope envelope : unstarted) {
+                // An upgrade may have left mail that only the replaced code reads.
+                if (reads.test(envelope.value())) held.addLast(takeOver(envelope));
+                else abandon(1);
+            }
             for (MessageEnvelope envelope : unstarted) envelope.close();
         }
 
@@ -3646,7 +3656,8 @@ public final class ActorRuntime implements AutoCloseable {
         private synchronized void giveBack(ActorRef<?> from, MessageEnvelope envelope) {
             if (latest == from) returning = false;
             // A sender that waits for a reply is told instead; see drainOrdinaryMailboxReservations.
-            if (ended || current != null || latest != from || envelope.sourceReply() != null) abandon(1);
+            if (ended || current != null || latest != from || envelope.sourceReply() != null
+                    || !successorReads.test(envelope.value())) abandon(1);
             else held.addFirst(takeOver(envelope));
         }
 
@@ -15737,6 +15748,10 @@ public final class ActorRuntime implements AutoCloseable {
             }
             try {
                 ExecutorService dispatcher = dispatcher();
+                // A full turn gate runs submit later, on whichever carrier gives
+                // up its permit. The home lane may then be busy with another
+                // actor's turn, so only this carrier may keep the turn there.
+                final Thread endingCarrier = endingTurn ? Thread.currentThread() : null;
                 Runnable dispatch = () -> runBatch(dispatchTicket);
                 java.util.function.Consumer<Runnable> submit = runnable -> {
                     if (dispatcher instanceof ActorAffinityDispatcher lanes) {
@@ -15759,7 +15774,7 @@ public final class ActorRuntime implements AutoCloseable {
                             // permit, cancellation and exactly-once claim.
                             runnable.run();
                         };
-                        if (endingTurn) lanes.continueOnLane(dispatchLane, entry);
+                        if (Thread.currentThread() == endingCarrier) lanes.continueOnLane(dispatchLane, entry);
                         else lanes.executeOnLane(dispatchLane, entry);
                     } else {
                         dispatcher.execute(runnable);
@@ -16627,7 +16642,10 @@ public final class ActorRuntime implements AutoCloseable {
         private void settleUnstartedMail(List<MessageEnvelope> unstarted, int unanswered) {
             synchronized (lifecycleLock) {
                 if (instance != null) {
-                    instance.detach(ref, unstarted, unanswered, mailInHand, instanceMayContinue);
+                    // A restart runs the code that is installed now. Requests are not carried over.
+                    ActorCodeExecutor installed = codeExecutor;
+                    instance.detach(ref, unstarted, unanswered, mailInHand, instanceMayContinue,
+                            message -> reads(installed, message, null));
                     return;
                 }
                 ref.abandonedMail.addAndGet(unstarted.size() + unanswered);
