@@ -6331,7 +6331,7 @@ public final class OwnershipChecker {
                 return new ValueInfo(Ast.TypeRef.simple("String"), ValueKind.COPY, null);
             }
             if (member.receiver() instanceof Ast.NameExpr http && http.name().equals("http")
-                    && scope.lookup("http") == null && member.member().equals("listen")
+                    && scope.lookup("http") == null && Set.of("listen", "listen_proxy").contains(member.member())
                     && call.arguments().size() == 5 && !call.typeArgumentsPresent()) {
                 for (Ast.Expr argument : call.arguments()) checkExpr(argument, scope, false);
                 return new ValueInfo(Ast.TypeRef.simple("HttpServer"), ValueKind.MOVE_ONLY, null);

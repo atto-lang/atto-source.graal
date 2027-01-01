@@ -28,6 +28,7 @@ import dev.oreslang.runtime.IsolatePolicy;
 import dev.oreslang.runtime.NativeIo;
 import dev.oreslang.runtime.NativeHttp;
 import dev.oreslang.runtime.HttpResponseDraft;
+import dev.oreslang.runtime.OriginClient;
 import dev.oreslang.runtime.OutboundHttpRequest;
 import dev.oreslang.runtime.OresMutex;
 import dev.oreslang.runtime.NominalEnumValue;
@@ -9085,6 +9086,9 @@ public final class OresEvalRootNode extends RootNode {
                     Object result = future.join();
                     continuation.accept(task,
                             request == null ? result : request.consume(task, result), null);
+                } catch (java.util.concurrent.CompletionException wrapped) {
+                    // As after a real wait: `trap!` needs the guest error itself, not its wrapper.
+                    continuation.accept(task, null, OresFuture.unwrap(wrapped));
                 } catch (RuntimeException | Error failure) {
                     continuation.accept(task, null, failure);
                 }
@@ -14630,6 +14634,10 @@ public final class OresEvalRootNode extends RootNode {
                 if (name.name().equals("fs") || name.name().equals("File")) return new FileSystemFacade(context);
                 if (name.name().equals("network") || name.name().equals("net")) return new NetworkFacade(context);
                 if (name.name().equals("http")) return new HttpFacade(context);
+                if (name.name().equals(Parser.ORIGIN_CLIENT)) {
+                    context.requireCapability(dev.oreslang.runtime.IsolatePolicy.Capability.NETWORK, "http client");
+                    return context.http().origins();
+                }
                 if (name.name().equals("env")) return new EnvFacade(context);
                 // An explicitly linked lowercase module named 'process' must
                 // win over the pre-existing unqualified process intrinsic.
@@ -16226,6 +16234,45 @@ public final class OresEvalRootNode extends RootNode {
             return httpAndProcessMember(receiver, name, env);
         }
 
+        private long requireLong(Object value, String what) {
+            if (!(value instanceof Number number) || !isIntegral(number))
+                throw new IllegalArgumentException(what + " must be an int");
+            return number.longValue();
+        }
+
+        /** `import namespace http as client from std.http`: pooled, non-blocking requests to configured origins. */
+        private Object originClientMember(OriginClient client, String name) {
+            return switch (name) {
+                case "configure_pool" -> (Invokable) args -> {
+                    if (args.size() != 6) throw new IllegalArgumentException(
+                            "configure_pool(origin, connections, waiters, idle_ms, age_ms, timeout_ms)");
+                    try {
+                        client.configure(requireString(args.get(0), "origin"), requireLong(args.get(1), "connections"),
+                                requireLong(args.get(2), "waiters"), requireLong(args.get(3), "idle_ms"),
+                                requireLong(args.get(4), "age_ms"), requireLong(args.get(5), "timeout_ms"));
+                        return trapOk(null);
+                    } catch (RuntimeException refused) {
+                        if (!isTrappableFailure(refused)) throw refused;
+                        return trapErr(refused);
+                    }
+                };
+                case "request" -> (Invokable) args -> {
+                    if (args.size() != 3 || !(args.get(2) instanceof List<?> headers))
+                        throw new IllegalArgumentException("request requires method, URL and (String, String) headers");
+                    return client.request(requireString(args.get(0), "method"), requireString(args.get(1), "URL"), headers);
+                };
+                case "forward" -> (Invokable) args -> {
+                    if (args.size() != 5 || !(args.get(0) instanceof NativeHttp.Exchange exchange)
+                            || !(args.get(3) instanceof List<?> headers))
+                        throw new IllegalArgumentException(
+                                "forward requires a borrowed request, method, URL, (String, String) headers and a body limit");
+                    return exchange.forward(requireString(args.get(1), "method"), requireString(args.get(2), "URL"),
+                            headers, requireLong(args.get(4), "body limit"));
+                };
+                default -> throw new IllegalArgumentException("unknown origin client member " + name);
+            };
+        }
+
         private Object httpAndProcessMember(Object receiver, String name, Env env) {
             if (receiver instanceof NativeHttp.Handler handler) {
                 return switch (name) {
@@ -16383,9 +16430,58 @@ public final class OresEvalRootNode extends RootNode {
                     case "write" -> (Invokable) args -> exchange.write(requireStringArg(args, "write"));
                     case "finish" -> (Invokable) args -> { requireZero(args, "finish"); return exchange.finish(); };
                     case "abort" -> (Invokable) args -> { requireZero(args, "abort"); exchange.abort(); return null; };
+                    case "relay" -> (Invokable) args -> {
+                        if (args.size() != 4 || !(args.get(2) instanceof OriginClient.Body body))
+                            throw new IllegalArgumentException("relay requires status, content type, origin body, byte limit");
+                        return exchange.relay(Math.toIntExact(requireLong(args.get(0), "status")),
+                                requireString(args.get(1), "content type"), body, requireLong(args.get(3), "byte limit"));
+                    };
+                    case "relay_response" -> (Invokable) args -> {
+                        if (args.size() != 2 || !(args.get(0) instanceof OriginClient.Response response))
+                            throw new IllegalArgumentException("relay_response requires an origin response and a byte limit");
+                        return exchange.relayResponse(response, requireLong(args.get(1), "byte limit"));
+                    };
+                    case "tunnel" -> (Invokable) args -> {
+                        requireTwo(args, "tunnel");
+                        return exchange.tunnel(requireString(args.get(0), "authority"), requireLong(args.get(1), "idle limit"));
+                    };
                     default -> throw new IllegalArgumentException("unknown HTTP exchange member " + name);
                 };
             }
+            if (receiver instanceof OriginClient.Response response) {
+                return switch (name) {
+                    case "status" -> (long) response.status();
+                    case "header_count" -> (long) response.headerCount();
+                    case "header_name_at" -> (Invokable) args -> {
+                        requireOne(args, "header_name_at");
+                        return response.headerNameAt(Math.toIntExact(requireLong(args.getFirst(), "header index")));
+                    };
+                    case "header_value_at" -> (Invokable) args -> {
+                        requireOne(args, "header_value_at");
+                        return response.headerValueAt(Math.toIntExact(requireLong(args.getFirst(), "header index")));
+                    };
+                    case "header_values" -> (Invokable) args -> response.headerValues(requireStringArg(args, "header_values"));
+                    case "take_body" -> (Invokable) args -> { requireZero(args, "take_body"); return response.takeBody(); };
+                    case "close" -> (Invokable) args -> { requireZero(args, "close"); return response.closeAsync(); };
+                    default -> throw new IllegalArgumentException("unknown HttpClientResponse member " + name);
+                };
+            }
+            if (receiver instanceof OriginClient.Body body) {
+                return switch (name) {
+                    case "closed" -> body.closed();
+                    case "read_chunk" -> (Invokable) args -> {
+                        requireOne(args, "read_chunk");
+                        return body.readChunk(Math.toIntExact(requireLong(args.getFirst(), "byte limit")));
+                    };
+                    case "read_owned_bytes" -> (Invokable) args -> {
+                        requireOne(args, "read_owned_bytes");
+                        return body.readOwnedBytes(Math.toIntExact(requireLong(args.getFirst(), "byte limit")));
+                    };
+                    case "close" -> (Invokable) args -> { requireZero(args, "close"); return body.closeAsync(); };
+                    default -> throw new IllegalArgumentException("unknown HttpClientBody member " + name);
+                };
+            }
+            if (receiver instanceof OriginClient client) return originClientMember(client, name);
             if (receiver instanceof OutboundHttpRequest.Response response) {
                 return switch (name) {
                     case "status" -> response.status();
@@ -16470,6 +16566,12 @@ public final class OresEvalRootNode extends RootNode {
                     case "listen" -> (Invokable) args -> {
                         if (args.size() != 5) throw new IllegalArgumentException("http.listen(host, port, capacity, body_limit, deadline_ms)");
                         return context.http().listen(requireString(args.get(0), "host"),
+                            ((Number) args.get(1)).intValue(), ((Number) args.get(2)).intValue(),
+                            ((Number) args.get(3)).intValue(), ((Number) args.get(4)).intValue());
+                    };
+                    case "listen_proxy" -> (Invokable) args -> {
+                        if (args.size() != 5) throw new IllegalArgumentException("http.listen_proxy(host, port, capacity, body_limit, deadline_ms)");
+                        return context.http().listenProxy(requireString(args.get(0), "host"),
                             ((Number) args.get(1)).intValue(), ((Number) args.get(2)).intValue(),
                             ((Number) args.get(3)).intValue(), ((Number) args.get(4)).intValue());
                     };
@@ -19312,9 +19414,9 @@ public final class OresEvalRootNode extends RootNode {
             if (name.equals("HttpRequest")) return value instanceof NativeHttp.HttpRequestView;
             if (name.equals("HttpResponse")) return value instanceof HttpResponseDraft;
             if (name.equals("HttpClientResponse"))
-                return value instanceof OutboundHttpRequest.Response;
+                return value instanceof OutboundHttpRequest.Response || value instanceof OriginClient.Response;
             if (name.equals("HttpClientBody"))
-                return value instanceof OutboundHttpRequest.Body;
+                return value instanceof OutboundHttpRequest.Body || value instanceof OriginClient.Body;
 
             NominalEnumRegistry.EnumType enumeration =
                     nominalEnums.enums().get(name);
@@ -19370,8 +19472,8 @@ public final class OresEvalRootNode extends RootNode {
             if (value instanceof GeneratorRuntime.Generator<?>) return "Iterator";
             if (value instanceof dev.oreslang.runtime.AsyncPull<?>) return "AsyncIterator";
             if (value instanceof GeneratorRuntime.Step<?>) return "IteratorResult";
-            if (value instanceof OutboundHttpRequest.Response) return "HttpClientResponse";
-            if (value instanceof OutboundHttpRequest.Body) return "HttpClientBody";
+            if (value instanceof OutboundHttpRequest.Response || value instanceof OriginClient.Response) return "HttpClientResponse";
+            if (value instanceof OutboundHttpRequest.Body || value instanceof OriginClient.Body) return "HttpClientBody";
             if (value instanceof List<?>) return "List";
             if (value instanceof String) return "string";
             if (value instanceof Boolean) return "bool";
