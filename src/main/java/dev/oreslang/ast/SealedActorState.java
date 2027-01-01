@@ -113,14 +113,13 @@ public final class SealedActorState {
         }
 
         private Ast.Expr assignment(Ast.AssignExpr assign, Set<String> locals) {
-            Ast.Expr value = expression(assign.value(), locals);
             if (assign.target() instanceof Ast.MemberExpr member
                     && member.receiver() instanceof Ast.NameExpr owner && owner.name().equals(binder)) {
                 if (!writable) throw refused("critical-read cannot assign state field '" + member.member() + "'");
-                return new Ast.AssignExpr(state(member), value);
+                return new Ast.AssignExpr(state(member), expression(assign.value(), locals));
             }
             if (assign.target() instanceof Ast.NameExpr local && locals.contains(local.name())) {
-                return new Ast.AssignExpr(local, value);
+                return new Ast.AssignExpr(local, expression(assign.value(), locals));
             }
             throw refused("a guard may assign only its state fields and its own locals");
         }
