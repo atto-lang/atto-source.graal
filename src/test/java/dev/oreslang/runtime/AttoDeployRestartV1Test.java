@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
 import java.util.TreeSet;
@@ -262,7 +263,7 @@ final class AttoDeployRestartV1Test {
             first.operator.raw("promote", List.of());
             assertEquals(v2, first.after());
             assertEquals(record("v2", 0).replace("end\n", "signature\t" + good + "\nend\n"), record());
-            if (System.getenv("ATTO_DEPLOY") != null) {
+            if (!Objects.requireNonNullElse(System.getenv("ATTO_DEPLOY"), "").isEmpty()) {
                 first.stage(2, "v3"); // refused before it is sent
                 first.operator.operate(0, "stage", "--image", image("v3").toString(), "--sha256", v3, "--sign-with", ours.pem(root.resolve("key.pem")).toString());
                 first.operator.operate(0, "abort");
