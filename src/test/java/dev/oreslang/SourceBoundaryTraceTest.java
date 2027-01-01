@@ -52,7 +52,8 @@ final class SourceBoundaryTraceTest {
                         pub susp routine main(): void {
                           val worker = spawn Broken();
                           await worker.get_ready();
-                          worker.send("go");
+                          // The fourth failure uses up its restarts and ends it.
+                          for (let int i = 0; i < 4; i++) { worker.send("go"); }
                           await worker.get_done();
                           return;
                         }
