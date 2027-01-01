@@ -75,8 +75,8 @@ test('contract failure and range endpoint guards have required source shape',()=
   assert.match(contracts,/throw! new Error\(message\)/);
   assert.match(range,/current > 9223372036854775807 - step/);
   assert.match(range,/current < -9223372036854775808 \+ step/);
-  assert.match(range,/start <= value && value < end/);
-  assert.match(range,/start <= value && value <= end/);
+  assert.match(range,/start <= value && value < limit/);
+  assert.match(range,/start <= value && value <= limit/);
   assert.match(num,/pub fnc checked_add/);
   assert.match(num,/pub fnc checked_div/);
   assert.match(num,/pub fnc wrapping_mul/);
