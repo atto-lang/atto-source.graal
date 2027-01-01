@@ -1,8 +1,11 @@
 package dev.oreslang.runtime;
 
+import dev.oreslang.compiler.ActorImageCli;
 import dev.oreslang.compiler.HttpRootAotCompiler;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -20,8 +23,12 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -41,6 +48,10 @@ final class HttpProxyGuestTest {
               pub fnc media(String target): String {
                 if target.ends_with(".json") do return "application/json"; fi
                 return "text/plain";
+              }
+              pub fnc status(borrow String target): int {
+                if target.starts_with("/relay/") do return 203; fi
+                return 200;
               }
             end
             """;
@@ -94,7 +105,8 @@ final class HttpProxyGuestTest {
                   fi
                   val response = (take! opened).unwrap();
                   val body = response.take_body();
-                  val sent = trap! await request.relay(203, policy.media(target), take! body, 1000);
+                  val int status = policy.status(borrow! target);
+                  val sent = trap! await request.relay(status, policy.media(target), take! body, 1000);
                   await response.close();
                   if sent.is_err() && request.can_respond do
                     await request.respond(502, "text/plain", "too large");
@@ -120,14 +132,14 @@ final class HttpProxyGuestTest {
             end
 
             pub susp fnc main(): void {
-              val granted = client.configure_pool("http://ORIGIN", 2, 16, 30000, 600000, 5000);
-              val other = client.configure_pool("http://DENIED", 2, 16, 30000, 600000, 5000);
+              val granted = client.configure_pool("http://ORIGIN", 2, 16, 30000, 600000, 30000);
+              val other = client.configure_pool("http://DENIED", 2, 16, 30000, 600000, 30000);
               val invalid = client.configure_pool("http://ORIGIN", 0, 16, 30000, 600000, 5000);
               if granted.is_err() || other.is_err() || !invalid.is_err() do
                 stdio.log("unexpected pool configuration result");
                 return;
               fi
-              val server = http.listen_proxy("127.0.0.1", 0, 64, 4096, 10000);
+              val server = http.listen_proxy("127.0.0.1", 0, 64, 4096, 30000);
               val handler = http.handler("Worker").pooled(8);
               stdio.println(server.port);
               loop {
@@ -165,10 +177,11 @@ final class HttpProxyGuestTest {
 
     @TempDir Path root;
     private Peer origin, denied, echo;
+    private final CountDownLatch finish = new CountDownLatch(1);
     private Process proxy;
     private int port;
 
-    private void start(Engine engine) throws Exception {
+    private void start(Engine engine, String... options) throws Exception {
         origin = new Peer(this::answer);
         denied = new Peer(socket -> { });
         // Answers only after the client has finished sending.
@@ -194,8 +207,13 @@ final class HttpProxyGuestTest {
             command.addAll(List.of(classes + File.pathSeparator + System.getProperty("java.class.path"),
                     generated.binaryName(), "--allow-net-listen=127.0.0.1:0",
                     "--allow-net-connect=" + origin.address(), "--allow-net-connect=" + echo.address()));
-        } else command.addAll(List.of(System.getProperty("java.class.path"), "dev.oreslang.launcher.OresMain",
-                "--allow-net=127.0.0.1:0," + origin.address() + "," + echo.address(), entry.toString()));
+            command.addAll(List.of(options));
+        } else {
+            command.addAll(List.of(System.getProperty("java.class.path"), "dev.oreslang.launcher.OresMain",
+                    "--allow-net=127.0.0.1:0," + origin.address() + "," + echo.address()));
+            command.addAll(List.of(options));
+            command.add(entry.toString());
+        }
         proxy = new ProcessBuilder(command).redirectError(root.resolve("stderr").toFile()).start();
         var lines = new BufferedReader(new InputStreamReader(proxy.getInputStream()));
         String line = lines.readLine();
@@ -229,7 +247,7 @@ final class HttpProxyGuestTest {
                     case "/relay/small.json", "/bytes/small" -> "HTTP/1.1 200 OK\r\nX-Ignored: 1\r\nTransfer-Encoding: chunked\r\n\r\n"
                             + "6\r\n{\"a\":\n\r\n2;x=y\r\n1}\r\n0\r\nTrailer-Field: 1\r\n\r\n";
                     case "/relay/large" -> "HTTP/1.1 200 OK\r\nContent-Length: 1001\r\n\r\n" + "z".repeat(1001);
-                    case "/drop", "/endless" -> "";
+                    case "/drop", "/endless", "/halfway" -> "";
                     default -> "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
                 };
                 out.write(reply.getBytes(StandardCharsets.ISO_8859_1));
@@ -237,6 +255,11 @@ final class HttpProxyGuestTest {
                     out.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
                     try { while (true) { out.write("1\r\n.\r\n".getBytes(StandardCharsets.ISO_8859_1)); Thread.sleep(5); } }
                     catch (IOException gone) { origin.broken.countDown(); return; }
+                }
+                if (path.equals("/halfway")) {
+                    out.write("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nfirst".getBytes(StandardCharsets.ISO_8859_1));
+                    finish.await();
+                    out.write("later".getBytes(StandardCharsets.ISO_8859_1));
                 }
                 if (path.startsWith("/truncated") || path.equals("/drop") || path.equals("/declared-large")) return;
             }
@@ -297,6 +320,56 @@ final class HttpProxyGuestTest {
             }
         } catch (IOException cut) { complete = false; }
         return new Answer(Integer.parseInt(head.split(" ")[1]), head, body.toByteArray(), complete);
+    }
+
+    /** A whole new worker actor takes over under load. The request that is under way finishes on the old one. */
+    @ParameterizedTest @EnumSource(Engine.class)
+    @DisabledOnOs(OS.WINDOWS)
+    void theWorkersChangeTheirCodeWithoutLosingARequest(Engine engine) throws Exception {
+        // Short, because a socket path may have about 100 bytes, and private to this user.
+        Path directory = Files.createTempDirectory(Path.of("/tmp"), "atto-proxy-",
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        Path socket = directory.resolve("ctl");
+        try {
+            start(engine, "--actor-control-socket=" + socket);
+            Path next = root.resolve("next.atto"), image = next;
+            Files.writeString(next, Files.readString(root.resolve("main.atto")).replace("1.1 atto", "1.1 atto-2"));
+            String sha256;
+            if (engine == Engine.COMPILED) sha256 = ActorImageCli.build(next, "Worker", Map.of(), image = root.resolve("next.image"));
+            else sha256 = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(next)));
+            var operator = new AttoDeployOperator(socket, "Worker");
+            assertEquals("1.1 atto", field(get("/headers").head, "Via"));
+            assertTrue(operator.operate(1, "stage", "--image", image.toString(), "--sha256", "0".repeat(64)).contains("INVALID_ARTIFACT"));
+
+            try (Socket client = connect()) {
+                client.getOutputStream().write("GET /halfway HTTP/1.1\r\nHost: test\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                String head = head(client.getInputStream());
+                assertEquals("1.1 atto", field(head, "Via"));
+                assertEquals("first", new String(client.getInputStream().readNBytes(5), StandardCharsets.ISO_8859_1));
+
+                operator.operate(0, "stage", "--image", image.toString(), "--sha256", sha256);
+                operator.operate(0, "traffic", "--percent", "100");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                while (!"1.1 atto-2".equals(field(get("/headers").head, "Via"))) assertTrue(System.nanoTime() < deadline);
+
+                finish.countDown();
+                assertEquals("later", new String(client.getInputStream().readNBytes(5), StandardCharsets.ISO_8859_1));
+            }
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+            for (int fresh = 0; fresh < 40; ) {
+                Answer answer = get("/headers");
+                assertEquals(418, answer.status);
+                fresh = "1.1 atto-2".equals(field(answer.head, "Via")) ? fresh + 1 : 0;
+                assertTrue(System.nanoTime() < deadline);
+            }
+            operator.operate(0, "promote");
+        } finally {
+            stop();
+            // The endpoint leaves its lock file.
+            try (var files = Files.walk(directory)) {
+                for (Path file : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(file);
+            }
+        }
     }
 
     @ParameterizedTest @EnumSource(Engine.class)
