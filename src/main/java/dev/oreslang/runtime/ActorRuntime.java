@@ -9683,7 +9683,10 @@ public final class ActorRuntime implements AutoCloseable {
         return spawnWorkersCodeActor(kind, executor, actorTypeName, arguments, Map.of(), mailboxCapacity);
     }
 
-    /** An actor starts with positional arguments or named fields, never both. */
+    /**
+     * An actor starts with positional arguments or named fields, never both.
+     * It restarts after a failure, as every actor that a program spawns.
+     */
     public ActorRef<Object> spawnWorkersCodeActor(ActorKind kind, ActorCodeExecutor executor,
             String actorTypeName, List<Object> arguments, Map<String, Long> named, Integer mailboxCapacity) {
         if (!arguments.isEmpty() && !named.isEmpty())
@@ -9700,7 +9703,7 @@ public final class ActorRuntime implements AutoCloseable {
         }
         StartupArguments packet = captureStartupArguments(arguments);
         return spawnCodeActor(kind, policy, executor, actorTypeName, null, false, false,
-                new StartupArguments(packet.values(), packet.bytes(), true, startupSnapshot(kind, named), false));
+                new StartupArguments(packet.values(), packet.bytes(), true, startupSnapshot(kind, named), true));
     }
 
     /**
