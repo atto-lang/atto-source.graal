@@ -68,7 +68,7 @@ shadow rejects E_BORROW
 shadow-param rejects E_BORROW
 joint-derived rejects E_BORROW
 joint-derived2 rejects E_BORROW
-alias-take rejects E_BORROW
+alias-take rejects E_LIFETIME
 closure-nested rejects E_LIFETIME
 cond-last-use accepts -
 cond-last-use-else accepts -
