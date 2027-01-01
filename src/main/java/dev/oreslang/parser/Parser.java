@@ -17049,6 +17049,11 @@ public final class Parser {
     }
 
     private Ast.Expr parseRecordFieldValue() {
+        if (inlinePairLiteral()) {
+            // `{ x: age := 41 }` stores a pair. After `x :=` a second one would be a chain.
+            if (previous().type() == COLON_ASSIGN) throw pairChain();
+            if (previous().type() == EQUAL || previous().type() == COLON) return parsePair();
+        }
         // An ungrouped second '=' cannot be a hidden assignment expression.
         Ast.Expr value = parsePipeline();
         if (check(EQUAL))
