@@ -2,6 +2,7 @@ package dev.oreslang.runtime;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -18,6 +19,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -234,6 +236,13 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     /** Something was asked of a shard. Set under {@link #membership}. */
     private volatile boolean used;
     private volatile boolean closed;
+    private static final long MOST_BETWEEN_PASSES = 3_600_000;
+    /** In milliseconds, or -1 for ever. */
+    private volatile long remembered = Duration.ofDays(7).toMillis();
+    /** Held by the thread that removes receipts. It guards the two below. */
+    private final ReentrantLock forgetting = new ReentrantLock();
+    private DurableActorStore.ReceiptPass pass;
+    private long nextPass;
 
     /**
      * Shards start spread over the nodes that run the first node's version, in
@@ -279,6 +288,39 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     }
 
     /**
+     * How long a message ID is recognized after the message was accepted, if not 7 days. Repeated
+     * later, the message runs again. Its receipt is removed while the table handles other messages,
+     * once it has run and its outputs were delivered. Call this before the table is used.
+     *
+     * @param time at least a millisecond, or null for ever
+     * @return this table
+     */
+    public AttoDurableKeyedActorsV1 remember(Duration time) {
+        if (time != null && time.toMillis() < 1) throw new IllegalArgumentException("time to remember: " + time);
+        remembered = time == null ? -1 : time.toMillis();
+        return this;
+    }
+
+    /** Removes some receipts that are old enough. Never many, as a message waits for it. */
+    private void forgetReceipts() {
+        long remember = remembered;
+        if (remember < 0 || closed || !forgetting.tryLock()) return;
+        try {
+            long now = System.currentTimeMillis();
+            if (pass == null) {
+                if (now < nextPass && nextPass - now <= MOST_BETWEEN_PASSES) return; // not if the clock was set back
+                nextPass = now + Math.min(MOST_BETWEEN_PASSES, remember / 8);
+                pass = store.beginReceiptPass(now, now - remember);
+            }
+            if (pass != null) pass = store.forgetReceipts(tenant, domain, actorType, pass, 256);
+        } catch (IllegalStateException failure) { // what a message does to the store tells the host
+            pass = null;
+        } finally {
+            forgetting.unlock();
+        }
+    }
+
+    /**
      * Let another node own shards, for instance one with a new version. It gets
      * them by {@link #move}.
      *
@@ -289,7 +331,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         synchronized (membership) {
             if (nodes.containsKey(node.name())) throw new IllegalArgumentException("duplicate node " + node.name());
             ActorRuntime.SourceUpgradeIdentity code = node.executor().upgradeIdentity(actorType);
-            requireSavable(actorType, code);
+            requireSavable(actorType, node.executor());
             for (AttoKeyedActorShardsV1.Node other : nodes.values()) {
                 ActorRuntime.SourceUpgradeIdentity present = other.executor().upgradeIdentity(actorType);
                 requireSwitch(present, other.name(), code, node.name());
@@ -325,7 +367,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         synchronized (membership) {
             if (used || closed) return false;
             ActorRuntime.SourceUpgradeIdentity code = start.getFirst().executor().upgradeIdentity(actorType);
-            requireSavable(actorType, code);
+            requireSavable(actorType, start.getFirst().executor());
             // The host goes on sending what it was built to send.
             if (!code.messageAbiSha256().equals(nodes.values().iterator().next().executor().upgradeIdentity(actorType).messageAbiSha256()))
                 throw new IllegalArgumentException("the version receives other messages");
@@ -476,7 +518,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 ActorRuntime.SourceUpgradeIdentity code = version.upgradeIdentity(actorType);
                 descriptor = saved.codeGeneration().equals(schema(code)) ? code.stateDescriptor()
                         : descriptor(store, actorType, saved.codeGeneration(), saved.sample(), version);
-                requireSavable(actorType, code);
+                requireSavable(actorType, version);
                 conversion(store, actorType, saved.codeGeneration(), saved.sample(), version, versions);
             } catch (RuntimeException failure) {
                 problem = failure.getMessage();
@@ -505,11 +547,10 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     }
 
     /** Saved state outlives the actors it names, so refuse before the first message is accepted. */
-    private static void requireSavable(String actorType, ActorRuntime.SourceUpgradeIdentity code) {
-        if (code.stateDescriptor() == null) return;
-        for (var field : AttoActorStateMigratorV1.Descriptor.parse(code.stateDescriptor()).fields())
-            if (field.type().startsWith("ActorRef<")) throw new IllegalArgumentException(
-                    "actor " + actorType + " cannot be saved: field '" + field.name() + "' holds an ActorRef");
+    private static void requireSavable(String actorType, ActorRuntime.ActorCodeExecutor version) {
+        if (version.upgradeIdentity(actorType).stateDescriptor() == null) return;
+        for (String field : version.stateFieldsWithReferences(actorType))
+            throw new IllegalArgumentException("actor " + actorType + " cannot be saved: field '" + field + "' holds an ActorRef");
     }
 
     private static String schema(ActorRuntime.SourceUpgradeIdentity code) { return "state:" + code.stateSchemaSha256(); }
@@ -603,6 +644,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             active.pending.add(mail);
             next(s, active);
         }
+        forgetReceipts();
         return fresh ? Status.OK : Status.DUPLICATE;
     }
 

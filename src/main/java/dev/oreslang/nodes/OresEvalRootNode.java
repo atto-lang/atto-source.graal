@@ -1266,6 +1266,13 @@ public final class OresEvalRootNode extends RootNode {
             return new dev.oreslang.runtime.AttoActorStateMigratorV1.Descriptor(actorTypeName, fields).canonical();
         }
 
+        @Override
+        public List<String> stateFieldsWithReferences(String actorTypeName) {
+            return checkpointFields(requireLocalActorClass(actorTypeName)).stream()
+                    .filter(SourceActorCheckpointCodecV1.Field::mayHoldReference)
+                    .map(SourceActorCheckpointCodecV1.Field::name).toList();
+        }
+
         /** The {@code upgrade from} or {@code downgrade to} block of {@code klass} that names this schema. */
         private ActorMigration migrationBlock(Ast.ClassDecl klass, boolean reverse, String descriptor) {
             Map<String, String> schema = ActorMigration.schema(migrationFields(descriptor));
@@ -1743,7 +1750,7 @@ public final class OresEvalRootNode extends RootNode {
             }
             SourceActorState state = new SourceActorState(actorContext.self().id(), actorTypeName, object);
             // init runs once per actor. on_start runs for every incarnation.
-            Ast.MethodDecl startup = dev.oreslang.runtime.ActorStartupProfile.init(klass) != null ? null
+            Ast.MethodDecl startup = dev.oreslang.runtime.ActorStartupProfile.init(klass, this::isNominalEnum) != null ? null
                     : findMethod(klass, CallableSelector.instance("on_start", 0));
             if (startup == null) return state;
             try {
@@ -1779,8 +1786,9 @@ public final class OresEvalRootNode extends RootNode {
             }
 
             Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
-            var init = dev.oreslang.runtime.ActorStartupProfile.init(klass);
-            var parameters = dev.oreslang.runtime.ActorStartupProfile.requireArity(klass, startupArguments.size());
+            var init = dev.oreslang.runtime.ActorStartupProfile.init(klass, this::isNominalEnum);
+            var parameters = dev.oreslang.runtime.ActorStartupProfile.requireArity(
+                    klass, startupArguments.size(), this::isNominalEnum);
             for (int i = 0; i < parameters.size(); i++) {
                 if (!validOwnedStateValue(parameters.get(i).type(), startupArguments.get(i)))
                     throw new SecurityException("actor startup argument runtime type or domain mismatch");
@@ -2277,7 +2285,8 @@ public final class OresEvalRootNode extends RootNode {
             ActorSpawnTarget target = resolveActorSpawnTarget(created.type().name());
             Map<String, Long> inputs = namedStartup(selection, target.actor(),
                     values.subList(arguments.size(), values.size()));
-            dev.oreslang.runtime.ActorStartupProfile.requireArity(target.actor(), arguments.size());
+            dev.oreslang.runtime.ActorStartupProfile.requireArity(
+                    target.actor(), arguments.size(), target.owner()::isNominalEnum);
             target.owner().requireSupportedActorExecutionPolicy(target.actor());
             ActorRuntime.ActorKind kind = switch (target.actor().actorKind()) {
                 case NONE -> throw new AssertionError("non-actor spawn target");
@@ -7849,7 +7858,7 @@ public final class OresEvalRootNode extends RootNode {
                     evalSuspendableExpr(task, trapped.expression(), env,
                             (t, value, failure) -> {
                                 if (failure == null) {
-                                    continuation.accept(t, trapOk(value), null);
+                                    continuation.accept(t, trapOk(trapped, value), null);
                                 } else if (failure instanceof RuntimeException ordinary
                                         && isTrappableFailure(ordinary)) {
                                     continuation.accept(t, trapErr(ordinary), null);
@@ -9096,7 +9105,7 @@ public final class OresEvalRootNode extends RootNode {
             Ast.ClassDecl direct = findClass(name);
             if (direct != null) return direct;
             ImportedBinding binding = namedImports.get(name);
-            if (binding != null && binding.declaration().kind() == Ast.ImportKind.CLASS
+            if (binding != null && binding.declaration().kind().isClass()
                     && importedValue(name) instanceof ClassFacade facade) return facade.klass();
             int separator = name.indexOf('.');
             if (separator <= 0 || separator != name.lastIndexOf('.')) return null;
@@ -9211,6 +9220,11 @@ public final class OresEvalRootNode extends RootNode {
             for (Object child : children) scanGuardedOwnedGraph(child, seen, forbidden, depth + 1, visits);
         }
 
+        /** The type checker has already proven such an enum plain; every value is checked again. */
+        private boolean isNominalEnum(String name) {
+            return nominalEnums.enums().containsKey(name);
+        }
+
         private boolean validOwnedStateValue(Ast.TypeRef type, Object value) {
             if (dev.oreslang.runtime.SealedOwnedState.scalar(type))
                 return dev.oreslang.runtime.SealedOwnedState.scalarValue(type, value);
@@ -9220,6 +9234,9 @@ public final class OresEvalRootNode extends RootNode {
                 ActorSpawnTarget target = resolveActorSpawnTarget(type.arguments().getFirst().name());
                 return ref.matchesSourceActor(context.actors(), target.owner().codeImage(), target.runtimeName());
             }
+            if (value instanceof NominalEnumValue made)
+                return made.isPlainData() && type.arguments().isEmpty() && made.enumName().equals(type.name())
+                        && made.ownerUnitId().equals(codeUnitId);
             if (type.name().equals("Option"))
                 return value instanceof OptionValue option && (!option.present()
                         || validOwnedStateValue(type.arguments().getFirst(), option.value()));
@@ -14483,7 +14500,7 @@ public final class OresEvalRootNode extends RootNode {
                 try {
                     activeCatchers.get()[0]++;
                     try {
-                        return trapOk(eval(trapped.expression(), env));
+                        return trapOk(trapped, eval(trapped.expression(), env));
                     } finally {
                         activeCatchers.get()[0]--;
                     }
@@ -18065,7 +18082,7 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     yield namedFunctionValue(fn);
                 }
-                case CLASS -> {
+                case CLASS, STRUCT -> {
                     Ast.ClassDecl klass = findClass(name);
                     if (klass == null
                             || klass.actorKind() != Ast.ActorKind.NONE
@@ -18077,7 +18094,7 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     yield new ClassFacade(this, klass);
                 }
-                case ACTOR, INTERFACE, CONTRACT, TRAIT, STRUCT, TYPE, TYPES ->
+                case ACTOR, INTERFACE, CONTRACT, TRAIT, TYPE, TYPES ->
                         throw new IllegalArgumentException(
                                 "import " + kind.name().toLowerCase()
                                         + " is a type-only selector and cannot be evaluated as a runtime value");
@@ -18439,6 +18456,8 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.ClassDecl accessClass,
                 String kind,
                 String name) {
+            // TypeChecker lets the file that declares a struct use all its fields.
+            if (kind.equals("field") && dev.oreslang.types.TypeChecker.isStruct(owner)) return;
             if (visibility == Ast.Visibility.PRIVATE && accessClass != owner) {
                 throw new IllegalArgumentException(
                         "private " + kind + " '" + owner.name() + "." + name
@@ -20415,7 +20434,7 @@ public final class OresEvalRootNode extends RootNode {
 
     private static final class ReadonlyRecordValue
             extends java.util.AbstractMap<String, Object>
-            implements OresMutex.SharedState {
+            implements OresMutex.SharedState, dev.oreslang.runtime.PlainRecordValue {
         private final Map<String, Object> fields;
         private ReadonlyRecordValue(Map<String, Object> initial) {
             // Preserve declaration/inference order deterministically for AOT
@@ -20427,6 +20446,7 @@ public final class OresEvalRootNode extends RootNode {
         @Override public Object get(Object key) { return fields.get(key); }
         @Override public boolean containsKey(Object key) { return fields.containsKey(key); }
         @Override public Iterable<?> sharedStateChildren() { return fields.values(); }
+        @Override public Map<String, Object> plainFields() { return fields; }
         @Override public String toString() { return CycleSafeDisplay.render(this); }
     }
 
@@ -21206,6 +21226,14 @@ public final class OresEvalRootNode extends RootNode {
     private static Object trapOk(Object value) {
         return value instanceof ResultValue result ? result : new ResultValue(true, value);
     }
+    /** The checker marks the traps whose operand holds an Option: Some gives its value, None an Err. */
+    private static Object trapOk(Ast.TrapExpr trapped, Object value) {
+        Object result = trapOk(value);
+        if (trapped.option() != Ast.TrapOption.REMOVE || !(result instanceof ResultValue outcome)
+                || !outcome.ok() || !(outcome.value() instanceof OptionValue option)) return result;
+        return option.present() ? new ResultValue(true, option.value())
+                : new ResultValue(false, new TrapError("NoneError", "value is None"));
+    }
     /** A typed ordinary guest throw preserves the original Error identity;
      *  legacy host failures retain the separately documented sanitizer path.
      *  Strict source admission remains closed until typed throw lowering.
@@ -21232,6 +21260,9 @@ public final class OresEvalRootNode extends RootNode {
         if (payload instanceof OresObject object && object.fields.get("message") instanceof String text) {
             return text;
         }
+        // A caught runtime failure or a trapped one, thrown again.
+        if (payload instanceof RuntimeException failure) return TrapError.of(failure).message();
+        if (payload instanceof TrapError trapped) return trapped.message();
         return String.valueOf(payload);
     }
 

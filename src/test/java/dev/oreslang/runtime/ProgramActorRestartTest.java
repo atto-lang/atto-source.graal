@@ -263,4 +263,30 @@ final class ProgramActorRestartTest {
                 List.of("value 1", "value 2", "value 3", "done 3", "other 1", "other 2"),
                 List.of("actor Worker restarted after a failure: refused value 0"));
     }
+
+    @Test
+    void anActorUnderWorkersRestartsToo() throws Exception {
+        check("""
+                define actor Worker as
+                  susp receive(ActorMail<int> mail): void {
+                    if mail.value == 3 do stdio.println("next"); return; fi
+                    try {
+                      if mail.value == 2 do panic! new Error("asked"); fi
+                      stdio.println("waits");
+                      await process.sleep_async(600000);
+                      stdio.println("late");
+                    } finally { stdio.println("cleanup"); }
+                  }
+                end
+                pub susp fnc main(): int {
+                  val w = await spawn Worker() under workers;
+                  w.send(1); w.send(2); w.send(3);
+                  stop! w;
+                  await w.get_done();
+                  return 42;
+                }
+                """, 42,
+                List.of("waits", "next"),
+                List.of("actor Worker restarted after a failure: asked"));
+    }
 }
