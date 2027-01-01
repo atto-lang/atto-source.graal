@@ -381,6 +381,7 @@ public final class OresScheduler implements AutoCloseable {
     private final AtomicInteger pendingTerminalNotifications = new AtomicInteger();
     private final AtomicReference<Throwable> physicalRetirementFailure = new AtomicReference<>();
     private volatile Runnable actorStopQuiescenceListener;
+    private volatile Runnable actorRestartQuiescenceListener;
     private final AtomicLong watchdogOverruns = new AtomicLong();
     // Fixed-size scheduler-local host counters. No callbacks or per-event objects.
     // Counts are cumulative modulo 2^64; readers must detect wrap independently.
@@ -848,9 +849,25 @@ public final class OresScheduler implements AutoCloseable {
         };
     }
 
+    /**
+     * An actor restarts: cancel what its failed incarnation still runs. The
+     * actor then drops this scheduler, which stays open until then because the
+     * cleanup of a cancelled task may itself start one.
+     */
+    void cancelActorTasks(Runnable onPhysicallyQuiescent) {
+        final Set<TaskRunner<?>> snapshot;
+        synchronized (taskAdmissionLock) {
+            if (actorStopSealed.get()) return;
+            actorRestartQuiescenceListener = onPhysicallyQuiescent;
+            snapshot = Set.copyOf(tasks);
+        }
+        for (TaskRunner<?> runner : snapshot) runner.completion.cancel(false);
+        notifyActorStopQuiescent();
+    }
+
     private void notifyActorStopQuiescent() {
-        Runnable listener = actorStopQuiescenceListener;
-        if (listener != null && actorStopSealed.get() && actorStopPhysicallyQuiescent()) {
+        Runnable listener = actorStopSealed.get() ? actorStopQuiescenceListener : actorRestartQuiescenceListener;
+        if (listener != null && actorStopPhysicallyQuiescent()) {
             listener.run();
         }
     }
