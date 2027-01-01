@@ -110,8 +110,13 @@ tests and an outside security review.
 ## What runs beside a guest
 
 Two hardware threads of one core share its caches, so what runs on one can measure the other. On Linux 5.14 and later the system
-can keep the second one idle while a guest runs. The last argument of `TenantVmHost` asks for that, and `besideGuests` says what it got. It costs throughput, so it is off by default. In a virtual machine the
+can keep the second one idle while a guest runs. The argument `coreScheduling` of `TenantVmHost` asks for that, and `besideGuests` says what it got. It costs throughput, so it is off by default. In a virtual machine the
 hypervisor has to do the same, or other machines can still run there.
+
+A processor also remembers where branches went, and that can steer what it runs ahead of time for the next tenant. The last argument of `TenantVmHost`
+asks it to forget that between two tenants, and `predictors` says what the host got. This needs Linux with a small
+[kernel module](https://github.com/atto-lang/atto-source.llvm/blob/main/tools/tenant-vm/kernel/README.md), and a free core for each
+carrier. It is one layer of several, and untrusted guests stay refused.
 
 ## AttoAssembly, experimental
 

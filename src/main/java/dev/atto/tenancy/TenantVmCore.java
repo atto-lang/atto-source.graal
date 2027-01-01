@@ -17,13 +17,13 @@ import java.util.concurrent.CompletableFuture;
 
 /** {@code TenantVmCApi.h}, version 10. */
 final class TenantVmCore {
-    private static final int REQUIRED_API_VERSION = 10;
+    private static final int REQUIRED_API_VERSION = 11;
     private static final long LIMITS_BYTES = 64, USAGE_BYTES = 80, UPGRADE_BYTES = 32; // OresVmCLimits, OresVmCUsage, AttoVmCUpgrade
     private static TenantVmCore current;
 
     private final Path path;
     private final SymbolLookup library;
-    private final MethodHandle version, hostNew, coreScheduling, guestLoad, openGuest, spawn, call, stopActor, beginShutdown, kill, waitClosed;
+    private final MethodHandle version, hostNew, coreScheduling, predictorFlush, guestLoad, openGuest, spawn, call, stopActor, beginShutdown, kill, waitClosed;
     private final MethodHandle hostFree, guestFree, vmFree, actorFree;
     private final MethodHandle queueNew, queueFree, queueClose, queueTake, start, turnEndFree;
     private final MethodHandle defaultLimits, usage, upgrade;
@@ -54,6 +54,7 @@ final class TenantVmCore {
             throw new UnsupportedOperationException("libtenantvm has API version " + found + ", and " + REQUIRED_API_VERSION + " is needed");
         hostNew = link("atto_vm_c_host_new", FunctionDescriptor.of(ADDRESS, ADDRESS));
         coreScheduling = link("atto_vm_c_core_scheduling", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+        predictorFlush = link("atto_vm_c_predictor_flush", FunctionDescriptor.of(JAVA_INT, ADDRESS));
         guestLoad = bind("guest_load", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS));
         openGuest = bind("open_guest_limited", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS));
         defaultLimits = bind("default_limits", FunctionDescriptor.ofVoid(ADDRESS));
@@ -171,12 +172,13 @@ final class TenantVmCore {
     }
 
     /** Each of the functions below that makes an object returns null if the core refused. */
-    Handle hostNew(int carriers, int maxTenants, CoreScheduling scheduling) {
+    Handle hostNew(int carriers, int maxTenants, CoreScheduling scheduling, PredictorFlush flush) {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment options = arena.allocate(JAVA_INT, 8); // AttoVmCHostOptions. The rest stays 0.
             options.setAtIndex(JAVA_INT, 0, carriers);
             options.setAtIndex(JAVA_INT, 1, maxTenants);
             options.setAtIndex(JAVA_INT, 2, scheduling.ordinal());
+            options.setAtIndex(JAVA_INT, 3, flush.ordinal());
             return own((MemorySegment) hostNew.invokeExact(options), null, hostFree);
         } catch (Throwable thrown) {
             throw unexpected(thrown);
@@ -186,6 +188,14 @@ final class TenantVmCore {
     BesideGuests besideGuests(Handle host) {
         try {
             return BesideGuests.values()[(int) coreScheduling.invokeExact(host.raw)];
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        }
+    }
+
+    Predictors predictors(Handle host) {
+        try {
+            return Predictors.of((int) predictorFlush.invokeExact(host.raw));
         } catch (Throwable thrown) {
             throw unexpected(thrown);
         }
