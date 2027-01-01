@@ -17,7 +17,7 @@ final class MovedOwnerAfterLoopTest {
                 define class C as
                   pub let int x = 1;
                 end
-                fnc eat(take! C c): int { return c.x; }
+                fnc eat(rebind C c): int { return c.x; }
                 pub fnc main(): int {
                   let mut C c = new C();
                   let int k = eat(take! c);

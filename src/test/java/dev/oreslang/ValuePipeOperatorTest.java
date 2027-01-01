@@ -198,11 +198,11 @@ final class ValuePipeOperatorTest {
                 () -> TypeChecker.check(Parser.parse("""
                     define class Box as
                     end
-                    fnc consume(Option<Box> value): int { return 1; }
+                    fnc consume(rebind Option<Box> value): int { val kept = take! value; return 1; }
                     fnc bad(): int {
                       val Option<Box> owned = None;
-                      val int first = owned |> consume;
-                      return owned |> consume;
+                      val int first = take! owned |> consume;
+                      return take! owned |> consume;
                     }
                     """)));
         assertTrue(moved.getMessage().contains("moved value"), moved::toString);
