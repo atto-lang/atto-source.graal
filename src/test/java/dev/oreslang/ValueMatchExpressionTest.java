@@ -17,24 +17,24 @@ final class ValueMatchExpressionTest {
     @Test
     void valueMatchProducesValueWithoutEscapingCallable() throws Exception {
         String program = """
-            fnc fromValue(Option<int> v): int {
+            fnc from_value(Option<int> v): int {
                 val int result = match v over {
                     on Some(n) { return n + 1; }
                     on None { return 0; }
                 };
                 return result + 100;
             }
-            fnc fromDo(Option<int> v): int {
+            fnc from_do(Option<int> v): int {
                 do match v over {
                     on Some(n) { return n + 1; }
                     on None { return 0; }
                 }
             }
             pub fnc main(): void {
-                stdio.println(fromValue(Some(41)));
-                stdio.println(fromValue(None));
-                stdio.println(fromDo(Some(41)));
-                stdio.println(fromDo(None));
+                stdio.println(from_value(Some(41)));
+                stdio.println(from_value(None));
+                stdio.println(from_do(Some(41)));
+                stdio.println(from_do(None));
                 return;
             }
             """;
