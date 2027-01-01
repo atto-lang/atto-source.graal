@@ -1750,7 +1750,7 @@ public final class OresEvalRootNode extends RootNode {
             }
             SourceActorState state = new SourceActorState(actorContext.self().id(), actorTypeName, object);
             // init runs once per actor. on_start runs for every incarnation.
-            Ast.MethodDecl startup = dev.oreslang.runtime.ActorStartupProfile.init(klass) != null ? null
+            Ast.MethodDecl startup = dev.oreslang.runtime.ActorStartupProfile.init(klass, this::isNominalEnum) != null ? null
                     : findMethod(klass, CallableSelector.instance("on_start", 0));
             if (startup == null) return state;
             try {
