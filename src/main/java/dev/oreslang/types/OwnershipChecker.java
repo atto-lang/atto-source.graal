@@ -2681,7 +2681,7 @@ public final class OwnershipChecker {
                 // exact identity. It never creates an owned nominal value.
                 if (isBorrowValue(returned) && returnType != null && !returnType.isBorrow()
                         && returned.borrowSource != null && isIncomingBorrow(ownershipRoot(returned.borrowSource))
-                        && !(returnType.name().equals("self")
+                        && !(givesBackReceiver(returnType)
                             && ownershipRoot(returned.borrowSource) == scope.lookup("self"))) {
                     throw error(E_BORROW, "cannot return an incoming loan as an owned result");
                 }
@@ -5323,7 +5323,11 @@ public final class OwnershipChecker {
             throw error(E_UNSUPPORTED, "named arguments are only valid as checked call-plan inputs");
         }
         if (expr instanceof Ast.CallExpr call) {
-            return checkCall(call, scope);
+            ValueInfo result = checkCall(call, scope);
+            // The result of a ': this' call is its receiver, so using it up uses up
+            // the receiver; a second owner of one object would otherwise appear.
+            Ast.Expr place = consuming ? receiverPlace(call, scope) : call;
+            return place == call || place instanceof Ast.NewExpr ? result : checkExpr(place, scope, true);
         }
         if (expr instanceof Ast.MemberExpr member
                 && member.receiver() instanceof Ast.NameExpr ambient
@@ -6321,6 +6325,27 @@ public final class OwnershipChecker {
                 ValueKind.MOVE_ONLY, null);
     }
 
+    /** {@code add(1)} inside a method of the same class is {@code self.add(1)}. */
+    private Ast.CallExpr implicitSelfCall(Ast.CallExpr call, Scope scope) {
+        // Resolve names in the same order as TypeChecker: a lexical local
+        // wins, then the *entire* implicit receiver method family, only then
+        // file/import callables. Do not let wrong arity fall through.
+        if (currentInstanceMethodOwner != null
+                && call.origin() == Ast.CallOrigin.DIRECT
+                && call.callee() instanceof Ast.NameExpr implicit
+                && !CallableSelector.reservedImplicitReceiverCallName(implicit.name())
+                && scope.lookup(implicit.name()) == null
+                && scope.lookup("self") != null
+                && hasMethodNamed(
+                        currentInstanceMethodOwner, implicit.name(),
+                        new LinkedHashSet<>())) {
+            return call.rewrite(
+                    new Ast.MemberExpr(new Ast.NameExpr("self"), implicit.name()),
+                    call.typeArguments(), call.typeArgumentsPresent(), call.arguments());
+        }
+        return call;
+    }
+
     private ValueInfo checkCall(Ast.CallExpr call, Scope scope) {
         ValueInfo threaded = checkThreadCall(call, scope);
         if (threaded != null) return threaded;
@@ -6477,24 +6502,8 @@ public final class OwnershipChecker {
                     signature.result(), fn.async() || (fn.generator() && fn.suspends()), fn.generator());
             return new ValueInfo(result, kindOfType(result), null);
         }
-        // Resolve names in the same order as TypeChecker: a lexical local
-        // wins, then the *entire* implicit receiver method family, only then
-        // file/import callables. Do not let wrong arity fall through.
-        if (currentInstanceMethodOwner != null
-                && call.origin() == Ast.CallOrigin.DIRECT
-                && call.callee() instanceof Ast.NameExpr implicit
-                && !CallableSelector.reservedImplicitReceiverCallName(implicit.name())
-                && scope.lookup(implicit.name()) == null
-                && scope.lookup("self") != null
-                && hasMethodNamed(
-                        currentInstanceMethodOwner, implicit.name(),
-                        new LinkedHashSet<>())) {
-            return checkCall(
-                    call.rewrite(
-                            new Ast.MemberExpr(new Ast.NameExpr("self"), implicit.name()),
-                            call.typeArguments(), call.typeArgumentsPresent(), call.arguments()),
-                    scope);
-        }
+        Ast.CallExpr onSelf = implicitSelfCall(call, scope);
+        if (onSelf != call) return checkCall(onSelf, scope);
         if (call.origin() == Ast.CallOrigin.STREAM_FILTER_CALLBACK
                 || call.origin() == Ast.CallOrigin.STREAM_COPY_MAP_CALLBACK
                 || call.origin() == Ast.CallOrigin.STREAM_MOVE_MAP_CALLBACK) {
@@ -7590,10 +7599,12 @@ public final class OwnershipChecker {
                                 + " cannot suspend while an ordinary receiver borrow is live: it changes its object");
                     }
                 }
+                // In b.add(1).add(2) the second call lends b as well.
+                Ast.Expr lent = receiverPlace(member.receiver(), scope);
                 if (method.explicitReceiverType() != null
                         && method.explicitReceiverType().isBorrow()
                         && method.explicitReceiverType().mutableBorrow()
-                        && member.receiver() instanceof Ast.NameExpr receiverName
+                        && lent instanceof Ast.NameExpr receiverName
                         && scope.lookup(receiverName.name()) != null) {
                     // The implicit mutable receiver is the first live exclusive
                     // argument, even though it is not in call.arguments().
@@ -7613,7 +7624,7 @@ public final class OwnershipChecker {
                             throw new IllegalStateException("missing mutable method receiver loan");
                         root.mutableBorrowed = false;
                     }
-                } else if (member.receiver() instanceof Ast.NameExpr receiverName
+                } else if (lent instanceof Ast.NameExpr receiverName
                         && scope.lookup(receiverName.name()) != null) {
                     // A read-only method has an implicit &self loan. That
                     // shared loan must remain live while later arguments
@@ -7637,13 +7648,13 @@ public final class OwnershipChecker {
                             root.immutableBorrows--;
                         }
                     }
-                } else if (member.receiver() instanceof Ast.MemberExpr
-                        || member.receiver() instanceof Ast.IndexExpr) {
+                } else if (lent instanceof Ast.MemberExpr
+                        || lent instanceof Ast.IndexExpr) {
                     // The implicit receiver is a live loan even when its place
                     // is projected. Reserve the containing owner for the whole
                     // argument evaluation; root tracking conservatively prevents
                     // sibling writes too, until path-exclusive loans are proven.
-                    BorrowPlace place = borrowPlace(member.receiver(), scope);
+                    BorrowPlace place = borrowPlace(lent, scope);
                     boolean exclusive = method.explicitReceiverType() != null
                             && method.explicitReceiverType().isBorrow()
                             && method.explicitReceiverType().mutableBorrow();
@@ -7663,7 +7674,7 @@ public final class OwnershipChecker {
                     throw error(E_LIFETIME, "method '" + target.owner().name() + "." + method.name()
                             + "' cannot return move-only state through a mutex guard/critical-section borrow");
                 }
-                Ast.TypeRef result = signature.result().name().equals("self")
+                Ast.TypeRef result = givesBackReceiver(signature.result())
                         ? concreteReceiver : signature.result();
                 Ast.TypeRef callResult = callableResultType(result, method.async(), false);
                 return new ValueInfo(callResult, kindOfType(callResult), null);
@@ -8429,7 +8440,11 @@ public final class OwnershipChecker {
         List<CallArgumentLoan> activeLoans = new ArrayList<>();
         int temporaryReadLoans = 0;
         try {
-            for (Ast.Expr argument : arguments) {
+            for (Ast.Expr written : arguments) {
+                Ast.Expr argument = receiverPlace(written, scope);
+                if (argument instanceof Ast.NewExpr) argument = written;
+                // f(c.same()) lends c, which the ': this' call gives back.
+                if (argument != written) checkExpr(written, scope, false);
                 if (argument instanceof Ast.SpreadExpr spread) {
                     Ast.TypeRef spreadType = syntacticType(spread.expression(), scope);
                     if (spreadType.isBorrow()) spreadType = spreadType.borrowedTarget();
@@ -9001,6 +9016,35 @@ public final class OwnershipChecker {
         }
     }
 
+    private static boolean givesBackReceiver(Ast.TypeRef result) {
+        return result.name().equals("self") || result.isReceiver();
+    }
+
+    /**
+     * The place a chain of {@code : this} calls works on: {@code b} in
+     * {@code b.add(1).add(2)}. Each such call gives back that very object, so the
+     * next one needs, and lends, the same place.
+     */
+    private Ast.Expr receiverPlace(Ast.Expr receiver, Scope scope) {
+        if (!(receiver instanceof Ast.CallExpr written)) return receiver;
+        Ast.CallExpr call = implicitSelfCall(written, scope);
+        if (!(call.callee() instanceof Ast.MemberExpr member)) return receiver;
+        Ast.Expr place = receiverPlace(member.receiver(), scope);
+        Ast.TypeRef type = place instanceof Ast.CallExpr ? null : receiverType(place, scope);
+        if (type == null && place instanceof Ast.IndexExpr) type = checkExpr(place, scope, false).type;
+        if (type != null && type.isBorrow()) type = type.borrowedTarget();
+        if (type == null) return receiver;
+        int arity = call.arguments().size();
+        Ast.ClassDecl klass = findClass(type.name());
+        if (klass == null) {
+            Ast.InterfaceFunctionDecl slot = interfaceMethod(type, member.member(), arity, new LinkedHashSet<>());
+            return slot != null && slot.returnType().isReceiver() ? place : receiver;
+        }
+        ResolvedMethod target = findMethodTarget(klass, type, member.member(), arity, new LinkedHashSet<>());
+        return target != null && !target.method().isStatic() && target.method().returnType().isReceiver()
+                ? place : receiver;
+    }
+
     private void ensureMutableReceiver(Ast.Expr receiver, Scope scope, String what) {
         if (receiver instanceof Ast.NameExpr name) {
             VarState state = requireState(scope, name.name());
@@ -9047,6 +9091,11 @@ public final class OwnershipChecker {
         if (receiver instanceof Ast.IndexExpr indexed) {
             ensureMutableReceiver(indexed.receiver(), scope, what);
             checkExpr(indexed.index(), scope, false);
+            return;
+        }
+        Ast.Expr original = receiverPlace(receiver, scope);
+        if (original != receiver) {
+            ensureMutableReceiver(original, scope, what);
             return;
         }
         throw error(E_MUTABILITY, "mutation target must be rooted in a mutable local/parameter or exclusive borrow ("
@@ -11398,7 +11447,7 @@ public final class OwnershipChecker {
                 else root.immutableBorrows--;
             }
         }
-        Ast.TypeRef result = callableResultType(signature.result().name().equals("self")
+        Ast.TypeRef result = callableResultType(givesBackReceiver(signature.result())
                 ? slot.type() : signature.result(), false, false);
         return new ValueInfo(result, kindOfType(result), null);
     }
