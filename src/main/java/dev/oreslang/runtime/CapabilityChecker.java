@@ -542,6 +542,7 @@ public final class CapabilityChecker {
             Ast.MethodDecl staticMethod = findStaticMethod(c.callee(), c.arguments().size());
             if (staticMethod != null) checkReferencedMethod(staticMethod, policy);
             checkExpr(c.callee(), policy);
+            for (Ast.TypeRef argument : c.typeArguments()) checkType(argument, policy);
             // A label carries no authority. Inspect the actual operand, in
             // lexical order, exactly as for a positional call. NamedArgExpr
             // outside a call remains rejected by the fail-closed visitor.
@@ -722,6 +723,7 @@ public final class CapabilityChecker {
             }
         }
         else if (expr instanceof Ast.LambdaExpr e) {
+            checkCallableTypes(e.parameters(), e.declaredReturnType(), policy);
             if (e.expressionBody() != null) checkExpr(e.expressionBody(), policy);
             if (e.blockBody() != null) checkStatements(e.blockBody(), policy);
         } else if (expr instanceof Ast.TypedEmptyAggregateExpr e) {

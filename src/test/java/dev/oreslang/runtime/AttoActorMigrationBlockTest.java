@@ -43,7 +43,7 @@ final class AttoActorMigrationBlockTest {
 
     private static ActorUpgrade.Outcome upgrade(ActorRuntime.ActorRef<Object> ref,
                                                 ActorRuntime.ActorCodeExecutor to) throws Exception {
-        return ref.upgrade(ActorUpgrade.sourceCheckpoint(to)).get(30, TimeUnit.SECONDS).outcome();
+        return ref.upgrade(ActorUpgrade.source_checkpoint(to)).get(30, TimeUnit.SECONDS).outcome();
     }
 
     private static ActorRuntime.ActorRef<Object> spawn(AttoActorCohortGuestTest.Host host,
@@ -101,7 +101,7 @@ final class AttoActorMigrationBlockTest {
                 assertEquals(ActorUpgrade.Outcome.COMMITTED, upgrade(ref, v3));
                 assertEquals(reply(total + 1, count + 1, 1), tell(ref, 1));
                 assertThrows(IllegalArgumentException.class,
-                        () -> ref.upgrade(ActorUpgrade.sourceCheckpoint(v1)), "v3 has no way back");
+                        () -> ref.upgrade(ActorUpgrade.source_checkpoint(v1)), "v3 has no way back");
                 assertEquals(reply(total + 2, count + 2, 1), tell(ref, 1));
             }
         }
@@ -336,7 +336,7 @@ final class AttoActorMigrationBlockTest {
             var changed = host.link("v3.atto", inPlace + MAIN);
             var ref = spawn(host, v1);
             assertEquals(1603, tell(ref, 3));
-            assertThrows(IllegalArgumentException.class, () -> ref.upgrade(ActorUpgrade.sourceCheckpoint(changed)));
+            assertThrows(IllegalArgumentException.class, () -> ref.upgrade(ActorUpgrade.source_checkpoint(changed)));
             assertEquals(ActorUpgrade.Outcome.COMMITTED, upgrade(ref, v2));
             assertEquals(52_603, tell(ref, 0));
         }
@@ -352,12 +352,17 @@ final class AttoActorMigrationBlockTest {
     void blocksRefuseWhatIsNotAnEnumValue() {
         String block = "upgrade from (Level level, int count) as |old, s| -> {";
         assertTrue(MOOD_ACTOR.contains(block));
-        String helper = "define class Box as\n  pub static fnc make(int by): Mood { return Mood.Calm; }\nend\n";
+        String helper = "define class Box as\n  pub static fnc make(int by): Mood { return Mood.Calm; }\n"
+                + "  pub static susp fnc later(int by): Mood { return Mood.Calm; }\nend\n";
         for (String[] bad : new String[][]{
                 {"s.mood = Box.make(old.count); drop! old.level; }", "E_UPGRADE_MIGRATE_IMPURE"},
                 {"s.mood = match old.level over on Level.Low -> Mood.Calm end; }", "Level"},
                 {"s.mood = match old.level over on _ -> Box.make(1) end; }", "E_UPGRADE_MIGRATE_IMPURE"},
                 {"s.mood = match old.level over on _ -> s.mood end; }", "E_UPGRADE_MIGRATE_IMPURE"},
+                // A block runs between two turns, so nothing in it may wait.
+                {"s.mood = await Box.later(old.count); drop! old.level; }", "E_UPGRADE_MIGRATE_IMPURE"},
+                {"s.mood = match old.level over on _ -> await Box.later(1) end; }", "E_UPGRADE_MIGRATE_IMPURE"},
+                {"await sleep(1ms); drop! old.level; }", "E_UPGRADE_MIGRATE_IMPURE"},
                 {"s.mood = old.level; }", "migration of actor field 'mood'"},
                 {"drop! old.level; }", "E_UPGRADE_FIELD_UNSOURCED"},
         }) {
@@ -367,7 +372,7 @@ final class AttoActorMigrationBlockTest {
         }
         refused(MOOD_ACTOR.replace("|old, s|", "|Level, s|").replace("old.level", "Level.level"), "names of their own");
         refused(MOOD_ACTOR.replace(block, block.replace("Level level", "Box level")) + "define class Box as\nend\n", "");
-        refused(MOOD_ACTOR.replace(block, block.replace("Level level", "List<int> level")), "int, bool, String or an enum");
+        refused(MOOD_ACTOR.replace(block, block.replace("Level level", "List<int> level")), "int, bool, String, an enum or ActorRef<Name>");
     }
 
     /** Only plain data is a type without authority; everything else stays isolated. */
@@ -407,6 +412,93 @@ final class AttoActorMigrationBlockTest {
         assertEquals(List.of(), AttoActorStateManifestV1.refusals(manifest(layers + actor), identitiesOf(layers + actor)));
         assertEquals(1, AttoActorStateManifestV1.refusals(manifest(layers + actor), identitiesOf(changed + actor)).size(),
                 "a change in the lowest layer is seen at the top");
+    }
+
+    private static final String LOG = """
+            define serial actor Log as
+              let int total = 0;
+              receive(ActorMail<int> mail): void {
+                self.handle_state(critical-write |s| -> { s.total = s.total + mail.value; });
+                self.send(self.handle_state(critical-read |s| -> s.total));
+                return;
+              }
+            end
+            """;
+    /** Starts its own logger, and reports the running total that this logger answers. */
+    static final String LOGS_TO = LOG + """
+            define serial actor Counter as
+              let ActorRef<Log> log;
+              let int count = 0;
+
+              on_start(): void {
+                val made = spawn Log();
+                self.handle_state(critical-write |s| -> { s.log = made; });
+              }
+
+              async receive(ActorMail<int> mail): void {
+                self.handle_state(critical-write |s| -> { s.count = s.count + 1; });
+                val log = self.handle_state(critical-read |s| -> s.log);
+                log.send(mail.value * 1);
+                val answer = (await log.outputs.next()).value.unwrap();
+                self.send(answer.value);
+                return;
+              }
+            end
+            """;
+    private static final String TARGETS = LOGS_TO.replace("  let ActorRef<Log> log;\n", "  let ActorRef<Log> target;\n  let ActorRef<Log> spare;\n")
+            .replace("s.log = made;", "s.target = made; s.spare = made;").replace("s.log", "s.target").replace("mail.value * 1)", "mail.value * 100)")
+            .replace("  on_start(): void", """
+              upgrade from (ActorRef<Log> log, int count) as |old, s| -> {
+                s.target = old.log;
+                s.spare = old.log;
+              }
+
+              downgrade to (ActorRef<Log> log, int count) as |cur, s| -> {
+                s.log = cur.spare;
+                drop! cur.target;
+              }
+
+              on_start(): void""".indent(2).stripTrailing());
+
+    /**
+     * The logger's total goes on across every switch. An upgrade does not run
+     * on_start, and another logger would start from zero.
+     */
+    @Test
+    void anActorReferenceSurvivesTheUpgradeAndTheWayBack() throws Exception {
+        String more = LOGS_TO.replace("  let int count = 0;\n", "  let int count = 0;\n  let int extra = 5;\n")
+                .replace("mail.value * 1)", "mail.value * 1000)");
+        try (var host = new AttoActorCohortGuestTest.Host()) {
+            var v1 = host.link("v1.atto", LOGS_TO + MAIN);
+            var v2 = host.link("v2.atto", TARGETS + MAIN);
+            var v3 = host.link("v3.atto", more + MAIN);
+            var ref = spawn(host, v1);
+            assertEquals(2, tell(ref, 2));
+            assertEquals(ActorUpgrade.Outcome.COMMITTED, upgrade(ref, v2));
+            assertEquals(302, tell(ref, 3));
+            assertEquals(ActorUpgrade.Outcome.COMMITTED, upgrade(ref, v1));
+            assertEquals(306, tell(ref, 4));
+            assertEquals(ActorUpgrade.Outcome.COMMITTED, upgrade(ref, v3));
+            assertEquals(5306, tell(ref, 5));
+        }
+    }
+
+    @Test
+    void blocksRefuseAReferenceToSomethingElse() {
+        String upgrade = "s.target = old.log;";
+        assertTrue(TARGETS.contains(upgrade));
+        String audit = "define actor Audit as\n  receive(ActorMail<int> mail): void { self.send(1); return; }\nend\ndefine class Box as\nend\n";
+        OresCompiler.parseAndTypeCheck(audit + TARGETS + MAIN);
+        refused(audit + TARGETS.replace("from (ActorRef<Log> log", "from (ActorRef<Audit> log"), "migration of actor field");
+        refused(audit + TARGETS.replace("from (ActorRef<Log> log", "from (ActorRef<Box> log"), "'Box' is not an actor");
+        refused(audit + TARGETS.replace("from (ActorRef<Log> log", "from (ActorRef<Missing> log"), "'Missing' is not an actor");
+        refused(audit + TARGETS.replace(upgrade, "s.target = spawn Log();"), "E_UPGRADE_MIGRATE_IMPURE");
+        refused(audit + TARGETS.replace(upgrade, "s.target = old.count;"), "migration of actor field 'target'");
+        refused(audit + TARGETS.replace(upgrade, ""), "E_UPGRADE_FIELD_UNSOURCED");
+        refused(audit + TARGETS.replace("    drop! cur.target;\n", ""), "E_UPGRADE_FIELD_UNDISPOSED");
+        String renamed = LOGS_TO.replace("ActorRef<Log>", "ActorRef<Audit>").replace("spawn Log()", "spawn Audit()").replace(LOG, LOG + audit);
+        List<String> refusals = AttoActorStateManifestV1.refusals(manifest(LOGS_TO), identitiesOf(renamed));
+        assertTrue(refusals.stream().anyMatch(line -> line.contains("field 'log' changed type")), refusals::toString);
     }
 
     private static void refused(String source, String expected) {
@@ -520,7 +612,7 @@ final class AttoActorMigrationBlockTest {
                 }
             }
         }
-        assertEquals(17, files);
+        assertEquals(18, files);
         assertEquals(List.of(), problems);
     }
 

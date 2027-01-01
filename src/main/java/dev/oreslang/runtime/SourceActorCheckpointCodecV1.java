@@ -22,9 +22,10 @@ import java.util.function.Function;
 /**
  * Compiler-private, deterministic source-actor persistent-state codec v1.
  *
- * V1 intentionally supports only int, bool and string fields, and enums of
- * them. Unsupported graphs fail closed rather than silently serializing JVM
- * identities, capabilities, actor refs, closures or native handles.
+ * V1 intentionally supports only int, bool and string fields, enums of them,
+ * and, inside one live upgrade, actor references. Unsupported graphs fail closed
+ * rather than silently serializing JVM identities, capabilities, closures or
+ * native handles. The bytes never identify an actor ({@link ActorUpgradeReferences}).
  *
  * An enum value is written by the name of its case, so two versions of a
  * program can exchange it. The caller compares their definitions.
@@ -37,11 +38,14 @@ public final class SourceActorCheckpointCodecV1 {
     public record Field(String name, String type, EnumShape shape) {
         public Field {
             if (name == null || name.isBlank()) throw new IllegalArgumentException("blank field name");
-            if (shape == null ? !List.of("int", "bool", "string").contains(type) : !type.equals("enum"))
+            if (shape == null ? !List.of("int", "bool", "string").contains(type) && !type.startsWith("ActorRef<")
+                    : !type.equals("enum"))
                 throw new IllegalArgumentException("unsupported actor checkpoint field type: " + type);
         }
         public Field(String name, String type) { this(name, type, null); }
         public Field(String name, EnumShape shape) { this(name, "enum", Objects.requireNonNull(shape, "shape")); }
+
+        String kind() { return type.startsWith("ActorRef<") ? "ref" : type; }
     }
 
     /** An enum as the unit that reads or writes the checkpoint declares it. */
@@ -75,7 +79,10 @@ public final class SourceActorCheckpointCodecV1 {
         return digest(canonical.toString());
     }
 
-    public static byte[] encode(List<Field> fields, Map<String, Object> values) {
+    public static byte[] encode(List<Field> fields, Map<String, Object> values) { return encode(fields, values, null); }
+
+    /** @param references where a live upgrade keeps actor references; null for a checkpoint that outlives it */
+    public static byte[] encode(List<Field> fields, Map<String, Object> values, ActorUpgradeReferences references) {
         Objects.requireNonNull(fields, "fields");
         Objects.requireNonNull(values, "values");
         if (values.size() != fields.size())
@@ -93,7 +100,7 @@ public final class SourceActorCheckpointCodecV1 {
             writeU16(out, name.length);
             out.writeBytes(name);
             Object value = values.get(field.name());
-            writeValue(out, field, value);
+            writeValue(out, field, value, references);
             if (out.size() > MAX_BYTES)
                 throw new IllegalArgumentException("actor checkpoint state exceeds 1 MiB");
         }
@@ -135,7 +142,9 @@ public final class SourceActorCheckpointCodecV1 {
         return fields;
     }
 
-    public static LinkedHashMap<String, Object> decode(List<Field> expected, byte[] bytes) {
+    public static LinkedHashMap<String, Object> decode(List<Field> expected, byte[] bytes) { return decode(expected, bytes, null); }
+
+    public static LinkedHashMap<String, Object> decode(List<Field> expected, byte[] bytes, ActorUpgradeReferences references) {
         Objects.requireNonNull(expected, "expected");
         Objects.requireNonNull(bytes, "bytes");
         if (bytes.length > MAX_BYTES || bytes.length < MAGIC.length + 4)
@@ -158,15 +167,15 @@ public final class SourceActorCheckpointCodecV1 {
             String name = strictUtf8(nameBytes);
             if (!name.equals(field.name()))
                 throw new SecurityException("source actor checkpoint field order/name mismatch");
-            restored.put(field.name(), readValue(in, field));
+            restored.put(field.name(), readValue(in, field, references));
         }
         if (in.hasRemaining())
             throw new SecurityException("trailing bytes in source actor checkpoint state");
         return restored;
     }
 
-    private static void writeValue(ByteArrayOutputStream out, Field field, Object value) {
-        switch (field.type()) {
+    private static void writeValue(ByteArrayOutputStream out, Field field, Object value, ActorUpgradeReferences references) {
+        switch (field.kind()) {
             case "int" -> {
                 out.write(1);
                 writeI64(out, exactInt64(value, field.name()));
@@ -209,20 +218,29 @@ public final class SourceActorCheckpointCodecV1 {
                 for (Field part : written.fields()) {
                     Object held = !written.record() ? nominal.payload()
                             : nominal.payload() instanceof Map<?, ?> parts ? parts.get(part.name()) : null;
-                    writeValue(out, part, held);
+                    writeValue(out, part, held, references);
                     // One value may hold another many times, so stop inside the field.
                     if (out.size() > MAX_BYTES)
                         throw new IllegalArgumentException("actor checkpoint state exceeds 1 MiB");
                 }
             }
+            case "ref" -> {
+                if (references == null)
+                    throw new IllegalArgumentException("actor field '" + field.name()
+                            + "' holds an ActorRef, which cannot be stored or moved to another process or shard");
+                if (!(value instanceof ActorRuntime.ActorRef<?> reference))
+                    throw new SecurityException("actor reference field has no actor: " + field.name());
+                out.write(5);
+                writeU32(out, references.add(reference));
+            }
             default -> throw new AssertionError(field.type());
         }
     }
 
-    private static Object readValue(ByteBuffer in, Field field) {
+    private static Object readValue(ByteBuffer in, Field field, ActorUpgradeReferences references) {
         if (!in.hasRemaining()) throw new IllegalArgumentException("missing actor field type tag");
         int tag = Byte.toUnsignedInt(in.get());
-        return switch (field.type()) {
+        return switch (field.kind()) {
             case "int" -> {
                 if (tag != 1 || in.remaining() < 8)
                     throw new SecurityException("source actor int field tag/size mismatch");
@@ -255,10 +273,17 @@ public final class SourceActorCheckpointCodecV1 {
                 Case read = field.shape().cases().get(variant);
                 if (read == null) throw new SecurityException("source actor enum field has an unknown case");
                 Map<String, Object> parts = new LinkedHashMap<>();
-                for (Field part : read.fields()) parts.put(part.name(), readValue(in, part));
+                for (Field part : read.fields()) parts.put(part.name(), readValue(in, part, references));
                 Object payload = read.record() ? field.shape().newRecord().apply(parts)
                         : parts.isEmpty() ? null : parts.values().iterator().next();
                 yield new NominalEnumValue(field.shape().unitId(), field.shape().name(), variant, read.tag(), payload);
+            }
+            case "ref" -> {
+                if (tag != 5 || in.remaining() < 4)
+                    throw new SecurityException("source actor reference field tag/size mismatch");
+                if (references == null)
+                    throw new SecurityException("actor checkpoint holds references outside a live upgrade");
+                yield references.get(in.getInt());
             }
             default -> throw new AssertionError(field.type());
         };

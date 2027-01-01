@@ -76,7 +76,7 @@ final class AttoOwnershipWave1GuestTest {
         parserPassesButOwnershipRejects("use-after-take-reject.atto", "moved");
     }
     @Test void publishingBorrowIsOwnershipRejectedAfterParsing() throws Exception {
-        parserPassesButOwnershipRejects("share-borrow-reject.atto", "rt share");
+        parserPassesButOwnershipRejects("share-borrow-reject.atto", "share!");
     }
     @Test void copyOnlyHandleSharingIsOwnershipRejectedAfterParsing() throws Exception {
         parserPassesButOwnershipRejects("copy-only-share-reject.atto", "Share");

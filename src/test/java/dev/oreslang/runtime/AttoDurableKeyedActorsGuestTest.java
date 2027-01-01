@@ -25,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -74,7 +75,7 @@ final class AttoDurableKeyedActorsGuestTest {
             """);
 
     @TempDir Path folder;
-    private final List<AutoCloseable> open = new ArrayList<>();
+    final List<AutoCloseable> open = new ArrayList<>();
 
     @AfterEach void closeAll() throws Exception {
         for (int i = open.size() - 1; i >= 0; i--) open.get(i).close();
@@ -218,6 +219,12 @@ final class AttoDurableKeyedActorsGuestTest {
         h.awaitOut("x", "m4/0=10");
         var reused = assertThrows(java.util.concurrent.ExecutionException.class, () -> h.tell("x", "m3", 99L));
         assertInstanceOf(IllegalArgumentException.class, reused.getCause());
+    }
+
+    @Test void anActorThatHoldsAReferenceCannotBeStored() throws Exception {
+        var refused = assertThrows(IllegalArgumentException.class,
+                () -> new Host(AttoActorMigrationBlockTest.LOGS_TO + "\npub routine main(): void { return; }\n", 8));
+        assertEquals("actor Counter cannot be saved: field 'log' holds an ActorRef", refused.getMessage());
     }
 
     @Test void messagesSentTogetherToANewKeyKeepTheirOrder() throws Exception {
@@ -588,6 +595,9 @@ final class AttoDurableKeyedActorsGuestTest {
             assertFalse(noWay.ok());
             assertTrue(noWay.states().getFirst().problem().contains("removed field count"), noWay.toString());
 
+            var unsavable = check(AttoActorMigrationBlockTest.LOGS_TO + "\npub routine main(): void { return; }\n", null);
+            assertEquals("actor Counter cannot be saved: field 'log' holds an ActorRef", unsavable.states().getFirst().problem());
+
             var otherMail = check(text, null);
             assertNull(otherMail.states().getFirst().problem());
             assertEquals(List.of(new AttoDurableKeyedActorsV1.WaitingType("int", 2, "not received by this version")), otherMail.messages());
@@ -649,6 +659,31 @@ final class AttoDurableKeyedActorsGuestTest {
         String text = COUNTER.replace("ActorMail<int>", "ActorMail<String>").replace("mail.value", "if mail.value eq \"x\" then 1 else 2 fi");
         String mail = assertThrows(IllegalArgumentException.class, () -> new Host(COUNTER, text, 8, null)).getMessage();
         assertTrue(mail.contains("message ABI"), mail);
+    }
+
+    /** v1 cannot go to v3-one-way and back. That does not matter when nothing ran on v1 here. */
+    @Test void aNewTableCanStartOnAVersionThatItsOwnCannotComeBackFrom() throws Exception {
+        String v1 = version("v1"), v3 = version("v3-one-way");
+        run(v1, null, "old", 1, 4017, 4);
+        try (Host h = new Host(v1, 8)) {
+            Node c = link(h.contexts, "c", v3), d = link(h.contexts, "d", v3);
+            assertThrows(IllegalArgumentException.class, () -> h.table.addNode(c));
+            assertThrows(IllegalArgumentException.class, () -> h.table.startOn(List.of(c, link(h.contexts, "a", v3))));
+            assertThrows(IllegalArgumentException.class, () -> h.table.startOn(List.of(c, link(h.contexts, "e", v1))));
+            String text = COUNTER.replace("ActorMail<int>", "ActorMail<String>").replace("mail.value", "if mail.value eq \"x\" then 1 else 2 fi");
+            assertEquals("the version receives other messages", assertThrows(IllegalArgumentException.class,
+                    () -> h.table.startOn(List.of(link(h.contexts, "e", text)))).getMessage());
+            assertEquals(Set.of("a", "b"), h.table.nodes());
+            assertTrue(h.table.startOn(List.of(c, d)));
+            for (int shard = 0; shard < 8; shard++) assertEquals(shard % 2 == 0 ? "c" : "d", h.table.placement(shard).owner());
+            h.tell("old", "m2", 1L);
+            await(() -> h.out("old").size() == 1);
+            assertEquals(1, h.table.stats("c").converted() + h.table.stats("d").converted());
+            assertEquals(REMOVED, remove(h, "a"));
+            assertEquals(REMOVED, remove(h, "b"));
+            assertFalse(h.table.startOn(List.of(link(h.contexts, "e", v3))), "it is in use");
+        }
+        open.clear();
     }
 
     private static AttoDurableKeyedActorsV1.Removed remove(Host h, String node) throws Exception {

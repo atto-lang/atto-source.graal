@@ -41,7 +41,7 @@ final class PrimitiveBorrowCopyTest {
         String source = """
                 fnc read(borrow int incoming): int {
                   val int detached = rt copy incoming;
-                  return rt share detached;
+                  return share! detached;
                 }
                 pub fnc main(): int {
                   val int original = 42;

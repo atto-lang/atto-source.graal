@@ -106,6 +106,31 @@ final class SourceActorCheckpointCodecV1Test {
                 () -> SourceActorCheckpointCodecV1.encode(fields(), tooWide));
     }
 
+    /** Bytes never give access to an actor: only the upgrade that wrote a reference can read it. */
+    @Test
+    void referencesAreNotReadOrWrittenOutsideALiveUpgrade() {
+        var field = List.of(new SourceActorCheckpointCodecV1.Field("log", "ActorRef<Log>"));
+        LinkedHashMap<String, Object> none = new LinkedHashMap<>();
+        none.put("log", null);
+        var refused = assertThrows(IllegalArgumentException.class, () -> SourceActorCheckpointCodecV1.encode(field, none));
+        assertTrue(refused.getMessage().contains("cannot be stored or moved"), refused::getMessage);
+
+        // A forged checkpoint that names position 0: the same bytes as an int field with another tag.
+        LinkedHashMap<String, Object> number = new LinkedHashMap<>();
+        number.put("log", 0L);
+        byte[] asInt = SourceActorCheckpointCodecV1.encode(
+                List.of(new SourceActorCheckpointCodecV1.Field("log", "int")), number);
+        byte[] forged = java.util.Arrays.copyOf(asInt, asInt.length - 4);
+        forged[forged.length - 5] = 5;
+        refusedRead(field, forged, "outside a live upgrade");
+        refusedRead(field, asInt, "tag/size mismatch");
+    }
+
+    private static void refusedRead(List<SourceActorCheckpointCodecV1.Field> fields, byte[] bytes, String why) {
+        var refused = assertThrows(SecurityException.class, () -> SourceActorCheckpointCodecV1.decode(fields, bytes));
+        assertTrue(refused.getMessage().contains(why), refused::getMessage);
+    }
+
     @Test
     void preservesSignedInt64ExtremesAndUnicodeExactly() {
         for (long value : new long[]{Long.MIN_VALUE, -1L, 0L, 1L, Long.MAX_VALUE}) {

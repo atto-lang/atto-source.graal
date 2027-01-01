@@ -4,7 +4,7 @@ import dev.oreslang.ast.Ast;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Bounded direct named-call profile. Immutable compiler plans carry whole
+/** Named arguments of a direct call to an ordinary function. Immutable compiler plans carry whole
  * source items; argument expressions are evaluated in lexical order before
  * ABI placement. No dynamic label lookup, spread, defaults or virtual dispatch. */
 public final class DirectNamedCallV1 {
@@ -19,7 +19,7 @@ public final class DirectNamedCallV1 {
         return false;
     }
     public static IllegalArgumentException unsupported() {
-        return new IllegalArgumentException("NAMED_CALL_BINDING_UNSUPPORTED: named arguments require a checked local direct call with a scalar or tuple result");
+        return new IllegalArgumentException("NAMED_CALL_BINDING_UNSUPPORTED: named arguments are supported only for a direct call to an ordinary, non-generic function of the same file");
     }
     private static boolean copyType(Ast.TypeRef type, int depth) {
         if (depth > 32 || type == null || type.inferArguments() || type.isBorrow()) return false;
@@ -31,19 +31,17 @@ public final class DirectNamedCallV1 {
         return copyType(type, 0);
     }
     public static CheckedCallPlan bind(Ast.CallExpr call, Ast.FunctionDecl target) {
-        return bind(call, target, named -> false, formal -> false);
+        return bind(call, target, named -> false);
     }
     static CheckedCallPlan bind(Ast.CallExpr call, Ast.FunctionDecl target,
-            java.util.function.Predicate<Ast.NamedArgExpr> provedNonPair,
-            java.util.function.Predicate<Ast.Param> provedNominal) {
+            java.util.function.Predicate<Ast.NamedArgExpr> provedNonPair) {
         if (call.origin() != Ast.CallOrigin.DIRECT || call.typeArgumentsPresent() || !hasNamed(call)
                 || !(call.callee() instanceof Ast.NameExpr name) || !name.name().equals(target.name())
                 || target.actorKind() != Ast.ActorKind.NONE || target.async() || target.suspends()
                 || target.generator() || target.trapped() || target.structural() || target.nonLexical()
                 || !target.genericParameters().isEmpty() || target.parameters().size() > 64
-                || !copyType(target.returnType(), 0)
-                || target.parameters().stream().anyMatch(p -> p.mutable() || p.structural()
-                        || ((p.consuming() || !copyType(p.type(), 0)) && !provedNominal.test(p)))) throw unsupported();
+                || target.returnType() == null || target.returnType().isBorrow()
+                || target.parameters().stream().anyMatch(Ast.Param::structural)) throw unsupported();
         var inputs = new ArrayList<CheckedCallPlan.InputSlot>();
         for (int i = 0; i < call.arguments().size(); i++) {
             Ast.Expr item = call.arguments().get(i);
@@ -74,11 +72,9 @@ public final class DirectNamedCallV1 {
             if (sourcePuns.get(i) != checkedPuns.get(i))
                 throw new IllegalArgumentException("checked pun provenance identity mismatch");
         }
-        // Revalidate the shape of the checker-issued target. Nominal class
-        // identity and access were proved against the declaration environment.
-        return bind(call, target, n -> checkedPuns.stream().anyMatch(p -> p == n),
-                p -> p.type() != null && p.type().arguments().isEmpty() && !p.type().isBorrow()
-                        && !p.type().inferArguments() && !copyType(p.type(), 0));
+        // Revalidate the shape of the checker-issued target. Argument types
+        // were proved against the declaration environment.
+        return bind(call, target, n -> checkedPuns.stream().anyMatch(p -> p == n));
     }
 
     public static List<Ast.Expr> sourceArguments(Ast.CallExpr call) {

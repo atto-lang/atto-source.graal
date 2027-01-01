@@ -259,7 +259,8 @@ public final class AttoActorStateMigratorV1 {
                 case "bool" -> v instanceof Boolean;
                 case "String" -> v instanceof String;
                 // NAME#DIGEST is an enum and its definition.
-                default -> v instanceof NominalEnumValue value
+                default -> f.type().startsWith("ActorRef<") ? v instanceof ActorRuntime.ActorRef<?>
+                        : v instanceof NominalEnumValue value
                         && f.type().startsWith(value.enumName() + "#");
             };
             if (!ok) return "snapshot value for " + f.name() + " is not a v1 " + f.type();

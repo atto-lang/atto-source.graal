@@ -30,7 +30,7 @@ public record ActorMigration(int index, boolean reverse, List<Field> header,
     private static final Set<String> PURE_BINARY = Set.of("+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>",
             "eq", "neq", "==", "!=", "<", "<=", ">", ">=", "and", "or", "&&", "||", "xor");
 
-    /** A state field. {@code type} is {@code int}, {@code bool}, {@code String} or the name of an enum. */
+    /** A state field. {@code type} is {@code int}, {@code bool}, {@code String}, {@code ActorRef<Name>} or the name of an enum. */
     public record Field(String name, String type) { }
 
     /** {@code target.field = value;} */
@@ -70,13 +70,31 @@ public record ActorMigration(int index, boolean reverse, List<Field> header,
      * checker knows ({@code TypeChecker.checkMigratedTypes}).
      */
     public static String fieldType(Ast.TypeRef type) {
-        if (type == null || !type.arguments().isEmpty() || type.isBorrow() || type.isRecordType()) return null;
+        if (type == null || type.isBorrow() || type.isRecordType()) return null;
+        if (type.name().equals("ActorRef") && type.arguments().size() == 1) {
+            Ast.TypeRef actor = type.arguments().getFirst();
+            return actor.arguments().isEmpty() && !actor.isBorrow() && !actor.isRecordType() && !actor.isUnion()
+                    && Character.isUpperCase(actor.name().charAt(0)) ? "ActorRef<" + actor.name() + ">" : null;
+        }
+        if (!type.arguments().isEmpty()) return null;
         return switch (type.name()) {
             case "int" -> "int";
             case "bool", "boolean" -> "bool";
             case "String", "string" -> "String";
             default -> Character.isUpperCase(type.name().charAt(0)) ? type.name() : null;
         };
+    }
+
+    /** The actor that an {@code ActorRef<Name>} field refers to, or null for another type. */
+    public static String referenced(String fieldType) {
+        return fieldType.startsWith("ActorRef<") ? fieldType.substring("ActorRef<".length(), fieldType.length() - 1) : null;
+    }
+
+    /** The type that a canonical field type names. */
+    public static Ast.TypeRef typeRef(String fieldType) {
+        String actor = referenced(fieldType);
+        return actor == null ? new Ast.TypeRef(fieldType, List.of(), false)
+                : new Ast.TypeRef("ActorRef", List.of(new Ast.TypeRef(actor, List.of(), false)), false);
     }
 
     private static IllegalArgumentException impure() {
@@ -215,10 +233,10 @@ public record ActorMigration(int index, boolean reverse, List<Field> header,
     public static Ast.MethodDecl function(String name, List<Field> source, String type, Ast.Expr value) {
         List<Ast.Param> parameters = new ArrayList<>();
         for (Field field : source) {
-            parameters.add(new Ast.Param(new Ast.TypeRef(field.type(), List.of(), false), parameter(field.name())));
+            parameters.add(new Ast.Param(typeRef(field.type()), parameter(field.name())));
         }
         return new Ast.MethodDecl(name, Ast.Visibility.PRIVATE, true, false, false, false, null, List.of(),
-                parameters, new Ast.TypeRef(type, List.of(), false), List.of(), List.of(new Ast.ReturnStmt(value)));
+                parameters, typeRef(type), List.of(), List.of(new Ast.ReturnStmt(value)));
     }
 
     /** Nothing disappears unless the source says so: every field read from is carried, used or dropped. */

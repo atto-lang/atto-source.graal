@@ -148,13 +148,17 @@ final class NamedCallSyntaxGateTest {
     }
 
     @Test
-    void parsedNamedCallsRemainFailClosedUntilTypeOwnershipAndRuntimeConsumePlan() {
+    void namedCallsToUnsupportedCalleesFailClosed() {
+        // Type, ownership and run time now all use the plan, so a plain function
+        // is accepted (NamedArgumentGuestTest). A module function still has none.
         Ast.Program program = Parser.parse("""
-                fnc combine(int left, int right): int {
+                define module Math2 as
+                  pub fnc combine(int left, int right): int {
                     return left + right;
-                }
+                  }
+                end
                 pub fnc main(): int {
-                    return combine(right: 2, left: 1);
+                    return Math2.combine(right: 2, left: 1);
                 }
                 """);
         IllegalArgumentException failure = assertThrows(
