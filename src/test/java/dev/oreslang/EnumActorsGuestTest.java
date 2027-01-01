@@ -29,6 +29,8 @@ final class EnumActorsGuestTest {
 
     /** What this compiler says about each program that no compiler may accept. */
     private static final Map<String, String> REFUSALS = Map.ofEntries(
+            Map.entry("array_in_init", "E_ACTOR_INIT_TRANSFER_UNSUPPORTED"),
+            Map.entry("array_in_mail", "ACTOR_ADT_PAYLOAD_TRANSPORT_UNSUPPORTED"),
             Map.entry("array_payload", "cannot use same-file nominal enum 'Held'"),
             Map.entry("class_payload", "cannot use same-file nominal enum 'Held'"),
             Map.entry("field_is_fixed", "'by' is not a mutable data field"),

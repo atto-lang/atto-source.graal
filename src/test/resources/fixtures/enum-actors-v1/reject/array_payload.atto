@@ -1,4 +1,4 @@
-// expect: E_TYPE: enum fields are
+// expect: E_STATE: actor state fields are
 define class Box as pub val int v; end
 define enum Held { Empty, Full { it: Array<int> } }
 define actor Keeper as

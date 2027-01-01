@@ -100,6 +100,31 @@ final class ActorRefInEnumOwnershipTest {
                 TYPES + "fnc count<T>(" + type + " x): int { return 1; }\nfnc plain<T>(List<T> x): int { return look_plains(x); }\n"));
     }
 
+    /** Mail and arguments of init take the same enums as state, so they need the same proof. */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "fnc forge<T>(T x, ActorRef<Desk> to): void { to.send(x); } | mailbox value",
+        "susp fnc forge<T>(T x): void { val d = await spawn Started(x); } | actor init argument",
+        "fnc forge(Mixed x, ActorRef<Desk> to): void { to.send(x); } | mailbox value",
+        "susp fnc forge(Mixed x): void { val d = await spawn Started(x); } | actor init argument",
+        "fnc pass(Link x, ActorRef<Desk> to): int { to.send(x); return look(x); } | ",
+        "susp fnc pass(Link x): int { val d = await spawn Started(x); return look(x); } | ",
+        "fnc pass(Link x, ActorRef<Desk> to): int { to.send(take! x); return look(x); } | E_MOVED"})
+    void mailAndInitNeedAProvenEnum(String use, String expected) {
+        String source = TYPES + """
+                define actor Desk as
+                  receive(ActorMail<Link> mail): void { return; }
+                end
+                define actor Started as
+                  let Link held = Link.Nobody;
+                  init(Link first): void using state.write { self.handle_state(critical-write |s| -> { s.held = first; }); }
+                  receive(ActorMail<int> mail): void { return; }
+                end
+                """ + use + "\n";
+        if (expected == null) assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck(source));
+        else refused(source, expected);
+    }
+
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
         "Link | Link.Nobody | actor | ",
