@@ -111,8 +111,19 @@ public final class OwnershipChecker {
      */
     public record ImportedCallUnderLoan(String name, int arity, String violation) { }
 
-    /** Calls for the caller of this checker to prove; null when it cannot, so each one is refused here. */
-    private List<ImportedCallUnderLoan> importedCallsUnderLoan;
+    /** What one file leaves open until every file is checked. The caller of this checker must settle it. */
+    public static final class CrossFileLoans {
+        private final List<ImportedCallUnderLoan> calls = new ArrayList<>();
+        private RuntimeParkingLoanGraph parking;
+
+        /** Calls that need a proof that their function cannot wait. */
+        public List<ImportedCallUnderLoan> calls() { return List.copyOf(calls); }
+        /** The calls that can wait, as far as this file shows; null before it is checked. */
+        public RuntimeParkingLoanGraph parking() { return parking; }
+    }
+
+    /** Null when the caller cannot settle anything, so each such call is refused here. */
+    private CrossFileLoans crossFile;
     /** By identity: a local parameter that looks the same must not lend its inferred loan. */
     private final Set<Ast.Param> foreignParams =
             java.util.Collections.newSetFromMap(new IdentityHashMap<>());
@@ -345,17 +356,17 @@ public final class OwnershipChecker {
                 linkedFunctions, linkedInterfaces, linkedReads, linkedWriters, ownWriters, exportedModes, null);
     }
 
-    /** As above. The caller must prove each call that this adds to {@code underLoan}, or refuse the program. */
+    /** As above. The caller must settle what this leaves open in {@code crossFile}, or refuse the program. */
     public static Ast.Program checkWithImportedClasses(
             Ast.Program program, Map<String, Ast.ClassDecl> linkedClasses,
             Map<Ast.BindingStmt, String> validatedShortAliases,
             Map<String, Ast.ModuleDecl> linkedModules,
             Map<String, Ast.FunctionDecl> linkedFunctions, Map<String, Ast.InterfaceDecl> linkedInterfaces,
             Set<Ast.Param> linkedReads, Set<Ast.MethodDecl> linkedWriters, Set<String> ownWriters,
-            List<Boolean> exportedModes, List<ImportedCallUnderLoan> underLoan) {
+            List<Boolean> exportedModes, CrossFileLoans crossFile) {
         checkLinkedOwnership(program, linkedClasses, validatedShortAliases, linkedModules,
                 linkedFunctions, linkedInterfaces,
-                linkedReads, linkedWriters, ownWriters, exportedModes, null, underLoan);
+                linkedReads, linkedWriters, ownWriters, exportedModes, null, crossFile);
         return program;
     }
 
@@ -379,7 +390,7 @@ public final class OwnershipChecker {
             Map<String, Ast.FunctionDecl> linkedFunctions, Map<String, Ast.InterfaceDecl> linkedInterfaces,
             Set<Ast.Param> linkedReads, Set<Ast.MethodDecl> linkedWriters, Set<String> ownWriters,
             List<Boolean> exportedModes,
-            TypeChecker.BufferedStdioParkingProof candidate, List<ImportedCallUnderLoan> underLoan) {
+            TypeChecker.BufferedStdioParkingProof candidate, CrossFileLoans crossFile) {
         if (linkedModules == null) {
             throw new IllegalArgumentException("linked modules cannot be null");
         }
@@ -387,7 +398,8 @@ public final class OwnershipChecker {
             throw new IllegalArgumentException("linked public classes cannot be null");
         }
         OwnershipChecker checker = new OwnershipChecker(program, validatedShortAliases);
-        checker.importedCallsUnderLoan = underLoan;
+        checker.crossFile = crossFile;
+        if (crossFile != null) crossFile.parking = checker.runtimeParking;
         if (candidate != null) {
             checker.typedParkingSites = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
             checker.typedParkingSites.addAll(candidate.linkedOwnershipSites(program));
@@ -446,6 +458,8 @@ public final class OwnershipChecker {
             checker.classes.put(name, declaration);
             checker.linkedClassLayouts.add(declaration);
             for (Ast.MethodDecl method : declaration.methods()) {
+                checker.runtimeParking.foreign(method,
+                        new RuntimeParkingLoanGraph.Foreign(name, method.name(), method.arity()));
                 if (linkedWriters.contains(method)) checker.importedWriters.add(method);
                 for (Ast.Param param : method.parameters()) {
                     if (linkedReads.contains(param)) checker.importedReadLoans.add(param);
@@ -453,6 +467,8 @@ public final class OwnershipChecker {
             }
         }
         linkedFunctions.forEach((local, fn) -> {
+            checker.runtimeParking.foreign(fn, new RuntimeParkingLoanGraph.Foreign(
+                    dev.oreslang.parser.Parser.IMPORTS_NAMESPACE + "." + local, null, fn.parameters().size()));
             if (checker.hasLinkedOwnershipSignature(fn)) checker.linkedImportedFunctions.put(local, fn);
         });
         checker.linkModules(linkedModules);
@@ -517,6 +533,8 @@ public final class OwnershipChecker {
                 // signature is known, so its borrow parameters are honoured.
                 if (declaration instanceof Ast.FunctionDecl fn
                         && fn.visibility() == Ast.Visibility.PUBLIC) {
+                    runtimeParking.foreign(fn, new RuntimeParkingLoanGraph.Foreign(
+                            alias + "." + fn.name(), null, fn.parameters().size()));
                     if (fn.genericParameters().isEmpty()) {
                         putFunctionSlot(alias + "." + fn.name(), fn);
                     } else {
@@ -6406,8 +6424,10 @@ public final class OwnershipChecker {
                 // Its body may still park the caller, which the signature does
                 // not say, so a live loan or guard needs a proof from its own file.
                 String violation = suspensionLoanViolation(scope, "call imports::" + qualified.member());
-                if (violation != null && importedCallsUnderLoan == null) throw error(E_LOAN_SUSPEND, violation);
-                if (violation != null) importedCallsUnderLoan.add(new ImportedCallUnderLoan(
+                if (violation != null && crossFile == null) throw error(E_LOAN_SUSPEND, violation);
+                // This function's own callers wait too when the imported one does.
+                runtimeParking.edge(inSuspendingLambda ? null : currentParkingCallable, linked, null);
+                if (violation != null) crossFile.calls.add(new ImportedCallUnderLoan(
                         qualified.member(), call.arguments().size(), error(E_LOAN_SUSPEND, violation).getMessage()));
                 checkArguments(call.arguments(), linked.parameters(), scope,
                         "function imports::" + qualified.member(), false);
