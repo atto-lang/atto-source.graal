@@ -12230,8 +12230,8 @@ public final class Parser {
         while (true) {
             if (first == null && (isBindingKind(peek().type()) || check(AT))) {
                 Ast.Stmt local = parseStatement();
-                if (!(local instanceof Ast.BindingStmt b) || b.kind() != Ast.BindingKind.CONST
-                        || b.mutableReferent() || b.initializer() == null) {
+                if (!(local instanceof Ast.BindingStmt b) || b.kind() == Ast.BindingKind.LET
+                        || (b.kind() == Ast.BindingKind.CONST && b.mutableReferent()) || b.initializer() == null) {
                     throw error(previous(), "E_IF_EFFECT: expected immutable initialized binding");
                 }
                 prefix.add(local);

@@ -132,7 +132,7 @@ final class ConditionalDelimiterAuditTest {
 
     @Test
     void aValueIfMayBindAndDiscardBeforeItsValue() {
-        assertEquals("23 4 0 300", run("""
+        assertEquals("23 4 0 300 42", run("""
                 fnc pick(int x): int {
                   const int y = if x > 10 then
                     const int twice = x * 2;
@@ -146,8 +146,9 @@ final class ConditionalDelimiterAuditTest {
                 }
                 pub fnc main(): void {
                   const int last = if true then 200; 300; else 500, 400 fi;
+                  const int held = if last > 0 then val Array<int> own = Array.of(last, 42); own[1]; else 0 fi;
                   stdio.stdout.write(to_string(pick(11)) + " " + to_string(pick(4)) + " "
-                      + to_string(pick(0)) + " " + to_string(last));
+                      + to_string(pick(0)) + " " + to_string(last) + " " + to_string(held));
                   return;
                 }
                 """));
