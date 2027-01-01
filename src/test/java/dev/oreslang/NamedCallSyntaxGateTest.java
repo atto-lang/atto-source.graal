@@ -150,15 +150,12 @@ final class NamedCallSyntaxGateTest {
     @Test
     void namedCallsToUnsupportedCalleesFailClosed() {
         // Type, ownership and run time now all use the plan, so a plain function
-        // is accepted (NamedArgumentGuestTest). A module function still has none.
+        // is accepted (NamedArgumentGuestTest), as is a module function
+        // (NamedMemberArgumentGuestTest). A function value has no parameter names.
         Ast.Program program = Parser.parse("""
-                define module Math2 as
-                  pub fnc combine(int left, int right): int {
-                    return left + right;
-                  }
-                end
                 pub fnc main(): int {
-                    return Math2.combine(right: 2, left: 1);
+                    val combine = |int left, int right| -> left + right;
+                    return combine(right: 2, left: 1);
                 }
                 """);
         IllegalArgumentException failure = assertThrows(
