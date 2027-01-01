@@ -3120,7 +3120,8 @@ public final class OwnershipChecker {
                 checkSuspensionBorrows(scope, "resume synchronous generator iteration");
                 rejectRetainedOperandLoan(iterable, "borrowed generator iterable");
             }
-            Ast.TypeRef elementType = iterableElementType(iterable.type, loop.asyncIteration());
+            Ast.TypeRef elementType = loop.asyncIteration()
+                    ? asyncElementType(iterable.type, scope) : iterableElementType(iterable.type, false);
             VarState elementLender = null;
             if (!loop.asyncIteration() && invertedElement(iterable.type) != null) {
                 // A stored row has no object of its own: the loop can only lend it.
@@ -6321,6 +6322,9 @@ public final class OwnershipChecker {
             }
         }
 
+        // A call result of unknown type has unknown members. Checking that receiver
+        // a second time would use whatever its arguments moved twice.
+        boolean opaqueCallReceiver = false;
         if (call.callee() instanceof Ast.MemberExpr member) {
             if (member.receiver() instanceof Ast.NameExpr process && process.name().equals("process")
                     && scope.lookup("process") == null && !modules.contains("process")
@@ -6780,6 +6784,8 @@ public final class OwnershipChecker {
                 concreteReceiver = receiverValue.type.isBorrow()
                         ? receiverValue.type.borrowedTarget() : receiverValue.type;
             }
+            opaqueCallReceiver = member.receiver() instanceof Ast.CallExpr
+                    && concreteReceiver.name().equals(Ast.TypeRef.inferred().name());
             if (borrowedHttpResponseReceiver(member, receiverValue, concreteReceiver, scope)) {
                 // Staging the response is synchronous. Its affine receipt can
                 // be retired by discarding this direct middleware operation,
@@ -7110,7 +7116,9 @@ public final class OwnershipChecker {
             }
         }
 
-        ValueInfo callee = checkExpr(call.callee(), scope, false);
+        ValueInfo callee = opaqueCallReceiver
+                ? new ValueInfo(Ast.TypeRef.inferred(), ValueKind.MOVE_ONLY, null)
+                : checkExpr(call.callee(), scope, false);
         Ast.TypeRef callableType = waitingShape(callee.type) != null ? waitingShape(callee.type) : callee.type;
         if (callee.type != null && callee.type.suspendingShape() != null) {
             checkExplicitSuspension(scope, "call of a suspending function value");
@@ -12070,6 +12078,25 @@ public final class OwnershipChecker {
                 || !Set.of("Array", "List", "Vector").contains(array.name())) return null;
         Ast.ClassDecl klass = findClass(array.arguments().getFirst().name());
         return klass != null && TypeChecker.isInverted(klass) ? array.arguments().getFirst() : null;
+    }
+
+    /** An object without `[Symbol.asyncIterator]()` is pulled with `next()`, see {@link Ast.ForAwaitPull}. */
+    private Ast.TypeRef asyncElementType(Ast.TypeRef source, Scope scope) {
+        Ast.TypeRef known = iterableElementType(source, true);
+        if (!known.equals(Ast.TypeRef.inferred()) || source == null) return known;
+        Ast.ClassDecl klass = findClass((source.isBorrow() ? source.borrowedTarget() : source).name());
+        if (klass == null || klass.methods().stream().noneMatch(method ->
+                method.name().equals("next") && method.arity() == 0 && method.suspends())) return known;
+        Ast.TypeRef step = typeOfPull(Ast.ForAwaitPull.STEP, source, scope);
+        Ast.TypeRef item = typeOfPull(Ast.ForAwaitPull.ITEM, step, scope);
+        return item != null && item.name().equals("Option") && item.arguments().size() == 1
+                ? item.arguments().getFirst() : known;
+    }
+
+    private Ast.TypeRef typeOfPull(Ast.Expr pull, Ast.TypeRef of, Scope scope) {
+        Scope pulling = new Scope(scope);
+        pulling.define(Ast.ForAwaitPull.SOURCE, new VarState(of, false, false, kindOfType(of), Origin.LOCAL));
+        return checkExpr(pull, pulling, false).type;
     }
 
     private Ast.TypeRef iterableElementType(Ast.TypeRef iterableType, boolean asyncIteration) {
