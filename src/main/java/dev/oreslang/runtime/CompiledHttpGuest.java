@@ -84,7 +84,7 @@ public final class CompiledHttpGuest {
     /** Serves atto-deploy between two lines of output. Each worker pool is a cohort with the name of its actor. */
     private static final class Control implements AutoCloseable {
         private static final String SOCKET = "--actor-control-socket=", SERVICE = "--actor-control-service=", STORE = "--actor-control-store=";
-        private static final Duration DRAIN = Duration.ofSeconds(5), CONFIRM = Duration.ofSeconds(10);
+        private static final Duration CONFIRM = Duration.ofSeconds(10);
         private static final long PAUSE_NANOS = TimeUnit.MILLISECONDS.toNanos(10);
 
         private final AttoDeployEndpointV1 endpoint;
@@ -169,12 +169,7 @@ public final class CompiledHttpGuest {
          * disk, and for a stored version to load: the first worker has to start on the right code.
          */
         private void offer(NativeHttp.Handler pool) {
-            String type = pool.actorType(), name = type.substring(type.lastIndexOf('.') + 1);
-            var target = new AttoPoolDeployTargetV1(http, pool, images, DRAIN);
-            for (int at = 1; at <= AttoDeployEndpointV1.MAXIMUM_TARGETS; at++) {
-                if (endpoint.add(at == 1 ? name : name + "-" + at, type, target)) return;
-            }
-            System.err.println("actor control cannot offer another pool of " + type);
+            AttoPoolDeployTargetV1.offer(endpoint, pool, new AttoPoolDeployTargetV1(http, pool, images, AttoPoolDeployTargetV1.DRAIN));
         }
 
         /** The program ended well, so its versions may start again. */
