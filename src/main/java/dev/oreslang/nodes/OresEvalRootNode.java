@@ -983,7 +983,7 @@ public final class OresEvalRootNode extends RootNode {
             return image;
         }
 
-        // ---- In-place source actor hot upgrade (ActorUpgrade.sourceCheckpoint) ----
+        // ---- In-place source actor hot upgrade (ActorUpgrade.source_checkpoint) ----
 
         /**
          * Code identity: this linked unit's program. The three compatibility

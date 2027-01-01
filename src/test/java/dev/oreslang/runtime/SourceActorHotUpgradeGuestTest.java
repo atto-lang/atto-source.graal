@@ -13,7 +13,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * Real .atto guest hot upgrade, end to end: two code units linked into one
  * context share one ActorRuntime; a Counter spawned from v1 is upgraded in
- * place to v2 (ActorUpgrade.sourceCheckpoint) and keeps its state, its ref
+ * place to v2 (ActorUpgrade.source_checkpoint) and keeps its state, its ref
  * and its mailbox, while new mail runs v2's receive.
  */
 @Timeout(60)
@@ -239,7 +239,7 @@ final class SourceActorHotUpgradeGuestTest {
             assertEquals(v1Identity.messageAbiSha256(), v2Identity.messageAbiSha256());
             assertEquals(v1Identity.controlContractSha256(), v2Identity.controlContractSha256());
 
-            ActorUpgrade.Result result = ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2()))
+            ActorUpgrade.Result result = ref.upgrade(ActorUpgrade.source_checkpoint(linked.v2()))
                     .get(10, TimeUnit.SECONDS);
             assertEquals(ActorUpgrade.Outcome.COMMITTED, result.outcome(), result::toString);
             assertSame(linked.v2().codeImage(), actors.codeImageFor(ref).orElseThrow());
@@ -273,7 +273,7 @@ final class SourceActorHotUpgradeGuestTest {
             ref.send(2L);
             assertEquals(7L, nextOutput(ref), "v1: 5 + 2");
 
-            ActorUpgrade.Result result = ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2()))
+            ActorUpgrade.Result result = ref.upgrade(ActorUpgrade.source_checkpoint(linked.v2()))
                     .get(10, TimeUnit.SECONDS);
             assertEquals(ActorUpgrade.Outcome.COMMITTED, result.outcome(), result::toString);
 
@@ -354,7 +354,7 @@ final class SourceActorHotUpgradeGuestTest {
                 assertEquals(each.same(), linked.v1().upgradeIdentity("Counter").messageAbiSha256()
                         .equals(linked.v2().upgradeIdentity("Counter").messageAbiSha256()), each.payments());
                 assertEquals(ActorUpgrade.Outcome.COMMITTED,
-                        ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2())).get(10, TimeUnit.SECONDS).outcome());
+                        ref.upgrade(ActorUpgrade.source_checkpoint(linked.v2())).get(10, TimeUnit.SECONDS).outcome());
             } finally {
                 shutDown(context, spawned);
             }
@@ -408,7 +408,7 @@ final class SourceActorHotUpgradeGuestTest {
                 ref.send(1L);
                 assertEquals(step.before(), nextOutput(ref), step::toString);
                 assertEquals(ActorUpgrade.Outcome.COMMITTED,
-                        ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2())).get(10, TimeUnit.SECONDS).outcome());
+                        ref.upgrade(ActorUpgrade.source_checkpoint(linked.v2())).get(10, TimeUnit.SECONDS).outcome());
                 ref.send(1L);
                 assertEquals(step.after(), nextOutput(ref), step::toString);
             } finally {
@@ -449,7 +449,7 @@ final class SourceActorHotUpgradeGuestTest {
             ref.send(1L);
             assertEquals(61000L, nextOutput(ref), "v1: count 5 + 1, bonus 1000");
             assertEquals(ActorUpgrade.Outcome.COMMITTED,
-                    ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2())).get(10, TimeUnit.SECONDS).outcome());
+                    ref.upgrade(ActorUpgrade.source_checkpoint(linked.v2())).get(10, TimeUnit.SECONDS).outcome());
             ref.send(1L);
             assertEquals(81000L, nextOutput(ref), "v2: count 6 + 2, bonus still 1000");
         } finally {
@@ -509,7 +509,7 @@ final class SourceActorHotUpgradeGuestTest {
             ref.send(4L);
             assertEquals(9L, nextOutput(ref), "v1: 5 + 4");
             assertEquals(ActorUpgrade.Outcome.COMMITTED,
-                    ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2())).get(10, TimeUnit.SECONDS).outcome());
+                    ref.upgrade(ActorUpgrade.source_checkpoint(linked.v2())).get(10, TimeUnit.SECONDS).outcome());
             ref.send(1L);
             assertEquals(10L, nextOutput(ref), "carried count 9 + 1");
         } finally {
@@ -528,7 +528,7 @@ final class SourceActorHotUpgradeGuestTest {
             spawned = ref;
             ref.ready().get(10, TimeUnit.SECONDS);
             assertThrows(RuntimeException.class,
-                    () -> ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2())));
+                    () -> ref.upgrade(ActorUpgrade.source_checkpoint(linked.v2())));
             ref.send(1L);
             assertEquals(6L, nextOutput(ref), "v1 still serving");
         } finally {
@@ -572,7 +572,7 @@ final class SourceActorHotUpgradeGuestTest {
                 spawned = ref;
                 ref.ready().get(10, TimeUnit.SECONDS);
                 IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
-                        () -> ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2())), change[0]);
+                        () -> ref.upgrade(ActorUpgrade.source_checkpoint(linked.v2())), change[0]);
                 assertTrue(refused.getMessage().contains(change[2]),
                         change[0] + ": " + refused.getMessage());
                 ref.send(1L);
@@ -595,7 +595,7 @@ final class SourceActorHotUpgradeGuestTest {
             ref.ready().get(10, TimeUnit.SECONDS);
 
             IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
-                    () -> ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2())));
+                    () -> ref.upgrade(ActorUpgrade.source_checkpoint(linked.v2())));
             assertTrue(refused.getMessage().contains("state schema"), refused::getMessage);
 
             ref.send(4L);

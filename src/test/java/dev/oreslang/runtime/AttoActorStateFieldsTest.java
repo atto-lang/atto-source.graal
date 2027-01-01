@@ -505,7 +505,7 @@ final class AttoActorStateFieldsTest {
     private static ActorUpgrade.Outcome outcome(
             ActorRuntime.ActorRef<Object> ref, ActorRuntime.ActorCodeExecutor code) throws Exception {
         try {
-            return ref.upgrade(ActorUpgrade.sourceCheckpoint(code).drainDeadline(java.time.Duration.ofSeconds(30)))
+            return ref.upgrade(ActorUpgrade.source_checkpoint(code).drain_deadline(java.time.Duration.ofSeconds(30)))
                     .get(40, TimeUnit.SECONDS).outcome();
         } catch (IllegalArgumentException | java.util.concurrent.ExecutionException refusedAtRequest) {
             return null;
