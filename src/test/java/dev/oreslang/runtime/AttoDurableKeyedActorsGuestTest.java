@@ -105,6 +105,8 @@ final class AttoDurableKeyedActorsGuestTest {
         Faults(DurableActorStore real) { this.real = real; }
         @Override public List<SavedStates> savedStates(String t, String w, String r) { return real.savedStates(t, w, r); }
         @Override public List<WaitingMessages> waitingMessages(String t, String w, String r) { return real.waitingMessages(t, w, r); }
+        @Override public void describeState(String generation, String descriptor) { real.describeState(generation, descriptor); }
+        @Override public String stateDescription(String generation) { return real.stateDescription(generation); }
         @Override public boolean exists(Address a) { return real.exists(a); }
         @Override public boolean bootstrap(Address a, Snapshot s) { return real.bootstrap(a, s); }
         @Override public Activation activate(Address a) { return real.activate(a); }
@@ -481,12 +483,87 @@ final class AttoDurableKeyedActorsGuestTest {
             }
             """;
 
-    @Test void anEnumInTheStateIsSavedButNotYetConverted() throws Exception {
+    /** LEVEL with a case more, in an enum with a name of its own. */
+    private static final String MOOD = LEVEL
+            .replace("define actor", "define enum Mood { Calm, Loud { by: int }, Silent }\ndefine actor")
+            .replace("let Level level = Level.Low;", """
+                    let Mood mood = Mood.Calm;
+                      upgrade from (Level level) as |old, s| -> {
+                        s.mood = match old.level over on Level.Low -> Mood.Calm, on Level.High { by } -> Mood.Loud { by: by + 100 } end;
+                      }
+                      downgrade to (Level level) as |s, old| -> {
+                        old.level = match s.mood over on Mood.Calm -> Level.Low, on Mood.Loud { by } -> Level.High { by: by - 100 }, on Mood.Silent -> Level.Low end;
+                      }
+                    """)
+            .replace("s.level", "s.mood")
+            .replace("on Level.Low -> 0, on Level.High { by } -> by end", "on Mood.Calm -> 0, on Mood.Loud { by } -> by, on Mood.Silent -> 0 end")
+            .replace("val next = Level.High", "val next = Mood.Loud");
+
+    @Test void anEnumInTheStateIsConverted() throws Exception {
+        try (Host h = new Host(LEVEL, 8)) {
+            for (String key : List.of("x", "y")) {
+                h.tell(key, "m1", 5L);
+                h.awaitOut(key, "m1/0=5");
+            }
+        }
+        open.clear();
+        // The same enum beside a new field.
+        String more = LEVEL.replace("= Level.Low;", "= Level.Low; let int extra = 1;");
+        var states = check(more, null);
+        assertTrue(states.ok(), states.toString());
+        assertTrue(states.states().getFirst().descriptor().contains("|0:level:Level#"), states.toString());
+        try (Host h = new Host(more, 8)) {
+            h.tell("x", "m2", 6L);
+            h.awaitOut("x", "m2/0=11");
+        }
+        open.clear();
+        // Another enum, converted by a block, and back by the newer version's block.
+        try (Host h = new Host(MOOD, 8)) {
+            h.tell("y", "m2", 6L);
+            h.awaitOut("y", "m2/0=111");
+        }
+        open.clear();
+        assertFalse(check(LEVEL, null).ok());
+        assertEquals(1, check(LEVEL, MOOD).states().stream().filter(saved -> saved.problem() != null).count()); // x has `extra`
+        try (Host h = new Host(LEVEL, 8, MOOD)) {
+            h.tell("y", "m3", 1L);
+            h.awaitOut("y", "m3/0=12");
+        }
+        open.clear();
+    }
+
+    @Test void anEnumWhoseCasesChangedIsAnotherType() throws Exception {
         try (Host h = new Host(LEVEL, 8)) {
             h.tell("x", "m1", 5L);
             h.awaitOut("x", "m1/0=5");
         }
         open.clear();
+        for (String changed : List.of(
+                LEVEL.replace("{ Low, High { by: int } }", "{ Low, High { by: int }, Top }").replace("-> by end", "-> by, on Level.Top -> 0 end"),
+                LEVEL.replace("{ Low, High { by: int } }", "{ High { by: int }, Low }"))) {
+            String problem = check(changed, null).states().getFirst().problem();
+            assertTrue(problem != null && problem.contains("field level retyped Level#"), problem);
+            try (Host h = new Host(changed, 8)) {
+                h.tell("x", "m2", 1L);
+                assertTrue(h.awaitStopped("x").reason().contains("field level retyped Level#"), h.status("x").toString());
+            }
+            open.clear();
+        }
+        try (Host h = new Host(LEVEL, 8)) {
+            h.resume("x", Resume.RETRY);
+            h.awaitOut("x", "m2/0=6");
+        }
+        open.clear();
+    }
+
+    /** Actors saved before the table kept descriptions, and a damaged description. */
+    @Test void anEnumWithoutItsDescriptionIsNotConverted() throws Exception {
+        try (Host h = new Host(LEVEL, 8)) {
+            h.tell("x", "m1", 5L);
+            h.awaitOut("x", "m1/0=5");
+        }
+        open.clear();
+        sql("DELETE FROM durable_state_schemas");
         var same = check(LEVEL, null);
         assertTrue(same.ok(), same.toString());
         try (Host h = new Host(LEVEL, 8)) {
@@ -494,6 +571,7 @@ final class AttoDurableKeyedActorsGuestTest {
             h.awaitOut("x", "m2/0=11");
         }
         open.clear();
+        sql("DELETE FROM durable_state_schemas");
         String more = LEVEL.replace("= Level.Low;", "= Level.Low; let int extra = 1;");
         var states = check(more, null).states();
         assertEquals(1, states.size());
@@ -509,6 +587,16 @@ final class AttoDurableKeyedActorsGuestTest {
             h.awaitOut("x", "m3/0=12", "m4/0=14");
         }
         open.clear();
+        assertTrue(check(more, null).ok()); // the version that saved it has run again
+        sql("UPDATE durable_state_schemas SET descriptor=replace(descriptor, 'Low', 'low') || 'x'");
+        assertTrue(check(more, null).states().getFirst().problem().contains("description of the saved state is damaged"));
+        assertTrue(check(LEVEL, null).ok(), "it needs no description");
+    }
+
+    private void sql(String statement) throws Exception {
+        try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + folder.resolve("actors.db"))) {
+            assertTrue(db.createStatement().executeUpdate(statement) > 0);
+        }
     }
 
     @Test void newFieldsStartFromTheirLiteralsWithoutABlock() throws Exception {
