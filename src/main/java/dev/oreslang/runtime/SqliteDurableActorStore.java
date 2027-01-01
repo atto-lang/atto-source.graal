@@ -21,7 +21,7 @@ import java.util.Objects;
  *
  * <p>An accepted message keeps its payload until its turn commits, and an
  * outgoing one until it is acknowledged. After that only the ID and digest
- * remain: they are what recognizes a repeat.</p>
+ * remain, as they are what recognizes a repeat, until {@link #forgetReceipts}.</p>
  *
  * <p>Trusted host code only. Calls block, so do not make them on an actor
  * carrier. The SQLite driver is supplied by the host.</p>
@@ -73,6 +73,8 @@ public final class SqliteDurableActorStore implements DurableActorStore, AutoClo
         execute("""
                 CREATE INDEX IF NOT EXISTS durable_outbox_pending
                 ON durable_outbox(tenant, workflow, run, node, sequence) WHERE receipt_id IS NULL""");
+        // At this time the newest message had this number. So numbers tell how old a message is.
+        execute("CREATE TABLE IF NOT EXISTS durable_inbox_times ( at_ms INTEGER PRIMARY KEY, sequence INTEGER NOT NULL)");
         execute("""
                 CREATE TABLE IF NOT EXISTS durable_state_schemas (
                   code_generation TEXT PRIMARY KEY, descriptor TEXT NOT NULL)""");
@@ -331,6 +333,76 @@ public final class SqliteDurableActorStore implements DurableActorStore, AutoClo
             }
             return next.stateVersion();
         });
+    }
+
+    @Override public synchronized ReceiptPass beginReceiptPass(long now, long acceptedUntil) {
+        return transaction(() -> {
+            try (PreparedStatement u = db.prepareStatement("""
+                    INSERT OR REPLACE INTO durable_inbox_times (at_ms,sequence)
+                    SELECT ?, coalesce((SELECT seq FROM sqlite_sequence WHERE name='durable_inbox'),0)""")) {
+                u.setLong(1, now);
+                u.executeUpdate();
+            }
+            return new ReceiptPass(0, number("SELECT coalesce(max(sequence),0) FROM durable_inbox_times WHERE at_ms<=?", acceptedUntil));
+        });
+    }
+
+    private record Old(long sequence, String key, String id) { }
+
+    @Override public synchronized ReceiptPass forgetReceipts(String tenantId, String workflowId, String runId,
+                                                             ReceiptPass pass, int limit) {
+        return transaction(() -> {
+            long seen = number("""
+                    SELECT coalesce(max(sequence),0) FROM (SELECT sequence FROM durable_inbox
+                    WHERE sequence>? AND sequence<=? ORDER BY sequence LIMIT ?)""", pass.after(), pass.last(), limit);
+            if (seen == 0) return null;
+            List<Old> found = new ArrayList<>();
+            try (PreparedStatement q = db.prepareStatement("""
+                    SELECT sequence,node,delivery_id FROM durable_inbox WHERE sequence>? AND sequence<=? AND consumed=1
+                    AND tenant=? AND workflow=? AND run=?""")) {
+                q.setLong(1, pass.after());
+                q.setLong(2, seen);
+                q.setString(3, tenantId);
+                q.setString(4, workflowId);
+                q.setString(5, runId);
+                try (ResultSet r = q.executeQuery()) {
+                    while (r.next()) found.add(new Old(r.getLong(1), r.getString(2), r.getString(3)));
+                }
+            }
+            for (Old old : found) {
+                // `0` comes after `/`. This may find the outputs of a message {ID}/..., which only
+                // matter as long as they wait, too.
+                Address a = new Address(tenantId, workflowId, runId, old.key());
+                String outputs = " FROM durable_outbox WHERE " + KEY + " AND intent_id>? AND intent_id<?";
+                try (PreparedStatement q = prepare("SELECT 1" + outputs + " AND receipt_id IS NULL LIMIT 1", a)) {
+                    q.setString(5, old.id() + "/");
+                    q.setString(6, old.id() + "0");
+                    try (ResultSet r = q.executeQuery()) {
+                        if (r.next()) continue;
+                    }
+                }
+                try (PreparedStatement u = prepare("DELETE" + outputs, a)) {
+                    u.setString(5, old.id() + "/");
+                    u.setString(6, old.id() + "0");
+                    u.executeUpdate();
+                }
+                try (PreparedStatement u = db.prepareStatement("DELETE FROM durable_inbox WHERE sequence=?")) {
+                    u.setLong(1, old.sequence());
+                    u.executeUpdate();
+                }
+            }
+            return new ReceiptPass(seen, pass.last());
+        });
+    }
+
+    private long number(String sql, long... values) throws SQLException {
+        try (PreparedStatement q = db.prepareStatement(sql)) {
+            for (int i = 0; i < values.length; i++) q.setLong(i + 1, values[i]);
+            try (ResultSet r = q.executeQuery()) {
+                r.next();
+                return r.getLong(1);
+            }
+        }
     }
 
     @Override public synchronized void hibernate(Address a, long epoch) {
