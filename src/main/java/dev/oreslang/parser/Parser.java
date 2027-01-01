@@ -2902,7 +2902,7 @@ public final class Parser {
         if (annotated && !sameType(type, annotationType)) {
             throw error(previous(), "@Ret type and return-first declared type disagree");
         }
-        return type;
+        return type.equals(Ast.TypeRef.simple("this")) ? Ast.TypeRef.receiver() : type;
     }
 
     /**
@@ -4677,7 +4677,7 @@ public final class Parser {
                 if (parameters.stream().anyMatch(Ast.Param::structural)) {
                     throw error(previous(), "structural arguments cannot cross an actor receiver boundary");
                 }
-                Ast.TypeRef returns = match(FAT_ARROW, COLON) ? parseTypeRef() : omittedNamedCallableReturn();
+                Ast.TypeRef returns = match(FAT_ARROW, COLON) ? parseResultType() : omittedNamedCallableReturn();
                 if (!parseCheckedEffects().isEmpty()) {
                     throw error(previous(), "receiver contract checked effects require typed actor-effect lowering");
                 }
@@ -4731,7 +4731,7 @@ public final class Parser {
                 consume(RPAREN, "expected ')' after interface parameters");
                 Ast.TypeRef returns = prefixResult != null
                         ? validateReturnFirstType(prefixResult, List.of())
-                        : match(FAT_ARROW, COLON) ? parseTypeRef() : omittedNamedCallableReturn();
+                        : match(FAT_ARROW, COLON) ? parseResultType() : omittedNamedCallableReturn();
                 Ast.EffectSpec effects = parseCheckedEffects();
                 if (prefixResult != null) {
                     consume(SEMICOLON, "return-first interface/trait signature should end with ';'");
@@ -6074,6 +6074,18 @@ public final class Parser {
         return Ast.TypeRef.simple("void");
     }
 
+    /**
+     * A whole result type {@code this} promises the receiver itself; {@code self}
+     * promises only its type. Inside {@code name(mut this)(...)} the token is the
+     * receiver token, which a type position reads as {@code self}.
+     */
+    private Ast.TypeRef parseResultType() {
+        boolean receiver = (check(IDENT) || check(SELF)) && peek().lexeme().equals("this");
+        int start = current;
+        Ast.TypeRef type = parseTypeRef();
+        return receiver && current == start + 1 ? Ast.TypeRef.receiver() : type;
+    }
+
     private Ast.TypeRef parseReturnType(List<Ast.Annotation> annotations) {
         Ast.TypeRef annotated = null;
         for (Ast.Annotation annotation : annotations) {
@@ -6092,7 +6104,7 @@ public final class Parser {
 
         Ast.TypeRef declared = null;
         if (match(COLON) || match(ARROW)) {
-            declared = parseTypeRef();
+            declared = parseResultType();
             // Canonical `: T -> { ... }`: the arrow before a brace body is redundant.
             if (check(ARROW) && checkNext(LBRACE)) advance();
         }
