@@ -34,7 +34,7 @@ final class SourceCodeTest {
     @Test
     void functionsWithArraysNestedLoopsAndLoopingCallsRunAsBytecode() throws Exception {
         String program = """
-                fnc contains(borrow! Array<int> values, int wanted): bool {
+                fnc contains(Array<int> values, int wanted): bool {
                   for (let int i = 0; i < values.size; i = i + 1) { if values.get(i) == wanted; do return true; fi }
                   return false;
                 }
@@ -104,7 +104,7 @@ final class SourceCodeTest {
     @Test
     void failuresMatchTheEvaluator() throws Exception {
         String program = """
-                fnc deep(borrow! Array<int> values, int at): int {
+                fnc deep(Array<int> values, int at): int {
                   let int sum = 0;
                   for (let int i = 0; i < 700; i = i + 1) { sum = sum + i; %s }
                   return sum;
@@ -270,7 +270,7 @@ final class SourceCodeTest {
 
         private String program() {
             // g loops over the array, f loops and calls g, run only catches.
-            String g = "fnc g(borrow! mut Array<int> xs, int p): int {\n let int a = p; let int b = 3;\n"
+            String g = "fnc g(mut Array<int> xs, int p): int {\n let int a = p; let int b = 3;\n"
                     + loop(2, List.of("a", "b", "p"), false) + " return " + number(1, List.of("a", "b", "p")) + "; }\n";
             String f = "fnc f(int p): int {\n val xs = new Array<int>(); xs.add(p); xs.add(5); xs.add(2);\n"
                     + " let int a = 1; let int b = 7;\n" + loop(2, List.of("a", "b", "p"), true)
