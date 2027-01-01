@@ -146,6 +146,64 @@ final class ActorStateBlockTypesGuestTest {
                 """, 42, List.of("up"), List.of());
     }
 
+    @Test void tearDownReadsTheState() throws Exception {
+        check("""
+                define enum Level { Low, High { by: int, note: String } }
+                define actor Sum as
+                  state { let int total = 0; }
+                  receive(ActorMail<int> mail): void using state.read, state.write {
+                    val n = mail.value;
+                    self.handle_state(critical-write |s| -> { s.total = s.total + n; });
+                  }
+                  tear_down(): void using state.read { stdio.println("total " + to_string(self.handle_state(critical-read |s| -> s.total))); }
+                end
+                define isolated actor Relay as
+                  state { let ActorRef<Sum> sum; let Level level = Level.Low; let int seen = 0; }
+                  init(ActorRef<Sum> to, Level first): void using state.write {
+                    self.handle_state(critical-write |s| -> { s.sum = to; s.level = first; });
+                  }
+                  receive(ActorMail<int> mail): void using state.read, state.write {
+                    val n = mail.value;
+                    self.handle_state(critical-write |s| -> { s.seen = s.seen + 1; });
+                    val sum = self.handle_state(critical-read |s| -> s.sum);
+                    val level = self.handle_state(critical-read |s| -> s.level);
+                    sum.send(match level over on Level.Low -> 0, on Level.High { by } -> n * by end);
+                  }
+                end
+                pub susp fnc main(): int {
+                  val sum = spawn Sum();
+                  val relay = spawn Relay(sum, Level.High { by: 10, note: "x" });
+                  relay.send(1); relay.send(2);
+                  stop! relay; await relay.get_done();
+                  stop! sum; await sum.get_done();
+                  return 42;
+                }
+                """, 42, List.of("total 30"), List.of());
+    }
+
+    @Test void tearDownReadsABlockWithAnEnum() throws Exception {
+        check("""
+                define enum Level { Low, High { by: int } }
+                define actor Worker as
+                  state { let Level level = Level.Low; }
+                  receive(ActorMail<int> mail): void using state.read, state.write {
+                    val next = Level.High { by: mail.value };
+                    self.handle_state(critical-write |s| -> { s.level = next; });
+                  }
+                  tear_down(): void using state.read {
+                    val last = self.handle_state(critical-read |s| -> s.level);
+                    stdio.println("ended at " + to_string(match last over on Level.Low -> 0, on Level.High { by } -> by end));
+                  }
+                end
+                pub susp fnc main(): int {
+                  val w = spawn Worker();
+                  w.send(1); w.send(2);
+                  stop! w; await w.get_done();
+                  return 0;
+                }
+                """, 0, List.of("ended at 2"), List.of());
+    }
+
     @Test void aGuardStoresAValueWithAnArrow() throws Exception {
         check("""
                 define enum Level { Low, High { by: int } }
@@ -208,6 +266,22 @@ final class ActorStateBlockTypesGuestTest {
                 end
                 pub fnc main(): int { return 0; }
                 """, "expected Named[name=Map");
+    }
+
+    @Test void tearDownThatReadsStateCannotWait() {
+        refused("""
+                define actor Worker as
+                  state { let int count = 0; }
+                  receive(ActorMail<int> mail): void using state.write {
+                    self.handle_state(critical-write |s| -> { s.count = s.count + 1; });
+                  }
+                  susp tear_down(): void using state.read {
+                    await process.sleep_async(1);
+                    stdio.println(to_string(self.handle_state(critical-read |s| -> s.count)));
+                  }
+                end
+                pub fnc main(): int { return 0; }
+                """, "a synchronous tear_down");
     }
 
     @Test void anArrayIsNotLentToTheState() {
