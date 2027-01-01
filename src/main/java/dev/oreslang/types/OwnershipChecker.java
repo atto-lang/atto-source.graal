@@ -1262,7 +1262,9 @@ public final class OwnershipChecker {
                                 if (loan == null || implicitBorrowParams.containsKey(formal)
                                         || formal.type() != null && formal.type().isBorrow()) continue;
                                 implicitBorrowOwnedByOverride.add(loan);
-                                if (loan.type().borrowedTarget().name().equals("Array")) {
+                                Ast.TypeRef lent = loan.type().borrowedTarget();
+                                if (findClass(lent.name()) == null && findInterface(lent.name()) == null
+                                        && !isFrozenSharedType(lent) && !isBuiltinBytes(lent)) {
                                     ownedArrays.add(overridden.parameters().get(i));
                                 }
                             }
@@ -1426,14 +1428,24 @@ public final class OwnershipChecker {
         Ast.TypeRef type = param.type();
         if (param.consuming() || type == null || type.isBorrow() || param.structural()
                 || param.mutable()) return;
+        // Moving a field out needs the whole value.
+        if (param.receives() != null && takesPartOf(body, param.name())) return;
         // An Array formal whose body only reads Copy elements is a shared loan.
         // Every other Array formal keeps its declared ownership.
         if (isReadOnlyArrayFormal(param, body)) {
             implicitBorrowParams.put(param, readLoan(param));
             return;
         }
-        // Shared<T> is one owner of a frozen value. Reading it needs no new owner.
-        boolean shared = isFrozenSharedType(type);
+        if (isLendableValue(type) && !containsSuspension(body)) {
+            Set<Ast.Param> forwards = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+            if (readsOnly(body, Map.of(param.name(), type), false, forwards)) {
+                implicitBorrowParams.put(param, readLoan(param));
+                if (!forwards.isEmpty()) readForwards.put(param, forwards);
+                return;
+            }
+        }
+        // Shared<T> is one owner of a frozen value. Reading it, or Bytes, needs no new owner.
+        boolean shared = isFrozenSharedType(type) || isBuiltinBytes(type);
         if (!shared && (type.isRecordType() || type.isUnion()
                 || type.isTupleType() || type.inferArguments())) return;
         Ast.ClassDecl klass = shared ? null : findClass(type.name());
@@ -1463,10 +1475,149 @@ public final class OwnershipChecker {
         implicitBorrowParams.put(param, readLoan(param));
     }
 
+    /** Whether {@code body} moves a field of {@code name} with {@code take!}. */
+    private static boolean takesPartOf(Object body, String name) {
+        if (body instanceof Ast.RuntimeCallExpr runtime && runtime.operation().equals("take")
+                && runtime.arguments().size() == 1 && runtime.arguments().getFirst() instanceof Ast.MemberExpr field
+                && rootedAt(field, name)) return true;
+        if (body instanceof java.util.Collection<?> items) {
+            return items.stream().anyMatch(item -> takesPartOf(item, name));
+        }
+        if (!(body instanceof Record)) return false;
+        for (java.lang.reflect.RecordComponent component : body.getClass().getRecordComponents()) {
+            Class<?> type = component.getType();
+            if (type.isPrimitive() || type == String.class || type.isEnum()) continue;
+            try {
+                if (takesPartOf(component.getAccessor().invoke(body), name)) return true;
+            } catch (ReflectiveOperationException ignored) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** The same parameter as a read-only loan. It keeps its mark, so a call may still write `take!`. */
     private static Ast.Param readLoan(Ast.Param param) {
         return new Ast.Param(Ast.TypeRef.borrowed(param.type(), false), param.name(), false, false)
                 .withReceives(param.receives());
+    }
+
+    /** A builtin container, a closed product, or a generic class. Other types have their own rules. */
+    private boolean isLendableValue(Ast.TypeRef type) {
+        // A value that already holds a loan or a lock guard cannot be lent on.
+        if (type.inferArguments() || type.isUnion() || isCopyType(type)
+                || containsBorrowType(type) || containsMutexGuardType(type)) return false;
+        if (type.isRecordType() || type.isTupleType()) return true;
+        if (type.arguments().isEmpty()) return false;
+        Ast.ClassDecl klass = findClass(type.name());
+        if (klass != null) return klass.actorKind() == Ast.ActorKind.NONE;
+        return Set.of("Array", "Option", "Result").contains(type.name()) && !hasLocalTypeAliasNamed(type.name());
+    }
+
+    /** The type at the end of a field, index or Array.get path that starts at a lent name, or null. */
+    private Ast.TypeRef readPathType(Object path, Map<String, Ast.TypeRef> lent, Set<Ast.Param> forwards) {
+        if (path instanceof Ast.NameExpr name) return lent.get(name.name());
+        if (path instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr get
+                && Set.of("get", "get_copy").contains(get.member()) && call.arguments().size() == 1) {
+            Ast.TypeRef base = readPathType(get.receiver(), lent, forwards);
+            return isBuiltin(base, "Array") && readsOnly(call.arguments(), lent, false, forwards)
+                    ? base.arguments().getFirst() : null;
+        }
+        if (path instanceof Ast.IndexExpr index) {
+            Ast.TypeRef base = readPathType(index.receiver(), lent, forwards);
+            if (base == null || !readsOnly(index.index(), lent, false, forwards)) return null;
+            if (isBuiltin(base, "Array")) return base.arguments().getFirst();
+            return base.isTupleType() && index.index() instanceof Ast.LiteralExpr at
+                    && at.value() instanceof Number slot && slot.longValue() >= 0
+                    && slot.longValue() < base.arguments().size()
+                    ? base.arguments().get(slot.intValue()) : null;
+        }
+        if (!(path instanceof Ast.MemberExpr member)) return null;
+        Ast.TypeRef base = readPathType(member.receiver(), lent, forwards);
+        if (base == null || base.isUnion()) return null;
+        if (isBuiltin(base, "Array")) return member.member().equals("size") ? Ast.TypeRef.simple("int") : null;
+        if (base.isRecordType()) return base.recordMembers().get(member.member());
+        Ast.ClassDecl klass = findClass(base.name());
+        if (klass == null || klass.actorKind() != Ast.ActorKind.NONE) return null;
+        ResolvedField field = findFieldTarget(klass, base, member.member(), new LinkedHashSet<>());
+        return field == null ? null : substituteType(ownershipFieldType(field.field()),
+                genericBindings(field.owner().genericParameters(), field.ownerType().arguments()));
+    }
+
+    private boolean isBuiltin(Ast.TypeRef type, String name) {
+        return type != null && type.name().equals(name) && !type.arguments().isEmpty()
+                && findClass(name) == null && !hasLocalTypeAliasNamed(name);
+    }
+
+    /**
+     * True when every mention of a lent name reads a Copy value, asks a question, or lends
+     * again. Like {@link #onlyReads} this is an allow-list: any other use answers false and the
+     * parameter stays owned. The body checker then checks the whole body against the loan.
+     */
+    private boolean readsOnly(Object node, Map<String, Ast.TypeRef> lent, boolean inLambda, Set<Ast.Param> forwards) {
+        if (node == null || node instanceof Number || node instanceof Boolean
+                || node instanceof Character || node instanceof Enum<?>) return true;
+        if (node instanceof String text) return !lent.containsKey(text) && !text.equals("arguments");
+        if (node instanceof java.util.Collection<?> items) {
+            for (Object item : items) if (!readsOnly(item, lent, inLambda, forwards)) return false;
+            return true;
+        }
+        if (node instanceof Ast.LiteralExpr) return true;
+        if (!inLambda && node instanceof Ast.Expr path && isCopyType(readPathType(path, lent, forwards))) return true;
+        if (!inLambda && node instanceof Ast.CallExpr call) {
+            if (call.callee() instanceof Ast.MemberExpr member) {
+                Ast.TypeRef base = readPathType(member.receiver(), lent, forwards);
+                if (base != null) {
+                    if (Set.of("is_some", "is_none").contains(member.member()) && isBuiltin(base, "Option")
+                            || Set.of("is_ok", "is_err").contains(member.member()) && isBuiltin(base, "Result")) {
+                        return call.arguments().isEmpty();
+                    }
+                    Ast.ClassDecl klass = findClass(base.name());
+                    // Only a method called on the lent name itself has a known receiver mode.
+                    if (!(member.receiver() instanceof Ast.NameExpr root) || klass == null
+                            || klass.actorKind() != Ast.ActorKind.NONE
+                            || findInstanceMethod(klass, member.member(), call.arguments().size(),
+                                    new LinkedHashSet<>()) == null
+                            || callMutates(call, root.name(), klass, new HashSet<>())) return false;
+                } else if (!readsOnly(member, lent, false, forwards)) return false;
+            } else if (!readsOnly(call.callee(), lent, false, forwards)) return false;
+            Ast.FunctionDecl callee = directCallee(call);
+            for (int i = 0; i < call.arguments().size(); i++) {
+                Ast.Expr argument = call.arguments().get(i);
+                if (argument instanceof Ast.NameExpr name && lent.containsKey(name.name())
+                        && lendsTo(callee, i, forwards)) continue;
+                if (argument instanceof Ast.RuntimeCallExpr loan && loan.operation().equals("borrow")
+                        && loan.arguments().size() == 1 && loan.arguments().getFirst() instanceof Ast.NameExpr name
+                        && lent.containsKey(name.name()) && lendsTo(callee, i, forwards)) continue;
+                if (!readsOnly(argument, lent, false, forwards)) return false;
+            }
+            return true;
+        }
+        if (!inLambda && node instanceof Ast.ForOfStmt loop && !loop.asyncIteration()) {
+            Ast.TypeRef source = readPathType(loop.iterable(), lent, forwards);
+            if (source != null) {
+                if (!isBuiltin(source, "Array") || lent.containsKey(loop.bindingName())) return false;
+                Ast.TypeRef element = source.arguments().getFirst();
+                if (isCopyType(element)) return readsOnly(loop.body(), lent, false, forwards);
+                // The loop lends each element, which needs a const binding.
+                if (loop.bindingKind() != Ast.BindingKind.CONST || loop.mutableReferent()) return false;
+                Map<String, Ast.TypeRef> inner = new HashMap<>(lent);
+                inner.put(loop.bindingName(), element);
+                return readsOnly(loop.body(), inner, false, forwards);
+            }
+        }
+        // A field may share the formal's name (self.items inside a constructor).
+        if (node instanceof Ast.MemberExpr member) return readsOnly(member.receiver(), lent, inLambda, forwards);
+        if (!(node instanceof Record record)) return false;
+        boolean nested = inLambda || node instanceof Ast.LambdaExpr;
+        for (java.lang.reflect.RecordComponent component : record.getClass().getRecordComponents()) {
+            try {
+                if (!readsOnly(component.getAccessor().invoke(record), lent, nested, forwards)) return false;
+            } catch (ReflectiveOperationException ignored) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private boolean isReadOnlyArrayFormal(Ast.Param param, List<Ast.Stmt> body) {
@@ -8101,13 +8252,17 @@ public final class OwnershipChecker {
             ownerName = root.name();
             var param = effectiveParam(params.get(i));
             if (param.structural()) return false;
-            if (operation.equals("take") && param.consuming() && !param.type().isBorrow()) moves = true;
+            // A call may give a `rebind` parameter its argument, also when the body only reads it.
+            if (operation.equals("take") && (param.receives() != null
+                    || param.consuming() && !param.type().isBorrow())) moves = true;
             else if (!operation.equals("borrow") || !param.type().isBorrow()
                     || param.type().mutableBorrow()) return false;
         }
         if (!moves) return false;
         VarState owner = requireState(scope, ownerName);
-        if (owner.origin != Origin.LOCAL && owner.origin != Origin.PARAM || owner.rebindable
+        if (owner.origin != Origin.LOCAL && owner.origin != Origin.PARAM
+                // A `rebind` parameter may be assigned again after this call moves it.
+                || owner.rebindable && owner.origin != Origin.PARAM
                 || owner.kind != ValueKind.MOVE_ONLY || owner.type.isBorrow()
                 || owner.borrowSource != null || owner.aliasSource != null || !owner.aggregateSources.isEmpty()
                 || !owner.type.arguments().isEmpty() || hasLocalTypeAliasNamed(owner.type.name())) return false;
@@ -8473,7 +8628,13 @@ public final class OwnershipChecker {
             // Reuse the exclusive place and alias checks, including incoming
             // loan provenance. The loan is held until the invocation returns.
             boolean writable = param.type().isBorrow() && param.type().mutableBorrow();
-            arg = new Ast.UnaryExpr(writable ? "&mut" : "&", runtime.arguments().getFirst());
+            Ast.Expr lent = runtime.arguments().getFirst();
+            arg = new Ast.UnaryExpr(writable ? "&mut" : "&", lent);
+            // Lending a copyable value to a plain parameter reads it.
+            if (param.receives() == null && !param.consuming() && !param.structural() && isCopyType(param.type())) {
+                validateBorrow(borrowPlace(lent, scope).owner(), false);
+                arg = lent;
+            }
         }
         if (param.structural() && !param.type().isBorrow()) {
             rejectReadonlyInvocationTransfer(arg, callable);
@@ -12633,6 +12794,11 @@ public final class OwnershipChecker {
             throw error(E_COPY_FORBIDDEN, "cannot duplicate @NoCopy field '"
                     + policy.origin() + "' by owned projection; use rt borrow");
         }
+    }
+
+    private boolean isBuiltinBytes(Ast.TypeRef type) {
+        return type != null && Ast.TypeRef.simple("Bytes").equals(type)
+                && findClass("Bytes") == null && !hasLocalTypeAliasNamed("Bytes");
     }
 
     private boolean isFrozenSharedType(Ast.TypeRef type) {

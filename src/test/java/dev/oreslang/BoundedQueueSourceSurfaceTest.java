@@ -57,7 +57,7 @@ final class BoundedQueueSourceSurfaceTest {
                     self.generation = 1;
                   }
 
-                  pub try_push(take! T value): Result<bool, String> {
+                  pub try_push(rebind T value): Result<bool, String> {
                     if self.items.is_closed(); then
                       return Err("closed");
                     fi

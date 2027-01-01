@@ -42,7 +42,7 @@ class OwnedBindingUpdateTest {
 
     @Test void bytesReadTheirOperandThroughALoan() throws Exception {
         assertEquals("7", run("""
-                fnc join(borrow! Bytes left, borrow! Bytes right): Bytes {
+                fnc join(Bytes left, Bytes right): Bytes {
                   let joined = Bytes.from_string("<").concat(left);
                   set joined <- joined.concat(right);
                   return joined;
@@ -82,7 +82,7 @@ class OwnedBindingUpdateTest {
 
     @Test void aLoanFromACallCannotOutliveItsOwner() {
         assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck(BOX + """
-                fnc same(borrow! Box box): borrow! Box { return box; }
+                fnc same(Box box): borrow! Box { return box; }
                 pub fnc main(): int {
                   let Box kept = make(0);
                   val next = make(3);

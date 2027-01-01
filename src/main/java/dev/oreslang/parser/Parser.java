@@ -6095,22 +6095,15 @@ public final class Parser {
             boolean rebind = loanModifier(tokens, current, "rebind") && tokens.get(current + 2).type() != PIPE;
             if (rebind || check(MUT)) {
                 if (rebind) advance();
+                refuseSignatureOperator();
                 boolean writes = match(MUT);
                 Ast.TypeRef type = parsePipeParameterType();
                 String name = consume(IDENT, "expected parameter name after type").lexeme();
                 params.add(writes ? writableParameter(type, name, rebind) : rebindParameter(type, name));
                 continue;
             }
+            refuseSignatureOperator();
             boolean structural = matchContextualKeyword("structural") || match(TILDE);
-
-            // Explicit consuming formal `take! Foo f` (implicit-argument-borrow-v1).
-            if (!structural && matchTakeBang()) {
-                Ast.TypeRef type = parseTypeRef();
-                boolean mutable = match(MUT);
-                String name = consume(IDENT, "expected parameter name after take! type").lexeme();
-                params.add(new Ast.Param(type, name, false, mutable, true));
-                continue;
-            }
 
             // Migration spelling for named-argument-friendly declarations:
             // |value: Type| is accepted, while oreslang-format emits |Type value|.
@@ -6239,8 +6232,10 @@ public final class Parser {
         Token token = input.get(at);
         if (token.type() != IDENT || !spelling.equals(token.lexeme())) return false;
         Token.Type next = input.get(at + 1).type();
-        // `rebind (fnc(A) => B) f`, `rebind fnc(A) => B f` and `rebind (A) => B f`.
-        if (spelling.equals("rebind") && (next == FNC || next == LPAREN && namesAfterType(input, at + 1))) return true;
+        // `rebind (fnc(A) => B) f`, `rebind fnc(A) => B f`, `rebind (A) => B f`,
+        // `rebind (int, Job) pair` and `rebind { job: Job } box`.
+        if (spelling.equals("rebind") && (next == FNC || next == LBRACE
+                || next == LPAREN && namesAfterType(input, at + 1))) return true;
         // Preserve nominal types named byval/rebind and name-first parameters.
         if (next != IDENT && next != MUT) return false;
         Token.Type after = input.get(at + 2).type();
@@ -6289,16 +6284,29 @@ public final class Parser {
         return parseParametersUntil(terminator, java.util.Set.of());
     }
 
-    /** Consumes an adjacent `take!` marker on a formal parameter. */
-    private boolean matchTakeBang() {
-        if (check(IDENT) && peek().lexeme().equals("take") && current + 1 < tokens.size()
-                && tokens.get(current + 1).type() == BANG
-                && adjacent(tokens.get(current), tokens.get(current + 1))) {
-            advance();
-            advance();
-            return true;
-        }
-        return false;
+    /**
+     * Ownership operators are written at call sites only (atto-spec, decision of
+     * 2026-12-31). Refuses `take! T x`, `take! x: T` and `x: take! T`, and names
+     * the declaration to write instead.
+     */
+    private void refuseSignatureOperator() {
+        int at = check(IDENT) && checkNext(COLON) ? current + 2 : current;
+        if (at + 2 >= tokens.size()) return;
+        Token word = tokens.get(at);
+        Token bang = tokens.get(at + 1);
+        // A separated `!` is a type complement, not an operator.
+        if (word.type() != IDENT || bang.type() != BANG || !adjacent(word, bang)) return;
+        boolean writes = tokens.get(at + 2).type() == MUT;
+        String instead = switch (word.lexeme()) {
+            case "borrow" -> writes ? "`mut T x`" : "`T x`";
+            case "take", "move" -> "`rebind T x`, or `mut T x` to write through it";
+            case "share" -> "`Shared<T> x`";
+            case "copy" -> "`T x` and copy at the call";
+            default -> null;
+        };
+        if (instead == null) return;
+        String operator = word.lexeme().equals("borrow") && writes ? "borrow! mut" : word.lexeme() + "!";
+        throw error(word, "E_SIGNATURE: " + operator + " belongs at the call, not on a parameter; write " + instead);
     }
 
     private List<Ast.Param> parseParametersUntil(Token.Type terminator, java.util.Set<String> annotationStructuralNames) {
@@ -6330,12 +6338,7 @@ public final class Parser {
                 advance();
                 receives = Ast.Param.Receives.REBIND;
             }
-            boolean operator = check(IDENT) && java.util.Set.of("take", "move", "borrow", "share", "copy").contains(peek().lexeme())
-                    && checkNext(BANG);
-            if (receives != null && operator) {
-                throw error(peek(), "E_SIGNATURE: ownership operators belong to call sites; "
-                        + "mark the parameter `mut` or `rebind`");
-            }
+            refuseSignatureOperator();
             boolean structural = matchContextualKeyword("structural") || match(TILDE);
             if (structural && receives != null) {
                 throw error(previous(), "E_SIGNATURE: a structural parameter is a read-only view and cannot be `rebind`");
@@ -6350,15 +6353,6 @@ public final class Parser {
                 Ast.TypeRef type = parseTypeRef();
                 String name = consume(IDENT, "expected parameter name after mut type").lexeme();
                 params.add(writableParameter(type, name, receives != null));
-                continue;
-            }
-
-            // Explicit consuming formal `take! Foo f` (implicit-argument-borrow-v1).
-            if (!structural && matchTakeBang()) {
-                Ast.TypeRef type = parseTypeRef();
-                boolean mutable = match(MUT);
-                String name = consume(IDENT, "expected parameter name after take! type").lexeme();
-                params.add(new Ast.Param(type, name, false, mutable, true));
                 continue;
             }
 
@@ -6418,14 +6412,13 @@ public final class Parser {
                     params.add(writes ? writableParameter(type, name, receives != null) : rebindParameter(type, name));
                     continue;
                 }
-                boolean consumingFormal = matchTakeBang(); // `f: take! Foo`
-                Ast.TypeRef type = consumingFormal ? parseEnclosedTypeRef() : enclosedType(this::parseFormalTypeRef);
+                Ast.TypeRef type = parseEnclosedTypeRef();
                 boolean mutable = match(MUT);
-                params.add(new Ast.Param(type, name, false, mutable, consumingFormal));
+                params.add(new Ast.Param(type, name, false, mutable));
                 continue;
             }
 
-            Ast.TypeRef type = structural ? parseEnclosedTypeRef() : enclosedType(this::parseFormalTypeRef);
+            Ast.TypeRef type = parseEnclosedTypeRef();
             boolean mutable = match(MUT);
             String name = consume(IDENT, "expected parameter name after type").lexeme();
             if (structural && mutable) {
@@ -6509,27 +6502,6 @@ public final class Parser {
     }
 
     /** Postfix type '?' is Option<T> sugar and binds more tightly than union '|'. */
-    // Contextual explicit-formal spelling: borrow! T / borrow! mut T.
-    // A bare borrow followed by a separated ! remains the existing type
-    // complement grammar. Do not globally reinterpret complement types or
-    // change non-formal borrow type syntax.
-    private Ast.TypeRef parseFormalTypeRef() {
-        if (check(IDENT) && peek().lexeme().equals("borrow")
-                && current + 1 < tokens.size()
-                && tokens.get(current + 1).type() == BANG
-                && adjacent(peek(), tokens.get(current + 1))) {
-            advance();
-            Token marker = advance();
-            if (check(BANG) && adjacent(marker, peek())) {
-                throw error(peek(), "duplicate bang on borrow formal");
-            }
-            boolean mutable = match(MUT);
-            Ast.TypeRef borrowed = Ast.TypeRef.borrowed(parseTypeAtom(), mutable);
-            return finishTypeRef(finishPostfixTypeAtom(borrowed));
-        }
-        return parseTypeRef();
-    }
-
     private Ast.TypeRef parseTypeRef() {
         return finishTypeRef(parsePostfixTypeAtom());
     }

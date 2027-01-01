@@ -13976,8 +13976,8 @@ public final class ActorRuntime implements AutoCloseable {
             ActorCodeExecutor current = codeExecutor;
             if ((current != null) != (plan.sourceCandidate != null)) {
                 throw new IllegalArgumentException(current != null
-                        ? "compiled source actors upgrade only through ActorUpgrade.sourceCheckpoint"
-                        : "ActorUpgrade.sourceCheckpoint applies only to compiled source actors");
+                        ? "compiled source actors upgrade only through ActorUpgrade.source_checkpoint"
+                        : "ActorUpgrade.source_checkpoint applies only to compiled source actors");
             }
             boolean sameMessages = current != null && requireCompatibleSourceCandidate(current, plan.sourceCandidate)
                     .messageAbiSha256().equals(current.upgradeIdentity(codeActorType).messageAbiSha256());
@@ -13998,7 +13998,7 @@ public final class ActorRuntime implements AutoCloseable {
                 pendingUpgrade = pending;
             }
             pending.deadline = ActorUpgrade.TIMERS.schedule(() -> expireUpgrade(pending),
-                    plan.drainDeadline.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
+                    plan.drain_deadline.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
             schedule();
             return pending.result;
         }
@@ -14024,7 +14024,7 @@ public final class ActorRuntime implements AutoCloseable {
             }
             if (toCancel != null) {
                 pending.deadline = ActorUpgrade.TIMERS.schedule(() -> expireUpgrade(pending),
-                        pending.plan.drainDeadline.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
+                        pending.plan.drain_deadline.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
                 for (OresFuture<?> future : toCancel) future.cancel(false);
                 schedule();
                 return;
@@ -14161,7 +14161,7 @@ public final class ActorRuntime implements AutoCloseable {
                     pending.heapMigrated = false;
                     pending.generation = codeGeneration;
                     upgradeFilterRemaining = queued;
-                    installedReads = pending.plan.handOff ? null : pending.plan.admitsQueued;
+                    installedReads = pending.plan.handOff ? null : pending.plan.admits_queued;
                     settleNow = queued == 0;
                     filteringUpgrade = settleNow ? null : pending;
                 }
@@ -14243,7 +14243,7 @@ public final class ActorRuntime implements AutoCloseable {
                 pending.heapMigrated = fresh != null;
                 pending.generation = codeGeneration;
                 upgradeFilterRemaining = queued;
-                installedReads = pending.plan.handOff ? null : pending.plan.admitsQueued;
+                installedReads = pending.plan.handOff ? null : pending.plan.admits_queued;
                 settleNow = queued == 0;
                 filteringUpgrade = settleNow ? null : pending;
                 }
@@ -14274,7 +14274,7 @@ public final class ActorRuntime implements AutoCloseable {
         /** Whether generation N+1 reads this queued message. */
         @SuppressWarnings("unchecked")
         private boolean readByNext(PendingUpgrade<M> upgrade, MessageEnvelope mail) {
-            if (!upgrade.plan.admitsQueued.test((M) mail.value())) return false;
+            if (!upgrade.plan.admits_queued.test((M) mail.value())) return false;
             if (upgrade.plan.sourceCandidate == null || upgrade.sameMessages) return true;
             // Only an enum value says which type its sender meant. For any other, the types decide.
             return mail.sourceReply() == null && mail.value() instanceof NominalEnumValue
@@ -14292,7 +14292,7 @@ public final class ActorRuntime implements AutoCloseable {
             boolean readNow = request != null
                     || (installedReads == null || installedReads.test((M) message)) && reads(codeExecutor, message);
             boolean sameType = plan == null || plan.sourceCandidate == null || next.sameMessages;
-            if (plan != null && (!plan.admitsQueued.test((M) message) || !reads(plan.sourceCandidate, message)
+            if (plan != null && (!plan.admits_queued.test((M) message) || !reads(plan.sourceCandidate, message)
                     || !sameType && readNow && (request != null || !(message instanceof NominalEnumValue))))
                 throw new ActorMessageClosedException(ref.id());
             if (readNow) return;

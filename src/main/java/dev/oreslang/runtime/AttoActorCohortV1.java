@@ -37,7 +37,7 @@ import static dev.oreslang.runtime.deploy.AttoDeployRouteV1.STALE_EPOCH;
  *
  * <p>It joins three existing parts and adds no upgrade mechanism of its own:
  * {@link AttoCohortRoutingV1} decides which image a key runs,
- * {@link ActorUpgrade#sourceCheckpoint} moves a live actor to that image, and
+ * {@link ActorUpgrade#source_checkpoint} moves a live actor to that image, and
  * {@link AttoCodeImageLedgerV1} keeps an image until nothing runs it.</p>
  *
  * <p><b>Routed versus installed.</b> {@link #setTraffic} publishes a routing
@@ -539,7 +539,7 @@ public final class AttoActorCohortV1 {
         }
         // Off the monitor: the runtime takes the actor's own lifecycle lock.
         try {
-            slot.ref.upgrade(ActorUpgrade.sourceCheckpoint(code).drainDeadline(drainDeadline))
+            slot.ref.upgrade(ActorUpgrade.source_checkpoint(code).drain_deadline(drainDeadline))
                     .whenCompleteRuntime((result, failure) -> settled(slot, target,
                             failure != null ? null : result.outcome(),
                             failure != null ? failure.toString() : result.outcome() + " " + result.failureType()));

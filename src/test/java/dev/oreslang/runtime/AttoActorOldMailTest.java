@@ -88,7 +88,7 @@ final class AttoActorOldMailTest {
     }
 
     private static ActorUpgrade<Object> to(ActorRuntime.ActorCodeExecutor code) {
-        return ActorUpgrade.sourceCheckpoint(code).drainDeadline(Duration.ofSeconds(30));
+        return ActorUpgrade.source_checkpoint(code).drain_deadline(Duration.ofSeconds(30));
     }
 
     /** Every message up to the last old one runs on v1, and the rest on v2, in order. */
@@ -168,7 +168,7 @@ final class AttoActorOldMailTest {
             kept.send(v1("Old", "a"));
             kept.send(v1("Add", 1L));
             assertEquals(ActorUpgrade.Outcome.ROLLED_BACK_DRAIN_TIMEOUT, kept.upgrade(
-                    to(two).drainDeadline(Duration.ofMillis(50))).get(30, TimeUnit.SECONDS).outcome());
+                    to(two).drain_deadline(Duration.ofMillis(50))).get(30, TimeUnit.SECONDS).outcome());
             kept.send(v1("Old", "b"));
             assertEquals(List.of("v1 wait 1", "v1 old-a 2", "v1 add1 3", "v1 old-b 4"), answers(kept, 4));
         }

@@ -75,7 +75,7 @@ final class ActorUpgradeOldMailTest {
             ref.send("block");
             assertTrue(log.blocked.await(10, TimeUnit.SECONDS));
             for (String message : List.of("a", "old:1", "b", "old:2", "c", "d")) ref.send(message);
-            var upgrade = ref.upgrade(log.to("v2").admitsQueued(NEXT_READS).on_rejected(mail -> lost.add(mail.value())));
+            var upgrade = ref.upgrade(log.to("v2").admits_queued(NEXT_READS).on_rejected(mail -> lost.add(mail.value())));
             ref.send("e");
             log.release.countDown();
 
@@ -95,12 +95,12 @@ final class ActorUpgradeOldMailTest {
             var ref = runtime.<String>spawnSharedTrusted(context -> log.version("v1"));
             // v2 does not know "new:" messages yet; v3 does, and no longer knows "old:".
             assertEquals(Outcome.COMMITTED, ref.upgrade(log.to("v2")
-                    .admitsQueued(message -> !message.startsWith("new:"))).get(10, TimeUnit.SECONDS).outcome());
+                    .admits_queued(message -> !message.startsWith("new:"))).get(10, TimeUnit.SECONDS).outcome());
             assertClosed(() -> ref.send("new:0"));
             ref.send("old:block");
             assertTrue(log.blocked.await(10, TimeUnit.SECONDS));
 
-            var upgrade = ref.upgrade(log.to("v3").admitsQueued(NEXT_READS));
+            var upgrade = ref.upgrade(log.to("v3").admits_queued(NEXT_READS));
             assertClosed(() -> ref.send("old:1"));
             assertClosed(() -> ref.trySend("old:2"));
             var later = assertThrows(ExecutionException.class, () -> {
@@ -140,7 +140,7 @@ final class ActorUpgradeOldMailTest {
             var old = ref.sendAsync("old:late");
             var both = ref.sendAsync("late");
             assertFalse(old.isDone());
-            var upgrade = ref.upgrade(log.to("v2").admitsQueued(NEXT_READS));
+            var upgrade = ref.upgrade(log.to("v2").admits_queued(NEXT_READS));
             log.release.countDown();
             assertEquals(Outcome.COMMITTED, upgrade.get(10, TimeUnit.SECONDS).outcome());
             var refused = assertThrows(ExecutionException.class, () -> old.get(10, TimeUnit.SECONDS));
@@ -161,8 +161,8 @@ final class ActorUpgradeOldMailTest {
             ref.send("old:block");
             assertTrue(log.blocked.await(10, TimeUnit.SECONDS));
             for (String message : List.of("a", "old:1", "b")) ref.send(message);
-            ActorUpgrade.Result result = ref.upgrade(log.to("v2").admitsQueued(NEXT_READS)
-                    .drainDeadline(Duration.ofMillis(100))).get(10, TimeUnit.SECONDS);
+            ActorUpgrade.Result result = ref.upgrade(log.to("v2").admits_queued(NEXT_READS)
+                    .drain_deadline(Duration.ofMillis(100))).get(10, TimeUnit.SECONDS);
             assertEquals(Outcome.ROLLED_BACK_DRAIN_TIMEOUT, result.outcome());
             assertEquals(1, result.codeGeneration());
             assertEquals(0, result.rejectedMail());
@@ -171,7 +171,7 @@ final class ActorUpgradeOldMailTest {
             await(() -> log.seen.size() == 5, "all mail");
             assertEquals(List.of("v1:old:block", "v1:a", "v1:old:1", "v1:b", "v1:old:2"), log.seen);
 
-            assertEquals(Outcome.COMMITTED, ref.upgrade(log.to("v2").admitsQueued(NEXT_READS))
+            assertEquals(Outcome.COMMITTED, ref.upgrade(log.to("v2").admits_queued(NEXT_READS))
                     .get(10, TimeUnit.SECONDS).outcome(), "a later attempt is free to succeed");
         }
     }
@@ -185,7 +185,7 @@ final class ActorUpgradeOldMailTest {
             ref.send("block");
             assertTrue(log.blocked.await(10, TimeUnit.SECONDS));
             for (String message : List.of("park", "old:1", "a")) ref.send(message);
-            var upgrade = ref.upgrade(log.to("v2").admitsQueued(NEXT_READS).drainDeadline(Duration.ofMillis(500)));
+            var upgrade = ref.upgrade(log.to("v2").admits_queued(NEXT_READS).drain_deadline(Duration.ofMillis(500)));
             log.release.countDown();
             await(() -> log.seen.size() == 3, "old mail");
             assertFalse(upgrade.isDone());
@@ -206,10 +206,10 @@ final class ActorUpgradeOldMailTest {
             ref.send("old:block");
             assertTrue(log.blocked.await(10, TimeUnit.SECONDS));
             for (String message : List.of("a", "old:1", "b", "old:2", "c")) ref.send(message);
-            var upgrade = ref.upgrade(log.to("v2").admitsQueued(NEXT_READS)
+            var upgrade = ref.upgrade(log.to("v2").admits_queued(NEXT_READS)
                     .on_rejected(mail -> lost.add(mail.value()))
-                    .drainDeadline(Duration.ofMillis(300))
-                    .onDrainDeadline(ActorUpgrade.DeadlinePolicy.CANCEL));
+                    .drain_deadline(Duration.ofMillis(300))
+                    .on_drain_deadline(ActorUpgrade.DeadlinePolicy.CANCEL));
             Thread.sleep(400); // past the first deadline, before the second
             log.release.countDown();
             ActorUpgrade.Result result = upgrade.get(10, TimeUnit.SECONDS);
@@ -232,10 +232,10 @@ final class ActorUpgradeOldMailTest {
             assertTrue(log.blocked.await(10, TimeUnit.SECONDS));
             ref.send("old:1");
             ref.send("a");
-            ActorUpgrade.Result result = ref.upgrade(log.to("v2").admitsQueued(NEXT_READS)
+            ActorUpgrade.Result result = ref.upgrade(log.to("v2").admits_queued(NEXT_READS)
                     .on_rejected(mail -> lost.add(mail.value()))
-                    .drainDeadline(Duration.ofMillis(60))
-                    .onDrainDeadline(ActorUpgrade.DeadlinePolicy.CANCEL)).get(10, TimeUnit.SECONDS);
+                    .drain_deadline(Duration.ofMillis(60))
+                    .on_drain_deadline(ActorUpgrade.DeadlinePolicy.CANCEL)).get(10, TimeUnit.SECONDS);
             assertEquals(Outcome.ROLLED_BACK_DRAIN_TIMEOUT, result.outcome());
             assertEquals(0, result.rejectedMail());
             log.release.countDown();
@@ -255,12 +255,12 @@ final class ActorUpgradeOldMailTest {
             assertTrue(log.blocked.await(10, TimeUnit.SECONDS));
             ref.send("a");
             assertThrows(ArithmeticException.class, () -> ref.upgrade(log.to("v2")
-                    .admitsQueued(message -> { throw new ArithmeticException("no"); })));
+                    .admits_queued(message -> { throw new ArithmeticException("no"); })));
             log.release.countDown();
             ref.send("old:b");
             await(() -> log.seen.size() == 3, "all mail");
             assertEquals(List.of("v1:block", "v1:a", "v1:old:b"), log.seen);
-            assertEquals(Outcome.COMMITTED, ref.upgrade(log.to("v2").admitsQueued(NEXT_READS))
+            assertEquals(Outcome.COMMITTED, ref.upgrade(log.to("v2").admits_queued(NEXT_READS))
                     .get(10, TimeUnit.SECONDS).outcome(), "a later attempt is free to succeed");
         }
     }
@@ -305,8 +305,8 @@ final class ActorUpgradeOldMailTest {
                     }));
                 }
                 assertTrue(started.await(20, TimeUnit.SECONDS));
-                ActorUpgrade.Result result = ref.upgrade(log.to("v2").admitsQueued(NEXT_READS)
-                        .drainDeadline(Duration.ofSeconds(20))).get(25, TimeUnit.SECONDS);
+                ActorUpgrade.Result result = ref.upgrade(log.to("v2").admits_queued(NEXT_READS)
+                        .drain_deadline(Duration.ofSeconds(20))).get(25, TimeUnit.SECONDS);
                 upgraded.set(true);
                 assertEquals(Outcome.COMMITTED, result.outcome());
                 assertEquals(0, result.rejectedMail());
