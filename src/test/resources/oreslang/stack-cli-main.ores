@@ -106,7 +106,7 @@ async fnc sync_one(String path, String generated, bool check, bool dry): String 
     fi
     if path.ends_with(".json"), !previous.starts_with("{\n  \"schema\": \"oreslang.stack.inventory/v1\""); then
       return error("refusing to overwrite unowned route manifest: " + path);
-    fi
+    }
     if check, previous != generated; then
       return error("stale generated output: " + path);
     fi
