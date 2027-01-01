@@ -495,7 +495,7 @@ final class Http1Input {
                 || name.equalsIgnoreCase("HTTP2-Settings");
     }
 
-    private static boolean token(String value) {
+    static boolean token(String value) {
         if (value.isEmpty()) return false;
         for (int i = 0; i < value.length(); i++) {
             if (!tokenChar(value.charAt(i))) return false;
