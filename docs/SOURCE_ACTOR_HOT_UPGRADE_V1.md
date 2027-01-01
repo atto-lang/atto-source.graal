@@ -94,11 +94,19 @@ The format is `SourceActorCheckpointCodecV1`:
 - header: `ATTOAS01`, then a u32 field count;
 - for each field, in effective declaration order:
   - u16 name length, then the UTF-8 name;
-  - a tag and its value: 1 = `int` (i64 big-endian), 2 = `bool` (one
-    byte), 3 = `string` (u32 length, then UTF-8).
+  - a tag and its value:
 
-Only these three scalar types are supported in v1. Any other field type is
-refused, with no silent serialization of refs, capabilities or handles.
+| Tag | Type | Value |
+| --- | --- | --- |
+| 1 | `int` | i64 big-endian |
+| 2 | `bool` | one byte |
+| 3 | `string` | u32 length, then UTF-8 |
+| 4 | an enum of the types above | u16 length and UTF-8 name of the case, then a tag and value for each part of its payload |
+| 5 | `ActorRef` | u32 position in a table that exists during this one upgrade |
+
+Any other field type is refused, with no silent serialization of capabilities or
+handles. A checkpoint that is stored or moved to another shard cannot hold an
+`ActorRef`.
 
 ## Directly compiled actors
 
@@ -248,13 +256,12 @@ incarnations using the committed image and the normal actor initializer.
 
 ## Follow-up scope
 
-- **Schema-changing upgrades.** These need the shared field migrator
-  (Carry / Initialize / Drop / NeedsHandler, atto-borrow-checker #106, status
-  codes 0–6) between snapshot and restore. Until it lands, a schema change
-  is refused.
-- **Canary routing and rollout controls.** The current source slot tracks the
-  committed executor within one Director incarnation. A traffic rollout needs
-  per-key assignments and committed operation receipts.
+- **Schema changes of directly compiled actors** beyond a new field. These
+  actors do not run `upgrade from` and `downgrade to` blocks yet. Other compiled
+  actors do, see [ACTOR_STATE_MIGRATION_BLOCKS_V1](ACTOR_STATE_MIGRATION_BLOCKS_V1.md).
+- **Canary rollouts of actors under a Director.** `AttoActorCohortV1` has
+  traffic shares and operation receipts, but only for the actors it started
+  itself. A Director source slot has one committed version per incarnation.
 - **Moving an actor between `HotReloadManager` generations.** These run in
   separate contexts, so this needs an authenticated cross-context transfer.
 

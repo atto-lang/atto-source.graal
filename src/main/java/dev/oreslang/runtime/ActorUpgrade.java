@@ -25,7 +25,7 @@ import java.util.function.Predicate;
  *       continuation target captured under generation N is refused afterwards,
  *       so old code never runs against the new state.</li>
  *   <li><b>Switch.</b> On the actor's own turn, with nothing of generation N in
- *       flight: either {@link #sameSchema rebind} (the heap is kept, offsets
+ *       flight: either {@link #same_schema rebind} (the heap is kept, offsets
  *       stay valid) or {@link #migrating migrate}, which reads the old heap and
  *       writes a fresh one. Behavior, heap and code generation are installed
  *       together; the old heap is then scrubbed and retired.</li>
@@ -131,7 +131,7 @@ public final class ActorUpgrade<M> {
         }
     }
 
-    public static <M> ActorUpgrade<M> sameSchema(Rebind<M> rebind) {
+    public static <M> ActorUpgrade<M> same_schema(Rebind<M> rebind) {
         return new ActorUpgrade<>(Objects.requireNonNull(rebind, "rebind"), null, null,
                 message -> true, mail -> { }, DEFAULT_DRAIN_DEADLINE, DeadlinePolicy.ROLL_BACK, false);
     }

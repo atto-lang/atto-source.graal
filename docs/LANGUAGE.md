@@ -1333,12 +1333,12 @@ define class Worker as
   }
 end
 
-fnc useCallbacks(Worker worker): void {
-  doWork(|int value| -> {
+fnc use_callbacks(Worker worker): void {
+  do_work(|int value| -> {
     rebuild(value);
   });
 
-  doWork(|int value| -> {
+  do_work(|int value| -> {
     worker.process(value);
   });
 }
@@ -1816,7 +1816,7 @@ Methods may also be used as first-class callbacks:
 
 ```ores
 val Fnc<int> callback = box.get;
-doWork(self.get);
+do_work(self.get);
 ```
 
 A method value is a small bound-method/fat-pointer value: receiver identity plus shared method identity/slot information. It never contains a copied method body. Calling `callback()` always uses the receiver captured at extraction time; there is no JavaScript-style dynamic `this` rebinding.
@@ -1826,7 +1826,7 @@ Direct calls allocate no bound-method carrier. First-class extraction logically 
 If a method name is overloaded by arity, an expected function type may select the slot:
 
 ```ores
-fnc doWork(Fnc<int> callback): int {
+fnc do_work(Fnc<int> callback): int {
   return callback();
 }
 
@@ -1835,7 +1835,7 @@ define class Box as
   pub get(int fallback): int { return fallback; }
 
   pub run(): int {
-    return doWork(self.get); // selects get/0
+    return do_work(self.get); // selects get/0
   }
 end
 ```
@@ -1980,7 +1980,7 @@ the lambda body is laid out across multiple lines.
 Closures are lexical. A lambda resolves free variables from the scope where the lambda is created, not from the scope where it is called.
 
 ```ores
-fnc makeCounter(): (() => int) {
+fnc make_counter(): (() => int) {
   let int count = 0;
 
   return || -> {
