@@ -244,6 +244,31 @@ public final class TypeChecker {
         return call.callee() instanceof Ast.NameExpr name ? name.name() : null;
     }
 
+    /** The accepted order of each argument list with labels, for the evaluator. */
+    private final IdentityHashMap<List<Ast.Expr>, CheckedCallPlan> namedBindings = new IdentityHashMap<>();
+    private final Set<List<Ast.Expr>> openNamedCalls =
+            java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+
+    /** Returns the values in parameter order and records how the labels were matched. */
+    private List<Ast.Expr> bindNamedArguments(List<String> parameters, List<Ast.Expr> arguments, Env env) {
+        if (!DirectNamedCallV1.hasNamed(arguments)) return arguments;
+        CheckedCallPlan binding = DirectNamedCallV1.bind(parameters, arguments, named ->
+                DirectNamedCallV1.supportsLexicalPunType(strictSourceRef(named.value(), env)));
+        CheckedCallPlan previous = namedBindings.putIfAbsent(arguments, binding);
+        if (previous != null && !previous.equals(binding)) {
+            throw new IllegalStateException("inconsistent checked named call");
+        }
+        return DirectNamedCallV1.abiValues(binding, DirectNamedCallV1.sourceArguments(arguments));
+    }
+
+    /** The values of an accepted call in parameter order. */
+    private List<Ast.Expr> parameterOrder(List<Ast.Expr> arguments) {
+        if (!DirectNamedCallV1.hasNamed(arguments)) return arguments;
+        CheckedCallPlan binding = namedBindings.get(arguments);
+        if (binding == null) throw DirectNamedCallV1.unsupported();
+        return DirectNamedCallV1.abiValues(binding, DirectNamedCallV1.sourceArguments(arguments));
+    }
+
     private void recordCheckedDispatch(
             Ast.CallExpr call, AotDispatchPlannerV1.CallKind kind,
             String name, int arity, Ast.FunctionDecl function,
@@ -253,7 +278,10 @@ public final class TypeChecker {
                         kind, AotDispatchPlannerV1.ReceiverProof.NONE,
                         AotDispatchPlannerV1.Linkage.FROZEN_CODE_GENERATION, true));
         CheckedDispatchPlansV1.Plan plan = new CheckedDispatchPlansV1.Plan(
-                kind, strategy, name, arity, function, receiverClass, method);
+                kind, strategy, name, arity, function, receiverClass, method,
+                namedBindings.get(call.arguments()), call.arguments().stream()
+                        .filter(a -> a instanceof Ast.NamedArgExpr named && named.pun())
+                        .map(Ast.NamedArgExpr.class::cast).toList());
         plan.requireCallShape(call);
         CheckedDispatchPlansV1.Plan previous = checkedDispatchPlans.putIfAbsent(call, plan);
         if (previous != null && !plan.sameTargets(previous)) {
@@ -868,10 +896,14 @@ public final class TypeChecker {
             if (closedExecutable) ClosedBufferedStdioV1.validate(proof);
             OwnershipChecker.checkCanonicalStdoutOnly(program, checker.shortInferredTypeNames,
                     checker.canonicalStdoutSites, closedExecutable);
-            if (closedExecutable) CheckedDispatchPlansV1.publish(program, checker.checkedDispatchPlans);
+            if (closedExecutable) {
+                CheckedDispatchPlansV1.publish(program, checker.checkedDispatchPlans);
+                CheckedDispatchPlansV1.publishNamedArguments(program, checker.namedBindings);
+            }
             if (proofSink != null) proofSink.accept(proof);
         } else {
             CheckedDispatchPlansV1.publish(program, checker.checkedDispatchPlans);
+            CheckedDispatchPlansV1.publishNamedArguments(program, checker.namedBindings);
         }
         return new Attempt(new TypeCheckResult(program, checker.warnings, checker.shortInferredTypeNames),
                 checker.extensionCalls);
@@ -1487,6 +1519,7 @@ public final class TypeChecker {
         if (!checker.extensionCalls.isEmpty()) return new Attempt(null, checker.extensionCalls);
         ValueConditionalEffects.check(program, checker.conditionalCalls);
         CheckedDispatchPlansV1.publish(program, checker.checkedDispatchPlans);
+        CheckedDispatchPlansV1.publishNamedArguments(program, checker.namedBindings);
         BufferedStdioParkingProof typedSites = linkedSuspendingStdio && !checker.canonicalStdoutSites.isEmpty()
                 ? new BufferedStdioParkingProof(program, checker.canonicalStdoutSites, false, true)
                 : null;
@@ -5490,8 +5523,8 @@ public final class TypeChecker {
             return Primitive.INT;
         }
         if (expr instanceof Ast.NamedArgExpr) {
-            throw new IllegalArgumentException(
-                    "NAMED_ARGUMENT_OUTSIDE_CALL: a named argument must remain attached to its call site");
+            // The callee does not publish parameter names, so no label can be matched.
+            throw DirectNamedCallV1.unsupported();
         }
         if (expr instanceof Ast.WithExpr update) {
             if (withReceiverMaySuspend(update.source(), env, generics, self)) {
@@ -6678,8 +6711,21 @@ public final class TypeChecker {
                 throw new IllegalArgumentException(
                         "E_PIPE_BACKEND_UNSUPPORTED: actor emit needs bounded suspending pipeline transport");
             }
-            if (DirectNamedCallV1.hasNamed(call)) {
-                return checkDirectNamedCallV1(call, env, generics, self);
+            if (DirectNamedCallV1.hasNamed(call) && !openNamedCalls.contains(call.arguments())) {
+                Ast.FunctionDecl direct = directNamedTarget(call, env);
+                if (direct != null) return checkDirectNamedCallV1(call, direct, env, generics, self);
+                openNamedCalls.add(call.arguments());
+                try {
+                    Type result = typeOf(call, env, generics, self);
+                    // A path that matched no labels must not accept the call by position.
+                    // An extension call is checked as the function call that replaces it.
+                    if (!namedBindings.containsKey(call.arguments()) && !extensionCalls.containsKey(call)) {
+                        throw DirectNamedCallV1.unsupported();
+                    }
+                    return result;
+                } finally {
+                    openNamedCalls.remove(call.arguments());
+                }
             }
             // A host/compiler-side type_of query table exists, but the guest
             // intrinsic has no typed HIR or AOT machine-code lowering yet.
@@ -6967,7 +7013,7 @@ public final class TypeChecker {
                         checkedLifetimeSelectors.put(call, target);
                     channelPayloadGenerics.recordCall(currentGenericCaller, target, acceptedCallBindings, label);
                     if (strictAttoEquality) {
-                        checkStrictNumericCallArguments(target, call.arguments(), env);
+                        checkStrictNumericCallArguments(target, parameterOrder(call.arguments()), env);
                         checkStrictGenericChannelArguments(target, call, env, label);
                     }
                     requireSuspendableCall(target.suspends() && !target.generator(), "function '" + target.name() + "'");
@@ -7025,7 +7071,7 @@ public final class TypeChecker {
                                 Ast.TypeRef.simple("int").equals(p.type())
                                         && !p.structural() && !p.mutable() && !p.consuming())
                         && call.arguments().stream().noneMatch(Ast.SpreadExpr.class::isInstance)) {
-                    checkStrictNumericCallArguments(target, call.arguments(), env);
+                    checkStrictNumericCallArguments(target, parameterOrder(call.arguments()), env);
                     checkedLinkedIntCallScopes.put(call, env);
                 }
                 return result;
@@ -9557,10 +9603,10 @@ public final class TypeChecker {
             if (opaqueJsonBindings.contains(created.type().name())) {
                 throw new IllegalArgumentException("canonical Json and JsonValue are opaque; use Json.parse");
             }
-            if (created.arguments().stream().anyMatch(Ast.NamedArgExpr.class::isInstance)) {
-                throw new IllegalArgumentException(
-                        "NAMED_CONSTRUCTOR_BINDING_UNSUPPORTED: named constructor arguments require "
-                                + "the checked call-plan ABI and constructor runtime lowering");
+            boolean labelled = DirectNamedCallV1.hasNamed(created.arguments());
+            if (labelled && (findClass(created.type().name()) == null
+                    || findClass(created.type().name()).actorKind() != Ast.ActorKind.NONE)) {
+                throw DirectNamedCallV1.unsupported();
             }
             if (created.type().name().equals("ShardedCounter")) {
                 if (created.arguments().size() > 1) {
@@ -9617,12 +9663,21 @@ public final class TypeChecker {
                     .ifPresent(deprecated -> warnings.add("W_DEPRECATED: class '" + klass.name() + "' is deprecated"
                             + (deprecated.arguments().isEmpty() ? ""
                                 : ": " + deprecated.arguments().getFirst().stringLiteralValue())));
+            List<Ast.Expr> arguments = created.arguments();
+            if (labelled) {
+                List<String> parameters = klass.constructor() != null
+                        ? DirectNamedCallV1.names(klass.constructor().parameters())
+                        : effectiveFieldTargets(klass, nominalClassType(klass), new LinkedHashSet<>()).stream()
+                                .limit(arguments.size()).map(field -> field.field().name()).toList();
+                if (parameters.size() != arguments.size()) throw DirectNamedCallV1.unsupported();
+                arguments = bindNamedArguments(parameters, arguments, env);
+            }
             Named nominal;
             if (created.type().inferArguments()) {
                 if (!created.type().arguments().isEmpty()) {
                     throw new IllegalArgumentException("inferred constructor type arguments must use an empty <> marker");
                 }
-                nominal = inferConstructedClassType(klass, created.arguments(), env, generics, self);
+                nominal = inferConstructedClassType(klass, arguments, env, generics, self);
             } else {
                 Type resolvedCreated = resolve(created.type(), generics, self);
                 if (!(resolvedCreated instanceof Named named)) {
@@ -9653,7 +9708,7 @@ public final class TypeChecker {
                     Type expectedPattern = resolveParam(param, classGenerics, constructorSelf);
                     Type expected = substituteGenerics(expectedPattern, classBindings);
                     Type actualArgument =
-                            constructorArgumentType(created.arguments().get(i), expected, env, generics, self);
+                            constructorArgumentType(arguments.get(i), expected, env, generics, self);
                     requireReadonlyCapabilityPreserved(
                             actualArgument,
                             expected,
@@ -9664,7 +9719,7 @@ public final class TypeChecker {
                             "constructor parameter '" + param.name() + "'");
                     requireAssignable(
                             // OwnershipChecker refuses the loan if the constructor keeps it.
-                            explicitLoanReferent(created.arguments().get(i), actualArgument, expected),
+                            explicitLoanReferent(arguments.get(i), actualArgument, expected),
                             expected,
                             "constructor parameter " + param.name());
                 }
@@ -9692,7 +9747,7 @@ public final class TypeChecker {
                             fieldPattern,
                             classGenericBindings(resolvedField.owner(), resolvedField.ownerType()));
                     Type actualArgument =
-                            constructorArgumentType(created.arguments().get(i), expected, env, generics, self);
+                            constructorArgumentType(arguments.get(i), expected, env, generics, self);
                     requireReadonlyCapabilityPreserved(
                             actualArgument,
                             expected,
@@ -10719,7 +10774,7 @@ public final class TypeChecker {
                     || !parameter.name().equals("Channel") || parameter.arguments().size() != 1) continue;
             Ast.TypeRef pattern = parameter.arguments().getFirst();
             if (!pattern.name().equals(generic) || !pattern.arguments().isEmpty()) continue;
-            Ast.TypeRef actual = strictChannelPayloadRef(call.arguments().get(i), env);
+            Ast.TypeRef actual = strictChannelPayloadRef(parameterOrder(call.arguments()).get(i), env);
             if (actual == null) return null;
             if (witness != null && !strictNumericName(witness).equals(strictNumericName(actual))) return null;
             witness = actual;
@@ -10753,7 +10808,7 @@ public final class TypeChecker {
             if (payload == null || !payload.arguments().isEmpty() || payload.inferArguments()
                     || !slots.contains(payload.name())) continue;
 
-            String actual = strictNumericName(strictChannelPayloadRef(call.arguments().get(i), env));
+            String actual = strictNumericName(strictChannelPayloadRef(parameterOrder(call.arguments()).get(i), env));
             if (actual == null) continue;
 
             String slot = payload.name();
@@ -16747,7 +16802,7 @@ public final class TypeChecker {
                 Ast.ClassDecl exact = null;
                 for (int i = 0; i < fn.parameters().size(); i++) {
                     if (!fn.parameters().get(i).type().isBorrow()) continue;
-                    Ast.ClassDecl next = exactNewClass(call.arguments().get(i), env);
+                    Ast.ClassDecl next = exactNewClass(parameterOrder(call.arguments()).get(i), env);
                     if (!NamedLifetimeSelectorProfile.plainClass(next) || exact != null && exact != next) return null;
                     exact = next;
                 }
@@ -17214,38 +17269,44 @@ public final class TypeChecker {
         }
     }
 
-    // Ordinary, non-generic, synchronous file-root functions. Actors keep their own
-    // dependency rules, and a name that a class method owns is a method call; neither
-    // is bound here. Methods, constructors and module functions are not supported yet.
-    private Type checkDirectNamedCallV1(Ast.CallExpr call, Env env, Set<String> generics, Type self) {
+    /**
+     * An ordinary, non-generic, synchronous file-root function, or null. Every other callee,
+     * and every call in an actor, goes through the same checks as a call by position.
+     */
+    private Ast.FunctionDecl directNamedTarget(Ast.CallExpr call, Env env) {
         if (currentActorKind != Ast.ActorKind.NONE
                 || !(call.callee() instanceof Ast.NameExpr name)
                 || lexicalMethodOwnsCallName(call, env, name.name())
                 || env.lookup(name.name()) != null || importedFunctions.containsKey(name.name())
                 || !Parser.ROOT_MODULE.equals(unqualifiedFunctionOwners.get(name.name()))) {
-            throw DirectNamedCallV1.unsupported();
+            return null;
         }
         Ast.FunctionDecl target = findFunction(name.name(), call.arguments().size());
-        if (target == null || target != findQualifiedFunction(Parser.ROOT_MODULE + "." + name.name(), call.arguments().size())) {
-            throw DirectNamedCallV1.unsupported();
-        }
+        return target != null && DirectNamedCallV1.direct(call, target)
+                && target == findQualifiedFunction(Parser.ROOT_MODULE + "." + name.name(), call.arguments().size())
+                ? target : null;
+    }
+
+    private Type checkDirectNamedCallV1(
+            Ast.CallExpr call, Ast.FunctionDecl target, Env env, Set<String> generics, Type self) {
         List<Ast.NamedArgExpr> checkedPuns = new ArrayList<>();
         CheckedCallPlan binding = DirectNamedCallV1.bind(call, target, named -> {
             if (!DirectNamedCallV1.supportsLexicalPunType(strictSourceRef(named.value(), env))) return false;
             checkedPuns.add(named);
             return true;
         });
+        namedBindings.put(call.arguments(), binding);
         List<Ast.Expr> values = DirectNamedCallV1.sourceArguments(call);
         List<Ast.Param> params = DirectNamedCallV1.sourceParameters(target, binding);
         Type result = checkGenericCallable(List.of(), params, target.returnType(), values,
-                env, generics, self, null, Map.of(), "function " + name.name());
+                env, generics, self, null, Map.of(), "function " + target.name());
         for (int i = 0; strictAttoEquality && i < values.size(); i++) {
             requireNamedProductSource(params.get(i).type(), values.get(i), env);
         }
-        rejectImplicitClassCallable(name.name());
+        rejectImplicitClassCallable(target.name());
         recordStaticFunctionCall(call, target);
         var dispatch = new CheckedDispatchPlansV1.Plan(AotDispatchPlannerV1.CallKind.FREE_FUNCTION,
-                AotDispatchPlannerV1.Strategy.DIRECT_SYMBOL, name.name(), target.parameters().size(),
+                AotDispatchPlannerV1.Strategy.DIRECT_SYMBOL, target.name(), target.parameters().size(),
                 target, null, null, binding, checkedPuns);
         dispatch.requireCallShape(call);
         var previous = checkedDispatchPlans.putIfAbsent(call, dispatch);
@@ -18910,6 +18971,7 @@ public final class TypeChecker {
             String label,
             List<Ast.GenericParameter> genericSpecs,
             Set<String> inferenceHoles) {
+        arguments = bindNamedArguments(DirectNamedCallV1.names(params), arguments, env);
         List<ExpandedCallArgument> expanded =
                 expandFixedCallArguments(arguments, env, callerGenerics, callerSelf, label);
         if (params.size() != expanded.size()) {
