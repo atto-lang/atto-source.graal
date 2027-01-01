@@ -4293,6 +4293,8 @@ public final class OwnershipChecker {
         }
         ValueInfo value;
         boolean inferredFieldView = false;
+        boolean lentAlias = binding.initializer() instanceof Ast.NameExpr field
+                && scope.lookup(field.name()) instanceof VarState lent && lent.lentField;
         boolean requestFuture = directSourceRequest(binding.initializer(), scope);
         if (requestFuture) {
             if (binding.kind() != Ast.BindingKind.VAL || binding.declaredType() != null)
@@ -4331,7 +4333,8 @@ public final class OwnershipChecker {
             value = checkLambda(lambda, scope, binding.name(), binding.declaredType());
         } else {
             localFieldView = binding.initializer();
-            value = checkExpr(binding.initializer(), scope, true);
+            // A second name for a field that an arm only reads is a loan too.
+            value = checkExpr(binding.initializer(), scope, !lentAlias);
             if (isBorrowValue(value) && binding.initializer() instanceof Ast.CallExpr call) {
                 if (value.borrowSource == null) {
                     value = inferredFieldView(call, scope, value);
@@ -4439,6 +4442,7 @@ public final class OwnershipChecker {
                 && isBorrowValue(value) && !storedType.isBorrow()) {
             storedType = loanType(storedType, value.kind == ValueKind.MUT_BORROW);
         }
+        if (lentAlias && !storedType.isBorrow()) storedType = loanType(storedType, false);
         if (isBorrowValue(value) && !storedType.isBorrow()) {
             throw error(E_LIFETIME, "borrowed value cannot be bound as an owned type; preserve the borrowed type and lifetime");
         }
@@ -4450,7 +4454,7 @@ public final class OwnershipChecker {
                     + "' cannot retain a nested borrowed reference without explicit container lifetimes");
         }
 
-        ValueKind storedKind = binding.declaredType() == null ? value.kind : kindOfType(storedType);
+        ValueKind storedKind = binding.declaredType() == null || lentAlias ? value.kind : kindOfType(storedType);
         VarState state = new VarState(
                 storedType,
                 binding.mutableReferent(),
@@ -4459,6 +4463,7 @@ public final class OwnershipChecker {
                 Origin.LOCAL);
         state.borrowSource = value.borrowSource;
         state.borrowLease = value.borrowLease;
+        state.lentField = lentAlias;
         state.inferredFieldView = inferredFieldView;
         state.operatorValue = storedKind == ValueKind.COPY && operatorValue(binding.initializer(), scope);
         // Only a checked, live lease can survive a call in the report.
@@ -6949,7 +6954,7 @@ public final class OwnershipChecker {
                     if (owner.kind == ValueKind.IMM_BORROW || owner.kind == ValueKind.MUT_BORROW) {
                         throw error(E_BORROW, "bounded sort requires an owned receiver");
                     }
-                    ensureMutableReceiver(member.receiver(), scope, "bounded collection sort");
+                    requireChangeableReceiver(member.receiver(), scope, "bounded collection sort");
                     return new ValueInfo(Ast.TypeRef.simple("void"), ValueKind.COPY, null);
                 }
             }
@@ -7049,7 +7054,7 @@ public final class OwnershipChecker {
                         || concreteCollection.name().equals("List")
                         || concreteCollection.name().equals("Vector"))
                         && mutatingCollectionMember) {
-                    ensureMutableReceiver(
+                    requireChangeableReceiver(
                             member.receiver(),
                             scope,
                             "collection method '" + member.member() + "'");
@@ -7530,12 +7535,12 @@ public final class OwnershipChecker {
             Ast.InterfaceFunctionDecl slot = klass != null ? null
                     : interfaceMethod(concreteReceiver, member.member(), call.arguments().size(), new LinkedHashSet<>());
             if (slot != null && slot.mutableReceiver()) {
-                ensureMutableReceiver(member.receiver(), scope, "mutable interface receiver '" + slot.name() + "'");
+                requireChangeableReceiver(member.receiver(), scope, "mutable interface receiver '" + slot.name() + "'");
             }
             if (target != null) {
                 Ast.MethodDecl method = target.method();
                 if (AnnotationExpander.isGeneratedFromJsonSetter(method)) {
-                    ensureMutableReceiver(
+                    requireChangeableReceiver(
                             member.receiver(),
                             scope,
                             "generated JSON setter '" + method.name() + "'");
@@ -7543,7 +7548,7 @@ public final class OwnershipChecker {
                 if (method.explicitReceiverType() != null
                         && method.explicitReceiverType().isBorrow()
                         && method.explicitReceiverType().mutableBorrow()) {
-                    ensureMutableReceiver(
+                    requireChangeableReceiver(
                             member.receiver(),
                             scope,
                             "mutable method receiver '" + method.name() + "'");
@@ -7553,10 +7558,15 @@ public final class OwnershipChecker {
                         && writesReceiver(method)) {
                     // A method that writes its object holds an inferred exclusive
                     // self loan, so its receiver must be writable at the call site.
-                    ensureMutableReceiver(
+                    requireChangeableReceiver(
                             member.receiver(),
                             scope,
                             "field-mutating method receiver '" + method.name() + "'");
+                }
+                if (!lentPlaces.isEmpty() && target.owner().actorKind() == Ast.ActorKind.NONE
+                        && mayWriteReceiver(target.owner(), method)) {
+                    // An override of a reading method may still write.
+                    requirePlaceNotLent(member.receiver(), scope, "change");
                 }
                 boolean protectedReceiver = false;
                 if (member.receiver() instanceof Ast.NameExpr receiverName) {
@@ -8817,6 +8827,7 @@ public final class OwnershipChecker {
                     }
                     return;
                 }
+                if (mutable) requireNotLent(ownershipRoot(state), "", "change");
                 if (mutable && state.kind != ValueKind.MUT_BORROW) {
                     throw error(E_BORROW, callable + " argument " + position + " requires a mutable borrowed value");
                 }
@@ -8986,7 +8997,7 @@ public final class OwnershipChecker {
                 return;
             }
         }
-        ensureMutableReceiver(receiver, scope, "Map indexed/put mutation");
+        requireChangeableReceiver(receiver, scope, "Map indexed/put mutation");
     }
 
     /** Reading from or writing to a socket changes it, so a parameter needs {@code mut} (atto-spec chapter 26). */
@@ -9003,6 +9014,12 @@ public final class OwnershipChecker {
             throw error(E_MUTABILITY, "reading from or writing to the socket '" + name.name()
                     + "' changes it; declare the parameter `mut`");
         }
+    }
+
+    /** The receiver of a call that may change all of it, so no match may be reading its fields. */
+    private void requireChangeableReceiver(Ast.Expr receiver, Scope scope, String what) {
+        ensureMutableReceiver(receiver, scope, what);
+        requirePlaceNotLent(receiver, scope, "change");
     }
 
     private void ensureMutableReceiver(Ast.Expr receiver, Scope scope, String what) {
@@ -9104,6 +9121,7 @@ public final class OwnershipChecker {
     }
 
     private BorrowPlace mutableBorrowPlace(Ast.Expr operand, Scope scope) {
+        requirePlaceNotLent(operand, scope, "change");
         BorrowPlace place = borrowPlace(operand, scope, false, true);
         Ast.TypeRef type = place.type().isBorrow() ? place.type().borrowedTarget() : place.type();
         requireMutableProjectionStorage(type);
