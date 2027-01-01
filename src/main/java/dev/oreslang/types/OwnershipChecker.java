@@ -103,6 +103,16 @@ public final class OwnershipChecker {
     private final Set<String> modules = new HashSet<>();
     private final Set<String> importedFncs = new HashSet<>();
     private final Map<String, Ast.FunctionDecl> linkedImportedFunctions = new HashMap<>();
+
+    /**
+     * A call of a function from another file while a loan is live. It is allowed only if
+     * that function cannot wait, which its signature does not say. {@code violation} is
+     * the error to report when the whole program does not prove it.
+     */
+    public record ImportedCallUnderLoan(String name, int arity, String violation) { }
+
+    /** Calls for the caller of this checker to prove; null when it cannot, so each one is refused here. */
+    private List<ImportedCallUnderLoan> importedCallsUnderLoan;
     /** By identity: a local parameter that looks the same must not lend its inferred loan. */
     private final Set<Ast.Param> foreignParams =
             java.util.Collections.newSetFromMap(new IdentityHashMap<>());
@@ -331,9 +341,21 @@ public final class OwnershipChecker {
             Map<String, Ast.FunctionDecl> linkedFunctions, Map<String, Ast.InterfaceDecl> linkedInterfaces,
             Set<Ast.Param> linkedReads, Set<Ast.MethodDecl> linkedWriters, Set<String> ownWriters,
             List<Boolean> exportedModes) {
+        return checkWithImportedClasses(program, linkedClasses, validatedShortAliases, linkedModules,
+                linkedFunctions, linkedInterfaces, linkedReads, linkedWriters, ownWriters, exportedModes, null);
+    }
+
+    /** As above. The caller must prove each call that this adds to {@code underLoan}, or refuse the program. */
+    public static Ast.Program checkWithImportedClasses(
+            Ast.Program program, Map<String, Ast.ClassDecl> linkedClasses,
+            Map<Ast.BindingStmt, String> validatedShortAliases,
+            Map<String, Ast.ModuleDecl> linkedModules,
+            Map<String, Ast.FunctionDecl> linkedFunctions, Map<String, Ast.InterfaceDecl> linkedInterfaces,
+            Set<Ast.Param> linkedReads, Set<Ast.MethodDecl> linkedWriters, Set<String> ownWriters,
+            List<Boolean> exportedModes, List<ImportedCallUnderLoan> underLoan) {
         checkLinkedOwnership(program, linkedClasses, validatedShortAliases, linkedModules,
                 linkedFunctions, linkedInterfaces,
-                linkedReads, linkedWriters, ownWriters, exportedModes, null);
+                linkedReads, linkedWriters, ownWriters, exportedModes, null, underLoan);
         return program;
     }
 
@@ -346,7 +368,7 @@ public final class OwnershipChecker {
         var candidate = java.util.Objects.requireNonNull(analysis.typedStdioSites(), "typed parking sites");
         checkLinkedOwnership(analysis.program(), linkedClasses, analysis.shortInferredAliases(),
                 linkedModules, linkedFunctions, linkedInterfaces,
-                linkedReads, linkedWriters, ownWriters, exportedModes, candidate);
+                linkedReads, linkedWriters, ownWriters, exportedModes, candidate, null);
         return candidate.afterLinkedOwnershipCheck(analysis.program());
     }
 
@@ -357,7 +379,7 @@ public final class OwnershipChecker {
             Map<String, Ast.FunctionDecl> linkedFunctions, Map<String, Ast.InterfaceDecl> linkedInterfaces,
             Set<Ast.Param> linkedReads, Set<Ast.MethodDecl> linkedWriters, Set<String> ownWriters,
             List<Boolean> exportedModes,
-            TypeChecker.BufferedStdioParkingProof candidate) {
+            TypeChecker.BufferedStdioParkingProof candidate, List<ImportedCallUnderLoan> underLoan) {
         if (linkedModules == null) {
             throw new IllegalArgumentException("linked modules cannot be null");
         }
@@ -365,6 +387,7 @@ public final class OwnershipChecker {
             throw new IllegalArgumentException("linked public classes cannot be null");
         }
         OwnershipChecker checker = new OwnershipChecker(program, validatedShortAliases);
+        checker.importedCallsUnderLoan = underLoan;
         if (candidate != null) {
             checker.typedParkingSites = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
             checker.typedParkingSites.addAll(candidate.linkedOwnershipSites(program));
@@ -6379,8 +6402,11 @@ public final class OwnershipChecker {
                 // does not outlive the call, so the declared loans are enough.
                 foreignParams.addAll(linked.parameters());
                 // Its body may still park the caller, which the signature does
-                // not say, so no loan or guard may already be live here.
-                checkSuspensionBorrows(scope, "call imports::" + qualified.member());
+                // not say, so a live loan or guard needs a proof from its own file.
+                String violation = suspensionLoanViolation(scope, "call imports::" + qualified.member());
+                if (violation != null && importedCallsUnderLoan == null) throw error(E_LOAN_SUSPEND, violation);
+                if (violation != null) importedCallsUnderLoan.add(new ImportedCallUnderLoan(
+                        qualified.member(), call.arguments().size(), error(E_LOAN_SUSPEND, violation).getMessage()));
                 checkArguments(call.arguments(), linked.parameters(), scope,
                         "function imports::" + qualified.member(), false);
                 // Nominal names belong to the other unit, so only scalars keep a type.
