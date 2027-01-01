@@ -67,7 +67,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
           test "$(git hash-object src/main/java/dev/oreslang/compiler/CheckedI32PrimitiveCompiler.java)" = 19bff6b018cfd1f0789d648fe681e574b8165391
-          test "$(git hash-object src/main/java/dev/oreslang/compiler/RealtimePrimitiveCompiler.java)" = 7051b4a5e3cb8c830bfc1b1087b524ed2354fdc1
+          test "$(git hash-object src/main/java/dev/oreslang/compiler/RealtimePrimitiveCompiler.java)" = 02aab2237f04380940fafde36a48b6b1f4f1ccc1
           test "$(git hash-object src/main/java/dev/oreslang/compiler/PersistentPrimitiveClassfileSession.java)" = 1c02955f2202320b4245e37ed8767493f3a47f01
           mvn -B -ntp -DfailIfNoTests=true '-Dtest=CheckedI32ScaleEmissionTest' test | tee "$RUNNER_TEMP/scale-emission.log"
           grep -F 'Tests run: 2, Failures: 0, Errors: 0, Skipped: 0' "$RUNNER_TEMP/scale-emission.log"
