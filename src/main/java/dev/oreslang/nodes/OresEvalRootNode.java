@@ -9103,7 +9103,7 @@ public final class OresEvalRootNode extends RootNode {
             Ast.ClassDecl direct = findClass(name);
             if (direct != null) return direct;
             ImportedBinding binding = namedImports.get(name);
-            if (binding != null && binding.declaration().kind() == Ast.ImportKind.CLASS
+            if (binding != null && binding.declaration().kind().isClass()
                     && importedValue(name) instanceof ClassFacade facade) return facade.klass();
             int separator = name.indexOf('.');
             if (separator <= 0 || separator != name.lastIndexOf('.')) return null;
@@ -18080,7 +18080,7 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     yield namedFunctionValue(fn);
                 }
-                case CLASS -> {
+                case CLASS, STRUCT -> {
                     Ast.ClassDecl klass = findClass(name);
                     if (klass == null
                             || klass.actorKind() != Ast.ActorKind.NONE
@@ -18092,7 +18092,7 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     yield new ClassFacade(this, klass);
                 }
-                case ACTOR, INTERFACE, CONTRACT, TRAIT, STRUCT, TYPE, TYPES ->
+                case ACTOR, INTERFACE, CONTRACT, TRAIT, TYPE, TYPES ->
                         throw new IllegalArgumentException(
                                 "import " + kind.name().toLowerCase()
                                         + " is a type-only selector and cannot be evaluated as a runtime value");
@@ -18454,6 +18454,8 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.ClassDecl accessClass,
                 String kind,
                 String name) {
+            // TypeChecker lets the file that declares a struct use all its fields.
+            if (kind.equals("field") && dev.oreslang.types.TypeChecker.isStruct(owner)) return;
             if (visibility == Ast.Visibility.PRIVATE && accessClass != owner) {
                 throw new IllegalArgumentException(
                         "private " + kind + " '" + owner.name() + "." + name

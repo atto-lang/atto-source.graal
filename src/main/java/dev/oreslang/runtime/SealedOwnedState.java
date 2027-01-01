@@ -287,7 +287,7 @@ public final class SealedOwnedState implements AutoCloseable {
         Ast.Expr result;
         if (body instanceof Ast.NewExpr created) {
             if (created.arguments().isEmpty()) throw denied("empty snapshot");
-            result = new Ast.NewExpr(created.type(), created.arguments().stream().map(copy).toList());
+            result = created.with(created.arguments().stream().map(copy).toList());
         } else {
             Ast.BinaryExpr binary = (Ast.BinaryExpr) body;
             if (!List.of("eq", "neq", "==", "!=").contains(binary.operator()))
