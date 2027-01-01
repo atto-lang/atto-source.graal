@@ -593,6 +593,39 @@ final class AttoDurableKeyedActorsGuestTest {
         assertTrue(check(LEVEL, null).ok(), "it needs no description");
     }
 
+    /** The stored bytes do not show that the cases moved, so nothing may be read as another case. */
+    @Test void anEnumWithMovedCasesAndNoDescriptionKeepsItsState() throws Exception {
+        try (Host h = new Host(LEVEL, 8)) {
+            h.tell("x", "m1", 5L);
+            h.awaitOut("x", "m1/0=5");
+        }
+        open.clear();
+        sql("DELETE FROM durable_state_schemas");
+        String before = storedState();
+        String moved = LEVEL.replace("{ Low, High { by: int } }", "{ High { by: int }, Low }");
+        assertTrue(check(moved, null).states().getFirst().problem().contains("field level is an enum"));
+        try (Host h = new Host(moved, 8)) {
+            h.tell("x", "m2", 1L);
+            assertTrue(h.awaitStopped("x").reason().contains("field level is an enum"), h.status("x").toString());
+        }
+        open.clear();
+        assertEquals(before, storedState());
+        try (Host h = new Host(LEVEL, 8)) {
+            h.resume("x", Resume.RETRY);
+            h.awaitOut("x", "m2/0=6");
+        }
+        open.clear();
+    }
+
+    private String storedState() throws Exception {
+        try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + folder.resolve("actors.db"));
+                var row = db.createStatement().executeQuery(
+                        "SELECT code_generation || '/' || state_version || '/' || hex(state) FROM durable_actors")) {
+            assertTrue(row.next());
+            return row.getString(1);
+        }
+    }
+
     private void sql(String statement) throws Exception {
         try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + folder.resolve("actors.db"))) {
             assertTrue(db.createStatement().executeUpdate(statement) > 0);
