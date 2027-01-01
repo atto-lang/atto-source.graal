@@ -127,7 +127,9 @@ cargo run -q --manifest-path "$T" -- --compiler . check --upstream ../atto-commo
 cargo run -q --manifest-path "$T" -- --compiler . ratio --list 20   # shared fraction and largest local files
 ```
 
-Pinned at atto-common-source `34d0d9dc`: 40 shared units, 27.3% of library code lines.
+Programs can import every file in the lock by its name in atto-common-source, for example
+`import module dag from "atto.core/dag";` or `import module tcp_policy from "atto.core/net/tcp_policy";`.
+Older modules of this compiler with the same name still win: `core/cell`, `std/assert`, `std/compute` and `std/time`.
 For extensions, variants and the lock format, see
 [shared core, alloc and std source](https://github.com/atto-lang/atto-common-source/blob/main/docs/SHARED_STDLIB.md).
 <!-- shared-stdlib:end -->
