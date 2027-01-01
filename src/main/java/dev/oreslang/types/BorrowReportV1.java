@@ -1158,7 +1158,11 @@ public final class BorrowReportV1 {
             if (call.callee() instanceof Ast.MemberExpr member
                     && member.receiver() instanceof Ast.NameExpr receiver) {
                 Ast.MethodDecl method = method(receiver.name(), member.member(), call.arguments().size());
-                CallLoans temporary = arguments(method.parameters(), call.arguments());
+                CallLoans temporary = DirectNamedCallV1.hasNamed(call)
+                        ? arguments(DirectNamedCallV1.sourceParameters(method.parameters(), DirectNamedCallV1.accepted(
+                                DirectNamedCallV1.names(method.parameters()), call.arguments())),
+                                DirectNamedCallV1.sourceArguments(call))
+                        : arguments(method.parameters(), call.arguments());
                 // Two-phase receiver borrow: arguments are evaluated first, as in
                 // the production checker (receiver reads in arguments are allowed).
                 boolean mutating = mutatesReceiver(method);

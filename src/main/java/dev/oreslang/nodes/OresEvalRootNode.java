@@ -454,6 +454,7 @@ public final class OresEvalRootNode extends RootNode {
                 java.util.Collections.synchronizedMap(new IdentityHashMap<>());
         /** Immutable, AST-identity-indexed proof snapshot; no global lock in guest call hot paths. */
         private final Map<Ast.CallExpr, CheckedDispatchPlansV1.Plan> checkedDispatchPlans;
+        private final Map<List<Ast.Expr>, dev.oreslang.types.CheckedCallPlan> namedArguments;
 
         private int checkedOptionDepth(Ast.CallExpr call) {
             synchronized (optionDepthCache) {
@@ -603,6 +604,7 @@ public final class OresEvalRootNode extends RootNode {
             indexDeclarations();
             indexCallableSlots();
             this.checkedDispatchPlans = verifyCheckedDispatchPlans();
+            this.namedArguments = CheckedDispatchPlansV1.namedArguments(program);
         }
 
         /**
@@ -8131,8 +8133,6 @@ public final class OresEvalRootNode extends RootNode {
                 }
 
                 if (expr instanceof Ast.NewExpr created) {
-                    rejectUnloweredNamedArguments(
-                            created.arguments(), "suspendable constructor");
                     evalSuspendableArguments(
                             task,
                             created.arguments(),
@@ -8332,10 +8332,18 @@ public final class OresEvalRootNode extends RootNode {
                 int index,
                 SourceArgsCont continuation) {
             if (index >= expressions.size()) {
-                continuation.accept(task, List.copyOf(values), null);
+                List<Object> ordered;
+                try {
+                    ordered = parameterOrder(expressions, List.copyOf(values));
+                } catch (RuntimeException | Error invalid) {
+                    continuation.accept(task, List.of(), invalid);
+                    return;
+                }
+                continuation.accept(task, ordered, null);
                 return;
             }
-            Ast.Expr argument = expressions.get(index);
+            Ast.Expr written = expressions.get(index);
+            Ast.Expr argument = written instanceof Ast.NamedArgExpr named ? named.value() : written;
             boolean spread = argument instanceof Ast.SpreadExpr;
             evalSuspendableExpr(
                     task,
@@ -9774,24 +9782,6 @@ public final class OresEvalRootNode extends RootNode {
                             } catch (RuntimeException | Error failure2) {
                                 continuation.accept(t, null, failure2);
                             }
-                        });
-                return;
-            }
-            if (dev.oreslang.types.DirectNamedCallV1.hasNamed(call)) {
-                var target = requireDirectNamedTarget(call, env);
-                evalSuspendableArguments(task, dev.oreslang.types.DirectNamedCallV1.sourceArguments(call), env,
-                        (t, values, failure) -> {
-                            if (failure != null) { continuation.accept(t, null, failure); return; }
-                            Invocation invocation;
-                            try {
-                                invocation = functionInvocation(target.function(),
-                                        dev.oreslang.types.DirectNamedCallV1.abiValues(target.argumentBinding(), values));
-                            } catch (RuntimeException | Error invalid) {
-                                continuation.accept(t, null, invalid);
-                                return;
-                            }
-                            completeSourceInvocation(
-                                    t, invocation, invocationDeclaresAsync(invocation), env, continuation, tail);
                         });
                 return;
             }
@@ -13147,12 +13137,6 @@ public final class OresEvalRootNode extends RootNode {
 
         private Invocation prepareInvocation(Ast.CallExpr call, Env env) {
             CheckedDispatchPlansV1.Plan plan = checkedDispatchPlans.get(call);
-            if (dev.oreslang.types.DirectNamedCallV1.hasNamed(call)) {
-                var target = requireDirectNamedTarget(call, env);
-                var values = evaluateArguments(dev.oreslang.types.DirectNamedCallV1.sourceArguments(call), env);
-                return functionInvocation(target.function(),
-                        dev.oreslang.types.DirectNamedCallV1.abiValues(target.argumentBinding(), values));
-            }
             if (call.origin() == Ast.CallOrigin.VALUE_PIPE_ARGUMENT
                     && call.callee() instanceof Ast.LambdaExpr) {
                 // A pipeline is value-first. Constructing a closure can read
@@ -13452,10 +13436,10 @@ public final class OresEvalRootNode extends RootNode {
                 if (argument instanceof Ast.SpreadExpr spread) {
                     values.addAll(expandArgumentSequence(eval(spread.expression(), env), "argument spread"));
                 } else {
-                    values.add(eval(argument, env));
+                    values.add(eval(argument instanceof Ast.NamedArgExpr named ? named.value() : argument, env));
                 }
             }
-            return List.copyOf(values);
+            return parameterOrder(arguments, List.copyOf(values));
         }
 
         private Object constructNominalEnum(
@@ -13639,16 +13623,15 @@ public final class OresEvalRootNode extends RootNode {
             return !dev.oreslang.types.DirectNamedCallV1.hasNamed(call) && booleanIntrinsicName(call, env) != null;
         }
 
-        private CheckedDispatchPlansV1.Plan requireDirectNamedTarget(Ast.CallExpr call, Env env) {
-            var plan = checkedDispatchPlans.get(call);
-            if (plan == null || plan.argumentBinding() == null
-                    || !(call.callee() instanceof Ast.NameExpr name)
-                    || env.lookup(name.name()) != Env.MISSING
-                    || findFunction(name.name(), call.arguments().size()) != plan.function()) {
-                throw new IllegalStateException("named call missing verified direct target and static binding");
+        /** Places values that were evaluated in source order; a call without labels is unchanged. */
+        private List<Object> parameterOrder(List<Ast.Expr> arguments, List<Object> values) {
+            if (!dev.oreslang.types.DirectNamedCallV1.hasNamed(arguments)) return values;
+            var binding = namedArguments.get(arguments);
+            if (binding == null) {
+                throw new IllegalStateException(
+                        "NAMED_CALL_BINDING_UNSUPPORTED: named argument reached runtime without a checked call plan");
             }
-            requireExplicitClassCallableImport(env, name.name());
-            return plan;
+            return dev.oreslang.types.DirectNamedCallV1.abiValues(binding, values);
         }
 
         private String booleanIntrinsicName(Ast.CallExpr call, Env env) {
@@ -14484,7 +14467,6 @@ public final class OresEvalRootNode extends RootNode {
                         indexed.receiver());
             }
             if (expr instanceof Ast.NewExpr created) {
-                rejectUnloweredNamedArguments(created.arguments(), "constructor call");
                 if (created.type().name().equals("ShardedCounter")
                         || (created.type().name().equals("HttpResponse") && findClass("HttpResponse") == null)) {
                     List<Object> args = created.arguments().stream().map(arg -> eval(arg, env)).toList();
@@ -14542,7 +14524,8 @@ public final class OresEvalRootNode extends RootNode {
                     }
                 }
                 if (klass == null) throw new IllegalArgumentException("unknown class " + created.type().name());
-                List<Object> args = created.arguments().stream().map(arg -> eval(arg, env)).toList();
+                List<Object> args = parameterOrder(created.arguments(), created.arguments().stream()
+                        .map(arg -> eval(arg instanceof Ast.NamedArgExpr named ? named.value() : arg, env)).toList());
                 return owner.instantiate(klass, args, externalConstruction);
             }
             if (expr instanceof Ast.TaskExpr task) {
