@@ -486,13 +486,9 @@ public final class TaskHandle<T> {
             // Preserve the CleanupAwareTask marker: the scheduler only
             // injects authenticated unwind resumes into cleanup-aware tasks.
             OresScheduler.Task<T> bounded =
-                    task instanceof OresScheduler.CleanupAwareTask<?>
-                            ? new OresScheduler.CleanupAwareTask<T>() {
-                                @Override public OresScheduler.Step<T> resume(
-                                        OresScheduler.Resume resume) throws Exception {
-                                    return handle.resumeAtCancellationBoundary(resume, task);
-                                }
-                            }
+                    task instanceof OresScheduler.CleanupAwareTask<?> cleanup
+                            ? OresScheduler.CleanupAwareTask.around(cleanup,
+                                    resume -> handle.resumeAtCancellationBoundary(resume, task))
                             : resume -> handle.resumeAtCancellationBoundary(resume, task);
             source = scheduler.start(bounded, handle::onQuiescent);
         } catch (RuntimeException | Error failure) {

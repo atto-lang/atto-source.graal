@@ -1772,6 +1772,16 @@ public final class OresEvalRootNode extends RootNode {
                     + (restarts ? " restarted after a failure: " : " ended after a failure: ") + failure.getMessage());
         }
 
+        @Override
+        public void reportCleanupFailure(String actorTypeName, Throwable failure) {
+            context.reportActorFailure("actor " + actorTypeName + " failed in a cleanup: " + failure.getMessage());
+        }
+
+        @Override
+        public boolean isPanic(Throwable failure) {
+            return dev.oreslang.runtime.TrapFailurePolicy.isPanic(failure, OresPanic.class);
+        }
+
         private ActorRuntime.ActorOwnedGuestState startActor(
                 String actorTypeName, ActorRuntime.ActorContext<Object> actorContext,
                 List<Object> startupArguments, Map<String, Long> inputs) {
@@ -2198,6 +2208,8 @@ public final class OresEvalRootNode extends RootNode {
             OresFuture<Object> completion = context.actors().startActorReceiveTask(
                     new OresScheduler.CleanupAwareTask<>() {
                         private boolean responding;
+
+                        @Override public boolean cleanupRunning() { return source.cleanupRunning(); }
 
                         @Override public OresScheduler.Step<Object> resume(OresScheduler.Resume resume)
                                 throws Exception {
@@ -3465,6 +3477,8 @@ public final class OresEvalRootNode extends RootNode {
             private int inlineSuspendsDepth;
 
             private SourceValueCont awaitingContinuation;
+            /** Cleanups that this task runs now because its own code came to them, one inside the other. */
+            private volatile int runningCleanups;
             // Heap-owned cancellation unwind state survives suspension and
             // never exposes the internal cancellation marker to catch/trap.
             private final ArrayDeque<SourceCleanupFrame> activeCleanup =
@@ -3795,6 +3809,11 @@ public final class OresEvalRootNode extends RootNode {
                 return body;
             }
 
+            @Override
+            public boolean cleanupRunning() {
+                return runningCleanups > 0;
+            }
+
             private SourceCleanupFrame registerSourceCleanup(SourceCleanupAction action) {
                 SourceCleanupFrame frame = new SourceCleanupFrame(action);
                 activeCleanup.addLast(frame);
@@ -3816,6 +3835,8 @@ public final class OresEvalRootNode extends RootNode {
 
             private void noteCancelledCleanupFailure(Throwable failed) {
                 if (failed == cancellationCause) return;
+                context.actors().noteCurrentActorCleanupFailure(failed,
+                        dev.oreslang.runtime.TrapFailurePolicy.isPanic(failed, OresPanic.class));
                 if (fatalCleanupFailure == null && (failed instanceof Error
                         || failed instanceof dev.oreslang.runtime.UntrappableTaskFailure
                         || failed instanceof java.util.concurrent.RejectedExecutionException)) {
@@ -5789,10 +5810,11 @@ public final class OresEvalRootNode extends RootNode {
          */
         private SourceFlowCont shieldCleanup(SourceTask task, SourceFlowCont continuation) {
             final int floor = task.openScopeFloor;
-            if (task.openScopes.size() == floor) return continuation;
             task.openScopeFloor = task.openScopes.size();
+            task.runningCleanups++;
             return (t, flow) -> {
                 t.openScopeFloor = floor;
+                t.runningCleanups--;
                 continuation.accept(t, flow);
             };
         }
