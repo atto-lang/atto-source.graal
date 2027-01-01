@@ -5770,6 +5770,7 @@ public final class TypeChecker {
             // Native .atto collection functions back these direct member calls.
             // Never fabricate an Unknown-valued polymorphic method signature.
             if (call.callee() instanceof Ast.MemberExpr collectionMethod
+                    && !isLinkNamespace(collectionMethod.receiver())
                     && Set.of("map", "filter", "reduce").contains(collectionMethod.member())) {
                 Type collectionReceiver = deref(
                         typeOf(collectionMethod.receiver(), env, generics, self));
@@ -5792,6 +5793,7 @@ public final class TypeChecker {
                 return inferValuePipelineLambda(call, inlineLambda, upstream, env, generics, self);
             }
             if (call.callee() instanceof Ast.MemberExpr sumMethod
+                    && !isLinkNamespace(sumMethod.receiver())
                     && Set.of("map", "map_err", "and_then", "or_else", "filter",
                               "ok_or_else", "unwrap_or_else", "ok_or", "transpose", "flatten", "ok").contains(sumMethod.member())) {
                 Type sumReceiver = deref(typeOf(sumMethod.receiver(), env, generics, self));
@@ -5802,6 +5804,7 @@ public final class TypeChecker {
                 }
             }
             if (call.callee() instanceof Ast.MemberExpr streamMethod
+                    && !isLinkNamespace(streamMethod.receiver())
                     && STREAM_OPERATORS.contains(streamMethod.member())
                     && deref(typeOf(streamMethod.receiver(), env, generics, self)) instanceof Named stream
                     && stream.name().equals("Stream") && stream.arguments().size() == 1
@@ -14101,6 +14104,17 @@ public final class TypeChecker {
      */
     private static final Set<String> STREAM_OPERATORS =
             Set.of("map", "filter", "take", "skip", "flat_map", "fold", "collect");
+
+    /**
+     * True for the synthetic {@code pkg::} and {@code imports::} qualifiers.
+     * They name a scope, not a value, so a call through one is never a
+     * collection, Option/Result or Stream method, whatever its name is.
+     */
+    private static boolean isLinkNamespace(Ast.Expr receiver) {
+        return receiver instanceof Ast.NameExpr name
+                && (name.name().equals(Parser.PKG_ROOT_NAMESPACE)
+                        || name.name().equals(Parser.IMPORTS_NAMESPACE));
+    }
 
     /** Lazy Stream adapters and bounded terminals (iterator-stream-lazy-v1). */
     private Type checkStreamOperator(
