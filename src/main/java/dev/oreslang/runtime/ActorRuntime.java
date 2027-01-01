@@ -5679,7 +5679,8 @@ public final class ActorRuntime implements AutoCloseable {
                 cell.lifecycleLock.notifyAll();
             }
             try {
-                if (failure != null) {
+                boolean cancelled = failure != null && cell.cancelledByUpgrade(failure);
+                if (failure != null && !cancelled) {
                     Throwable terminal = OresFuture.unwrap(failure);
                     if (terminal instanceof java.util.concurrent.CancellationException && cell.endRequested) return;
                     if (terminal instanceof RuntimeException runtime) throw runtime;
@@ -5692,8 +5693,9 @@ public final class ActorRuntime implements AutoCloseable {
                 synchronized (cell.lifecycleLock) {
                     cell.completeReceivePermitLocked();
                     if (reply != null) {
-                        boolean commit = !cell.stopped.get() && !cell.finalized;
-                        outcome = reply.claim(commit, false, commit ? "Handler completed without a reply" : "Request stopped");
+                        boolean commit = !cancelled && !cell.stopped.get() && !cell.finalized;
+                        outcome = reply.claim(commit, false, commit ? "Handler completed without a reply"
+                                : cancelled ? "Request cancelled by an upgrade" : "Request stopped");
                     }
                 }
                 if (reply != null) reply.publish(outcome);
@@ -16384,6 +16386,18 @@ public final class ActorRuntime implements AutoCloseable {
                     ? (OresScheduler.CleanupAwareTask<T>) bound::resume : bound;
         }
 
+        /**
+         * An upgrade that ran out of time cancels the receives of generation N
+         * (spec ch. 27 rule 12). Such a receive has ended and did not fail: the
+         * actor goes on with generation N+1.
+         */
+        private boolean cancelledByUpgrade(Throwable failure) {
+            synchronized (lifecycleLock) {
+                return pendingUpgrade != null && pendingUpgrade.cancelIssued && !stopped.get()
+                        && OresFuture.unwrap(failure) instanceof java.util.concurrent.CancellationException;
+            }
+        }
+
         private void settleRetainedReceive(long sequence, Throwable failure) {
             RetainedReceive<M> retained;
             synchronized (lifecycleLock) {
@@ -16392,7 +16406,7 @@ public final class ActorRuntime implements AutoCloseable {
                     throw new IllegalStateException("source DATA completion missing retained receive");
                 }
             }
-            if (failure != null) {
+            if (failure != null && !cancelledByUpgrade(failure)) {
                 Throwable terminal = OresFuture.unwrap(failure);
                 if (terminal instanceof java.util.concurrent.CancellationException && endRequested) return;
                 if (terminal instanceof RuntimeException runtime) throw runtime;
