@@ -113,6 +113,70 @@ final class ActorStepMailGuestTest {
                 """, 0, List.of("stopped", "sink 1", "sink 2"), List.of());
     }
 
+    @Test void mailOfACleanupIsDelivered() throws Exception {
+        check("""
+                define actor Sink as
+                  state { let int total = 0; }
+                  receive(ActorMail<int> mail): void using state.read, state.write {
+                    val int n = mail.value;
+                    if n == 1000 do stdio.println("total " + to_string(self.handle_state(critical-read |s| -> s.total))); return; fi
+                    self.handle_state(critical-write |s| -> { s.total = s.total + n; });
+                  }
+                end
+                define actor Relay as
+                  let ActorRef<Sink> sink = spawn Sink();
+                  susp receive(ActorMail<int> mail): void using state.read {
+                    val int n = mail.value;
+                    val sink = self.handle_state(critical-read |s| -> s.sink);
+                    if n == 3 do sink.send(500); throw! new Error("asked"); fi
+                    if n == 4 do sink.send(1000); return; fi
+                    try { await process.sleep_async(600000); stdio.println("late"); }
+                    finally { sink.send(n); }
+                  }
+                end
+                pub susp fnc main(): int {
+                  val r = spawn Relay();
+                  r.send(1); r.send(2);
+                  await process.sleep_async(300);
+                  r.send(3); r.send(4);
+                  await process.sleep_async(300);
+                  return 0;
+                }
+                """, 0, List.of("total 3"), List.of("actor Relay restarted after a failure: asked"));
+    }
+
+    @Test void mailOfAFailedCleanupIsDropped() throws Exception {
+        check("""
+                define actor Sink as
+                  state { let int total = 0; }
+                  receive(ActorMail<int> mail): void using state.read, state.write {
+                    val int n = mail.value;
+                    if n == 1000 do stdio.println("total " + to_string(self.handle_state(critical-read |s| -> s.total))); return; fi
+                    self.handle_state(critical-write |s| -> { s.total = s.total + n; });
+                  }
+                end
+                define actor Relay as
+                  let ActorRef<Sink> sink = spawn Sink();
+                  susp receive(ActorMail<int> mail): void using state.read {
+                    val int n = mail.value;
+                    val sink = self.handle_state(critical-read |s| -> s.sink);
+                    if n == 3 do sink.send(500); throw! new Error("asked"); fi
+                    if n == 4 do sink.send(1000); return; fi
+                    try { await process.sleep_async(600000); stdio.println("late"); }
+                    finally { sink.send(n); throw! new Error("refused"); }
+                  }
+                end
+                pub susp fnc main(): int {
+                  val r = spawn Relay();
+                  r.send(1); r.send(2);
+                  await process.sleep_async(300);
+                  r.send(3); r.send(4);
+                  await process.sleep_async(300);
+                  return 0;
+                }
+                """, 0, List.of("total 0"), List.of("actor Relay failed in a cleanup: refused", "actor Relay failed in a cleanup: refused", "actor Relay restarted after a failure: asked"));
+    }
+
     @Test void mailKeepsItsOrderOverSteps() throws Exception {
         check("""
                 define actor Sink as
