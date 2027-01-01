@@ -46,6 +46,11 @@ jobs:
           java-version: '25'
           distribution: 'graalvm'
           cache: maven
+      - name: Install the solver that the full suite needs
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends z3
       - name: Build and test exact source revision
         run: |
           test -n "${JAVA_HOME:-}" && test -x "$JAVA_HOME/bin/java"
@@ -65,7 +70,7 @@ jobs:
             --source-dir "$GITHUB_WORKSPACE" \
             --source-commit "$SOURCE_COMMIT" \
             --source-tree "$SOURCE_TREE" \
-            --main-jar "$GITHUB_WORKSPACE/target/oreslang-source-0.1.0-SNAPSHOT.jar" \
+            --main-jar "$GITHUB_WORKSPACE/target/oreslang-source-0.1.0-hotload-SNAPSHOT.jar" \
             --dependency-dir "$GITHUB_WORKSPACE/target/compiler-runtime-deps" \
             --out-dir "$RUNNER_TEMP/oreslang-compiler-bundle"
           BUNDLE_MANIFEST_SHA256="$(sha256sum "$RUNNER_TEMP/oreslang-compiler-bundle/manifest.json" | awk '{print $1}')"
