@@ -14,6 +14,7 @@ import dev.oreslang.types.ReturnCleanupChecker;
 import dev.oreslang.types.TypeChecker;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.stream.Stream;
@@ -78,9 +79,14 @@ final class OwningEnumProgramsTest {
     @ParameterizedTest
     @MethodSource("importsPass")
     void runsWithEnumsOfAnotherFile(Path program) throws Exception {
+        String source = Files.readString(program);
+        var output = new java.io.ByteArrayOutputStream();
         var result = LinkedProgramRunner.runWithExitStatus(program, IsolatePolicy.developer(),
-                ExecutionProfile.serverJit(), OutputStream.nullOutputStream(), OutputStream.nullOutputStream());
-        assertEquals(Integer.parseInt(note(Files.readString(program), "exit")), result.exitStatus());
+                ExecutionProfile.serverJit(), output, OutputStream.nullOutputStream());
+        assertEquals(Integer.parseInt(note(source, "exit")), result.exitStatus());
+        // An actor can only say what it got.
+        if (source.contains("// says: "))
+            assertEquals(note(source, "says"), String.join(" ", output.toString(StandardCharsets.UTF_8).lines().toList()));
     }
 
     @ParameterizedTest

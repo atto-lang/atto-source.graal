@@ -4332,10 +4332,26 @@ public final class TypeChecker {
             // function or state, and an ActorRef in it only what the actor could
             // hold in a field of its own. An untrusted actor may not hold one.
             if (isPlainDataEnum(name, lexicalClassOrigin.actorKind() != Ast.ActorKind.UNTRUSTED)) return;
+            if (name.contains("."))
+                throw new IllegalArgumentException("actor '" + lexicalClassOrigin.name()
+                        + "' cannot use enum '" + name + "'; an enum in an actor must hold plain data");
             throw new IllegalArgumentException(
                     "actor '" + lexicalClassOrigin.name()
                             + "' cannot use same-file nominal enum '" + name
                             + "'; move the enum to another source unit and import it explicitly");
+        }
+    }
+
+    /** {@code Poll<Array<int>>} holds an array, so an actor can no more use it than an enum declared with one. */
+    private void requirePlainEnumArguments(Ast.TypeRef ref, Set<String> generics) {
+        if (ref.arguments().isEmpty() || !insideActorLexicalBoundary() || checkingRequestLayout
+                || nominalEnums == null || !nominalEnums.enums().containsKey(ref.name())) return;
+        boolean actorRefs = lexicalClassOrigin.actorKind() != Ast.ActorKind.UNTRUSTED;
+        for (Ast.TypeRef argument : ref.arguments()) {
+            if (!isPlainDataPart(argument, List.copyOf(generics), actorRefs, new java.util.HashSet<>()))
+                throw new IllegalArgumentException(
+                        "actor '" + lexicalClassOrigin.name() + "' cannot use '" + ref.name()
+                                + "' with this type argument; an enum in an actor must hold plain data");
         }
     }
 
@@ -8474,14 +8490,18 @@ public final class TypeChecker {
                                         "ActorRef." + member.member()
                                                 + " expects exactly one mailbox value");
                             }
-                            Type payload = typeOf(
-                                    call.arguments().getFirst(), env, generics, self);
+                            Type expectedPayload = actorMailboxPayloadType(actorRef);
+                            Type payload = typeOfAgainstExpected(
+                                    call.arguments().getFirst(), expectedPayload, env, generics, self);
+                            // `send(Poll.Pending)`: what the actor receives says what T is.
+                            if (payload instanceof Named sent && sent.arguments().contains(Unknown.INSTANCE)
+                                    && nominalEnums != null && nominalEnums.enums().containsKey(sent.name())
+                                    && assignable(payload, expectedPayload)) payload = expectedPayload;
                             validateActorCallableBoundaryType(
                                     payload,
                                     actorClass.actorKind(),
                                     false,
                                     "ActorRef." + member.member() + " mailbox value");
-                            Type expectedPayload = actorMailboxPayloadType(actorRef);
                             requireAssignable(
                                     payload,
                                     expectedPayload,
@@ -20718,6 +20738,7 @@ public final class TypeChecker {
         }
 
         rejectUnimportedTypeDependency(ref.name());
+        requirePlainEnumArguments(ref, generics);
 
         // A non-public alias used by a linked class's public field is *not*
         // an imported type name in user code. Only the field's defining
