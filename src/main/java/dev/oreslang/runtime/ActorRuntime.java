@@ -4292,6 +4292,9 @@ public final class ActorRuntime implements AutoCloseable {
 
         default boolean servesUnaryHttp(String actorTypeName) { return false; }
 
+        /** Declared durable, and this executor has no storage for it. Such an actor may not run in memory only. */
+        default boolean lacksStorage(String actorTypeName) { return false; }
+
         ActorOwnedGuestState initializeActor(
                 String actorTypeName,
                 ActorContext<Object> context) throws Exception;
@@ -4371,6 +4374,9 @@ public final class ActorRuntime implements AutoCloseable {
          * this version reads it if both define it the same way.
          */
         default Object messageFor(String actorTypeName, Object message) { return message; }
+
+        /** Whether this code answers a typed request: it has the same class, with the same answer type. */
+        default boolean readsRequest(String actorTypeName, Object packet) { return true; }
 
         /**
          * LLVM-equal image ids (FNV-1a-64 over the canonical state, DATA
@@ -5707,7 +5713,8 @@ public final class ActorRuntime implements AutoCloseable {
                 cell.lifecycleLock.notifyAll();
             }
             try {
-                if (failure != null) {
+                boolean cancelled = failure != null && cell.cancelledByUpgrade(failure);
+                if (failure != null && !cancelled) {
                     Throwable terminal = OresFuture.unwrap(failure);
                     if (terminal instanceof java.util.concurrent.CancellationException && cell.endRequested) return;
                     if (terminal instanceof RuntimeException runtime) throw runtime;
@@ -5720,8 +5727,9 @@ public final class ActorRuntime implements AutoCloseable {
                 synchronized (cell.lifecycleLock) {
                     cell.completeReceivePermitLocked();
                     if (reply != null) {
-                        boolean commit = !cell.stopped.get() && !cell.finalized;
-                        outcome = reply.claim(commit, false, commit ? "Handler completed without a reply" : "Request stopped");
+                        boolean commit = !cancelled && !cell.stopped.get() && !cell.finalized;
+                        outcome = reply.claim(commit, false, commit ? "Handler completed without a reply"
+                                : cancelled ? "Request cancelled by an upgrade" : "Request stopped");
                     }
                 }
                 if (reply != null) reply.publish(outcome);
@@ -9835,6 +9843,10 @@ public final class ActorRuntime implements AutoCloseable {
             if (codeActorType == null || codeActorType.isBlank()) {
                 throw new IllegalArgumentException(
                         "source actor type name cannot be blank");
+            }
+            if (codeExecutor.lacksStorage(codeActorType)) {
+                throw new IllegalArgumentException("E_PERSISTENCE_IO: actor " + codeActorType
+                        + " is durable; start it with AttoDurableKeyedActorsV1, which stores it");
             }
         } else {
             Objects.requireNonNull(behaviorFactory, "behaviorFactory");
@@ -14079,6 +14091,10 @@ public final class ActorRuntime implements AutoCloseable {
                 throw new SecurityException(
                         "source upgrade candidate must be identity-bound to a CodeImage");
             }
+            if (candidate.lacksStorage(codeActorType) && !current.lacksStorage(codeActorType)) {
+                throw new IllegalArgumentException("E_PERSISTENCE_IO: the new version of " + codeActorType
+                        + " is durable, but this actor has no storage");
+            }
             SourceUpgradeIdentity installed = current.upgradeIdentity(codeActorType);
             SourceUpgradeIdentity next = candidate.upgradeIdentity(codeActorType);
             String mismatch = installed.incompatibilityWith(next);
@@ -14306,8 +14322,9 @@ public final class ActorRuntime implements AutoCloseable {
         private boolean readByNext(PendingUpgrade<M> upgrade, MessageEnvelope mail) {
             if (!upgrade.plan.admits_queued.test((M) mail.value())) return false;
             if (upgrade.plan.sourceCandidate == null || upgrade.sameMessages) return true;
-            // Only an enum value says which type its sender meant. For any other, the types decide.
-            return mail.sourceReply() == null && mail.value() instanceof NominalEnumValue
+            // Only a request and an enum value say which type their sender meant. For any other, the types decide.
+            if (mail.sourceReply() != null) return upgrade.plan.sourceCandidate.readsRequest(codeActorType, mail.value());
+            return mail.value() instanceof NominalEnumValue
                     && upgrade.plan.sourceCandidate.messageFor(codeActorType, mail.value()) != null;
         }
 
@@ -14319,19 +14336,21 @@ public final class ActorRuntime implements AutoCloseable {
         private void requireReadable(Object message, SourceReplyReceipt request) {
             PendingUpgrade<M> next = pendingUpgrade != null ? pendingUpgrade : runningUpgrade;
             ActorUpgrade<M> plan = next == null || next.plan.handOff ? null : next.plan;
-            boolean readNow = request != null
-                    || (installedReads == null || installedReads.test((M) message)) && reads(codeExecutor, message);
+            boolean readNow = (installedReads == null || installedReads.test((M) message))
+                    && reads(codeExecutor, message, request);
             boolean sameType = plan == null || plan.sourceCandidate == null || next.sameMessages;
-            if (plan != null && (!plan.admits_queued.test((M) message) || !reads(plan.sourceCandidate, message)
-                    || !sameType && readNow && (request != null || !(message instanceof NominalEnumValue))))
+            if (plan != null && (!plan.admits_queued.test((M) message) || !reads(plan.sourceCandidate, message, request)
+                    || !sameType && readNow && request == null && !(message instanceof NominalEnumValue)))
                 throw new ActorMessageClosedException(ref.id());
             if (readNow) return;
             if (plan == null) throw new ActorMessageClosedException(ref.id());
             throw new ActorMailboxFullException(ref.id(), "reads this message once it has switched to its next code");
         }
 
-        private boolean reads(ActorCodeExecutor code, Object message) {
-            return code == null || !sourceVersions || message == null || code.messageFor(codeActorType, message) != null;
+        private boolean reads(ActorCodeExecutor code, Object message, SourceReplyReceipt request) {
+            if (code == null || !sourceVersions || message == null) return true;
+            return request != null ? code.readsRequest(codeActorType, message)
+                    : code.messageFor(codeActorType, message) != null;
         }
 
         /** The queued mail of generation N ran, and nothing of it is in flight. Guarded by lifecycleLock. */
@@ -16445,6 +16464,18 @@ public final class ActorRuntime implements AutoCloseable {
                     ? (OresScheduler.CleanupAwareTask<T>) bound::resume : bound;
         }
 
+        /**
+         * An upgrade that ran out of time cancels the receives of generation N
+         * (spec ch. 27 rule 12). Such a receive has ended and did not fail: the
+         * actor goes on with generation N+1.
+         */
+        private boolean cancelledByUpgrade(Throwable failure) {
+            synchronized (lifecycleLock) {
+                return pendingUpgrade != null && pendingUpgrade.cancelIssued && !stopped.get()
+                        && OresFuture.unwrap(failure) instanceof java.util.concurrent.CancellationException;
+            }
+        }
+
         private void settleRetainedReceive(long sequence, Throwable failure) {
             RetainedReceive<M> retained;
             synchronized (lifecycleLock) {
@@ -16453,7 +16484,7 @@ public final class ActorRuntime implements AutoCloseable {
                     throw new IllegalStateException("source DATA completion missing retained receive");
                 }
             }
-            if (failure != null) {
+            if (failure != null && !cancelledByUpgrade(failure)) {
                 Throwable terminal = OresFuture.unwrap(failure);
                 if (terminal instanceof java.util.concurrent.CancellationException && endRequested) return;
                 if (terminal instanceof RuntimeException runtime) throw runtime;
