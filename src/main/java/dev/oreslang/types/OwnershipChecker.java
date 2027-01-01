@@ -10479,16 +10479,19 @@ public final class OwnershipChecker {
         definePatternAliases(pattern, lends ? matched : type, source, arm);
         if (!lends) return false;
         VarState owner = source.lentField ? source.borrowSource : ownershipRoot(source);
+        boolean reads = false;
         for (VarState field : arm.locals.values()) {
             if (field.aliasSource == null) continue;
+            reads = true;
             field.lentField = true;
             field.aliasSource = null;
             field.borrowSource = owner;
             field.type = loanType(field.type, false);
             field.kind = ValueKind.IMM_BORROW;
         }
-        lentPlaces.add(new LentPlace(ownershipRoot(source), placePath(subject)));
-        return true;
+        // A scalar or an ActorRef was copied out, so the arm no longer needs the value.
+        if (reads) lentPlaces.add(new LentPlace(ownershipRoot(source), placePath(subject)));
+        return reads;
     }
 
     private void checkGuard(Ast.Expr guard, Scope arm) {

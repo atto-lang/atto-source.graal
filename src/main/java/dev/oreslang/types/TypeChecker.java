@@ -4527,6 +4527,11 @@ public final class TypeChecker {
                 });
     }
 
+    private boolean hasUnknownEnumArgument(Type type) {
+        return type instanceof Named named && nominalEnums != null && nominalEnums.enums().containsKey(named.name())
+                && named.arguments().stream().anyMatch(each -> each == Unknown.INSTANCE || hasUnknownEnumArgument(each));
+    }
+
     /** A value whose enum still lacks a type argument: neither the fields nor the expected type gave it. */
     private void requireKnownEnumArguments(Type type) {
         switch (type) {
@@ -8429,18 +8434,20 @@ public final class TypeChecker {
                                         "ActorRef." + member.member()
                                                 + " expects exactly one mailbox value");
                             }
-                            Type expectedPayload = actorMailboxPayloadType(actorRef);
-                            Type payload = typeOfAgainstExpected(
-                                    call.arguments().getFirst(), expectedPayload, env, generics, self);
+                            Type payload = typeOf(
+                                    call.arguments().getFirst(), env, generics, self);
+                            Type expectedPayload = null;
                             // `send(Poll.Pending)`: what the actor receives says what T is.
-                            if (payload instanceof Named sent && sent.arguments().contains(Unknown.INSTANCE)
-                                    && nominalEnums != null && nominalEnums.enums().containsKey(sent.name())
-                                    && assignable(payload, expectedPayload)) payload = expectedPayload;
+                            if (hasUnknownEnumArgument(payload)) {
+                                expectedPayload = actorMailboxPayloadType(actorRef);
+                                if (assignable(payload, expectedPayload)) payload = expectedPayload;
+                            }
                             validateActorCallableBoundaryType(
                                     payload,
                                     actorClass.actorKind(),
                                     false,
                                     "ActorRef." + member.member() + " mailbox value");
+                            if (expectedPayload == null) expectedPayload = actorMailboxPayloadType(actorRef);
                             requireAssignable(
                                     payload,
                                     expectedPayload,
