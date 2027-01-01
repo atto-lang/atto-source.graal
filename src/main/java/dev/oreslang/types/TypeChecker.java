@@ -6188,6 +6188,9 @@ public final class TypeChecker {
                         requireKnownIdentity(left, binary.operator());
                         requireKnownIdentity(right, binary.operator());
                     }
+                    boolean byValue = binary.operator().equals("eq") || binary.operator().equals("neq");
+                    requireNoFunctionComparison(left, byValue);
+                    requireNoFunctionComparison(right, byValue);
                     requireEqualityComparable(left, right);
                     if (strictAttoEquality && Types.isNumeric(deref(left))
                             && Types.isNumeric(deref(right))) {
@@ -17393,6 +17396,38 @@ public final class TypeChecker {
         if (typesMayOverlap(a, b) || assignable(a, b) || assignable(b, a)) return;
         throw new IllegalArgumentException(
                 "equality operands have disjoint value domains: " + left + " and " + right);
+    }
+
+    /**
+     * Function values have no equality
+     * (atto-spec decisions/2027-01-01-stored-function-values.md). Values that are
+     * compared by their parts may not contain one. {@code ==} on a list compares
+     * only which list it is, {@code eq} also compares the elements.
+     */
+    private void requireNoFunctionComparison(Type type, boolean byValue) {
+        if (comparesFunction(type, byValue)) {
+            throw new IllegalArgumentException("E_FUNCTION_EQUALITY: function values cannot be compared, but found "
+                    + deref(type));
+        }
+    }
+
+    private boolean comparesFunction(Type type, boolean byValue) {
+        Type value = deref(type);
+        if (value instanceof Function || value instanceof Types.DiscardFunction) return true;
+        if (value instanceof Tuple tuple) {
+            return tuple.elements().stream().anyMatch(part -> comparesFunction(part, byValue));
+        }
+        if (value instanceof Record record) {
+            return record.members().values().stream().anyMatch(part -> comparesFunction(part, byValue));
+        }
+        if (value instanceof ListType list) return byValue && comparesFunction(list.element(), true);
+        if (value instanceof Named named) {
+            boolean parts = named.name().equals("Option") || named.name().equals("Result")
+                    || named.name().equals("Sendable")
+                    || byValue && (named.name().equals("Array") || named.name().equals("List"));
+            return parts && named.arguments().stream().anyMatch(part -> comparesFunction(part, byValue));
+        }
+        return false;
     }
 
     /** `==` means identity for a class and value for a scalar, so a bare T decides neither. */
