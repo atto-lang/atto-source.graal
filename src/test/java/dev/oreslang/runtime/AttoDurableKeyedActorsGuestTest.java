@@ -112,6 +112,10 @@ final class AttoDurableKeyedActorsGuestTest {
         @Override public Activation activate(Address a) { return real.activate(a); }
         @Override public boolean enqueue(Address a, Inbound m) { return real.enqueue(a, m); }
         @Override public void hibernate(Address a, long epoch) { real.hibernate(a, epoch); }
+        @Override public ReceiptPass beginReceiptPass(long now, long acceptedUntil) { return real.beginReceiptPass(now, acceptedUntil); }
+        @Override public ReceiptPass forgetReceipts(String t, String w, String r, ReceiptPass pass, int limit) {
+            return real.forgetReceipts(t, w, r, pass, limit);
+        }
         @Override public List<String> savedByOthers(String t, String w, String r, String generation, String after, int limit) {
             return real.savedByOthers(t, w, r, generation, after, limit);
         }
@@ -221,6 +225,39 @@ final class AttoDurableKeyedActorsGuestTest {
         h.awaitOut("x", "m4/0=10");
         var reused = assertThrows(java.util.concurrent.ExecutionException.class, () -> h.tell("x", "m3", 99L));
         assertInstanceOf(IllegalArgumentException.class, reused.getCause());
+    }
+
+    @Test void oldReceiptsAreRemoved() throws Exception {
+        try (Host h = new Host()) { // for 7 days
+            for (int i = 1; i <= 300; i++) h.tell("x", "m" + i, 1L);
+            await(() -> h.out("x").size() == 300);
+            h.tell("y", "m1", 1L);
+            h.awaitOut("y", "m1/0=1");
+            h.store.failAcknowledge = true;
+            h.tell("y", "m2", 2L);
+            h.awaitStopped("y");
+            assertEquals(Status.DUPLICATE, h.tell("x", "m1", 1L));
+        }
+        open.clear();
+        Host h = new Host();
+        h.table.remember(java.time.Duration.ofMillis(1));
+        for (int i = 0; i < 6; i++) {
+            Thread.sleep(5);
+            h.tell("z", "m" + i, 1L);
+        }
+        // Telling y would also deliver the output that waits. So this looks at the file.
+        assertFalse(h.sqlite.enqueue(new DurableActorStore.Address("tenant", "test", "Counter", "y"),
+                new DurableActorStore.Inbound("m2", AttoDurableKeyedActorsV1.encode(2L))), "its output waits");
+        assertEquals(Status.OK, h.tell("y", "m3", 3L));
+        h.awaitOut("y", "m2/0=3", "m3/0=6");
+        for (int i = 6; i < 12; i++) {
+            Thread.sleep(5);
+            h.tell("z", "m" + i, 1L);
+        }
+        assertEquals(Status.OK, h.tell("y", "m2", 2L), "this ID is new again");
+        for (int i : new int[] {1, 256, 257, 300}) assertEquals(Status.OK, h.tell("x", "m" + i, 1L));
+        h.awaitOut("x", "m1/0=301", "m256/0=302", "m257/0=303", "m300/0=304");
+        h.awaitOut("y", "m2/0=3", "m3/0=6", "m2/0=8");
     }
 
     @Test void anActorThatHoldsAReferenceCannotBeStored() throws Exception {
