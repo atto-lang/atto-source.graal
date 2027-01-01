@@ -688,7 +688,7 @@ public final class IncrementalCompiler {
                 continue;
             }
             if (ImportRules.isReexport(imported)) continue; // adds nothing to this file's scope
-            if (imported.wildcard() || (imported.kind() != Ast.ImportKind.CLASS
+            if (imported.wildcard() || (!imported.kind().isClass()
                     && imported.kind() != Ast.ImportKind.ACTOR
                     && imported.kind() != Ast.ImportKind.MODULE)) continue;
             String sourceId = ImportGraph.resolveImportUnitId(

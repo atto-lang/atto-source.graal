@@ -1457,7 +1457,7 @@ public final class TypeChecker {
             String linkedModuleAlias = null;
             boolean importedDirectly = declaration.actorKind() == Ast.ActorKind.NONE
                     && program.imports().stream().anyMatch(use ->
-                            use.kind() == Ast.ImportKind.CLASS && !use.wildcard()
+                            use.kind().isClass() && !use.wildcard()
                                     && use.names().stream().anyMatch(sourceName ->
                                             sourceName.equals(declaration.name())
                                                     && ImportRules.localName(use, sourceName).equals(name)));
@@ -1802,7 +1802,7 @@ public final class TypeChecker {
                 // classes also have a value-side constructor/static namespace,
                 // but actors/interfaces/traits/structs/type aliases do not.
                 if (!ImportRules.isTypeOnlyKind(imported.kind())
-                        || imported.kind() == Ast.ImportKind.CLASS
+                        || imported.kind().isClass()
                         || ImportRules.isJavaPath(imported.path())) {
                     importedValues.add(name);
                 }
@@ -8297,6 +8297,8 @@ public final class TypeChecker {
                                     + member.member() + "'");
                 }
 
+                Ast.CallExpr pushed = pushFieldValues(call, member, receiver, env, generics, self);
+                if (pushed != null) return typeOf(pushed, env, generics, self);
                 Type collectionBuiltin = builtinCollectionMember(receiver, member.member());
                 if (collectionBuiltin != null) {
                     if (Set.of("sort", "sort_desc").contains(member.member())
@@ -9639,7 +9641,7 @@ public final class TypeChecker {
             Ast.ClassDecl made = findClass(created.type().name());
             List<Ast.Expr> spreadOut = made == null ? null : spreadOut(created.arguments(), env, generics, self);
             if (spreadOut != null) {
-                Ast.NewExpr whole = new Ast.NewExpr(created.type(), spreadOut);
+                Ast.NewExpr whole = created.with(spreadOut);
                 extensionCalls.put(created, whole);
                 return typeOf(whole, env, generics, self);
             }
@@ -9647,7 +9649,7 @@ public final class TypeChecker {
                 List<Ast.Expr> complete = completeArguments(created.arguments(),
                         List.of(made.constructor().parameters()), "constructor for " + made.name(), env, generics, self);
                 if (complete != null) {
-                    Ast.NewExpr whole = new Ast.NewExpr(created.type(), complete);
+                    Ast.NewExpr whole = created.with(complete);
                     extensionCalls.put(created, whole);
                     return typeOf(whole, env, generics, self);
                 }
@@ -9699,6 +9701,7 @@ public final class TypeChecker {
                 }
                 return constructed;
             }
+            checkStructConstruction(created, klass);
             rejectUnimportedClassNamespace(klass);
             if (klass.isAbstract()) {
                 throw new IllegalArgumentException("cannot instantiate abstract class '" + klass.name() + "'");
@@ -18029,6 +18032,8 @@ public final class TypeChecker {
             Ast.ClassDecl owner,
             String kind,
             String name) {
+        // The fields of a struct are plain data in the file that declares it.
+        if (kind.equals("field") && isStruct(owner) && !linkedClassAliases.containsKey(owner)) return;
         if (visibility == Ast.Visibility.PRIVATE && currentClassOwner != owner) {
             throw new IllegalArgumentException(
                     (strictAttoEquality ? "E_PRIVATE: " : "")
@@ -18149,6 +18154,8 @@ public final class TypeChecker {
 
     /** Marks a class whose arrays keep one column per field (atto-spec chapter 27). */
     public static final String INVERTED = "$Inverted";
+    /** Marks a struct that is checked and run as a class with only fields. */
+    public static final String STRUCT = "$Struct";
     /** Marks an actor whose state and messages the runtime stores (atto-spec chapter 22). */
     public static final String DURABLE = "$Durable";
     /** On a file's root module: an imported class it uses with InvertedArray. */
@@ -18161,6 +18168,35 @@ public final class TypeChecker {
         return !klass.annotations().isEmpty() && hasClassMarker(klass, INVERTED);
     }
 
+    public static boolean isStruct(Ast.ClassDecl klass) {
+        return !klass.annotations().isEmpty() && hasClassMarker(klass, STRUCT);
+    }
+
+    /** `P{x: 1}` builds a struct and `new C(...)` a class. A literal gives every field once. */
+    private void checkStructConstruction(Ast.NewExpr created, Ast.ClassDecl klass) {
+        if (!isStruct(klass)) {
+            if (!created.struct()) return;
+            throw new IllegalArgumentException("E_STRUCT: " + klass.name() + " is a class; build it with new "
+                    + klass.name() + "(...)");
+        }
+        if (!created.struct()) {
+            throw new IllegalArgumentException("E_STRUCT: " + klass.name() + " is a struct; build it with "
+                    + klass.name() + "{field: value}");
+        }
+        Map<String, Ast.FieldDecl> missing = new LinkedHashMap<>();
+        for (Ast.FieldDecl field : klass.fields()) missing.put(field.name(), field);
+        for (Ast.Expr argument : created.arguments()) {
+            String name = ((Ast.NamedArgExpr) argument).name();
+            Ast.FieldDecl field = missing.remove(name);
+            if (field == null) throw new IllegalArgumentException("E_STRUCT: " + klass.name() + " has no field " + name);
+            requireClassMemberVisible(field.visibility(), klass, "field", name);
+        }
+        if (!missing.isEmpty()) {
+            throw new IllegalArgumentException("E_STRUCT: field " + missing.keySet().iterator().next() + " of "
+                    + klass.name() + " has no value");
+        }
+    }
+
     public static boolean isDurable(Ast.ClassDecl klass) {
         return !klass.annotations().isEmpty() && hasClassMarker(klass, DURABLE);
     }
@@ -18168,6 +18204,33 @@ public final class TypeChecker {
     private boolean isInverted(Type type) {
         return deref(type) instanceof Named named && findClass(named.name()) instanceof Ast.ClassDecl klass
                 && isInverted(klass);
+    }
+
+    /** `rows.push(1, 2)` gives the fields of a new row, when its class has no constructor of its own. */
+    private Ast.CallExpr pushFieldValues(Ast.CallExpr call, Ast.MemberExpr member, Type receiver,
+                                         Env env, Set<String> generics, Type self) {
+        if (!member.member().equals("push") && !member.member().equals("add")
+                || !(receiver instanceof ListType list) || !isInverted(list.element())
+                || DirectNamedCallV1.hasNamed(call.arguments())) return null;
+        Ast.ClassDecl klass = findClass(((Named) deref(list.element())).name());
+        int given = call.arguments().size();
+        if (klass.constructor() != null || given == 1 && (klass.fields().size() != 1
+                || deref(typeOf(call.arguments().getFirst(), env, generics, self)) instanceof Named whole
+                        && findClass(whole.name()) == klass)) return null;
+        if (given != klass.fields().size()) {
+            throw new IllegalArgumentException("E_INVERTED_PUSH: " + member.member() + " expects one " + klass.name()
+                    + " or its " + klass.fields().size() + " field values");
+        }
+        List<Ast.Expr> values = new ArrayList<>();
+        for (Ast.FieldDecl field : klass.fields()) {
+            requireClassMemberVisible(field.visibility(), klass, "field", field.name());
+            values.add(new Ast.NamedArgExpr(field.name(), call.arguments().get(values.size())));
+        }
+        Ast.CallExpr whole = call.rewrite(call.callee(), call.typeArguments(), call.typeArgumentsPresent(),
+                List.of(new Ast.NewExpr(new Ast.TypeRef(klass.name(), List.of(), !klass.genericParameters().isEmpty()),
+                        values, isStruct(klass))));
+        extensionCalls.put(call, whole);
+        return whole;
     }
 
     private void validateInvertedClasses() {

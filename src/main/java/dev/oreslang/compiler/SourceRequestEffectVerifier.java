@@ -202,7 +202,7 @@ final class SourceRequestEffectVerifier {
                     collect(targetUnit, imported, name, kind, arity, true, matches);
             } else if (namespace != null && edge.wildcard() && namespace.equals(edge.namespace())) {
                 collect(targetUnit, Parser.ROOT_MODULE, name, kind, arity, true, matches);
-            } else if (namespace == null && kind == Ast.ClassDecl.class && edge.kind() == Ast.ImportKind.CLASS) {
+            } else if (namespace == null && kind == Ast.ClassDecl.class && edge.kind().isClass()) {
                 for (String imported : edge.names()) if (name.equals(ImportRules.localName(edge, imported)))
                     collect(targetUnit, null, imported, kind, arity, true, matches);
             } else if (namespace != null && namespace.equals(Parser.IMPORTS_NAMESPACE)
