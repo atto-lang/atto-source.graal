@@ -354,13 +354,18 @@ public final class HttpReceiveAotCompiler {
     }
 
     private static String stateInitialization(Ast.ClassDecl actor, boolean serial) {
+        return "CompiledScalarState state = " + allocation(actor, serial) + ";";
+    }
+
+    /** The Java expression that makes the first state of an actor from its literals. */
+    static String allocation(Ast.ClassDecl actor, boolean serial) {
         List<String> entries = new ArrayList<>(), immutable = new ArrayList<>();
         for (Ast.ProtectedStateField field : actor.sealedStateFields()) {
             entries.add("java.util.Map.entry(" + quote(field.name()) + ", " + scalarLiteral(field) + ")");
             if (!field.rebindable()) immutable.add(quote(field.name()));
         }
-        return "CompiledScalarState state = CompiledScalarState.allocate(image, type, java.util.Map.ofEntries("
-                + String.join(", ", entries) + "), java.util.Set.of(" + String.join(", ", immutable) + "), " + serial + ");";
+        return "CompiledScalarState.allocate(image, type, java.util.Map.ofEntries("
+                + String.join(", ", entries) + "), java.util.Set.of(" + String.join(", ", immutable) + "), " + serial + ")";
     }
 
     private boolean preludeError(UnitModule owner) {
