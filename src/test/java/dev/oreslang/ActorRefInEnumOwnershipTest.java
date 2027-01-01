@@ -104,11 +104,11 @@ final class ActorRefInEnumOwnershipTest {
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
         "fnc forge<T>(T x, ActorRef<Desk> to): void { to.send(x); } | mailbox value",
-        "susp fnc forge<T>(T x): void { val d = await spawn Started(x); } | actor init argument",
+        "susp fnc forge<T>(T x): void { val d = await spawn Started(x); } | task-safe data",
         "fnc forge(Mixed x, ActorRef<Desk> to): void { to.send(x); } | mailbox value",
-        "susp fnc forge(Mixed x): void { val d = await spawn Started(x); } | actor init argument",
+        "susp fnc forge(): void { val Mixed x = Mixed.None; val d = await spawn Started(x); } | actor init argument",
         "fnc pass(Link x, ActorRef<Desk> to): int { to.send(x); return look(x); } | ",
-        "susp fnc pass(Link x): int { val d = await spawn Started(x); return look(x); } | ",
+        "susp fnc pass(): int { val Link x = Link.Nobody; val d = await spawn Started(x); return look(x); } | ",
         "fnc pass(Link x, ActorRef<Desk> to): int { to.send(take! x); return look(x); } | E_MOVED"})
     void mailAndInitNeedAProvenEnum(String use, String expected) {
         String source = TYPES + """

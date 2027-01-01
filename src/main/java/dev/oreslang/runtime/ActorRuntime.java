@@ -162,6 +162,23 @@ public final class ActorRuntime implements AutoCloseable {
     }
 
     /**
+     * A dispatcher may keep only a weak reference to the Future it returned, as
+     * {@link OresFuture#fromCallback} does, and the runtime's callers only add a
+     * callback to it. Unless someone holds the Future, a garbage collection before
+     * it settles loses that callback, and the caller waits for good.
+     */
+    private static ControlDispatcher holdingUntilSettled(ControlDispatcher dispatcher) {
+        Set<OresFuture<Void>> unsettled = ConcurrentHashMap.newKeySet();
+        return turn -> {
+            OresFuture<Void> dispatch = dispatcher.execute(turn);
+            if (dispatch == null || dispatch.isDone()) return dispatch;
+            unsettled.add(dispatch);
+            dispatch.whenCompleteRuntime((ignored, failure) -> unsettled.remove(dispatch));
+            return dispatch;
+        };
+    }
+
+    /**
      * Host-injected VM-owned executor for potentially blocking physical child
      * STOP work. Submission must be bounded, prompt, and must not run the task
      * inline or on the zero-thread CONTROL coordinator. Rejection throws.
@@ -1548,7 +1565,7 @@ public final class ActorRuntime implements AutoCloseable {
         this.topologyReceipt = receipt;
         this.virtualActorFences = new VirtualActorRuntimeGenerationFence(dispatcherConfig.maxActors());
         this.turnExecutor = Objects.requireNonNull(turnExecutor);
-        this.controlDispatcher = Objects.requireNonNull(controlDispatcher);
+        this.controlDispatcher = holdingUntilSettled(Objects.requireNonNull(controlDispatcher));
         this.virtualActorTerminalControl = new VirtualActorTerminalControl(
                 dispatcherConfig.maxActors(), this.controlDispatcher, this.virtualActorFences);
         this.physicalStopDispatcher = physicalStopDispatcher;
@@ -13083,27 +13100,28 @@ public final class ActorRuntime implements AutoCloseable {
     }
 
     /**
-     * A stopped actor whose source task was suspended needs more turns to unwind
-     * it. A closed runtime admits none, which would leave the actor unable to
-     * retire. Give unwinding already under way one bounded chance to finish.
+     * Shutdown closes new mail, then drains within a bound. A closed runtime admits
+     * no more turns, so a receive that has answered but still has its last step to
+     * run, or a stopped actor that is still unwinding, could not finish any more.
+     * What does not finish in time is revoked by the close.
      */
-    private void awaitSourceCleanups() {
+    private void awaitSourceWork() {
         if (closed.get() || finalizingActor.get() != null) return;
         final List<ActorCell<?>> snapshot;
         synchronized (runtimeLifecycleLock) {
-            snapshot = List.copyOf(actors.values());
+            snapshot = new ArrayList<>(actors.values());
+            snapshot.addAll(retiringActors);
+        }
+        for (ActorCell<?> cell : snapshot) {
+            synchronized (cell.lifecycleLock) {
+                if (!cell.finalized) cell.sealing = true;
+            }
         }
         long deadline = System.nanoTime() + CLOSE_WAIT_NANOS;
-        for (ActorCell<?> cell : snapshot) {
-            if (!cell.sourceCleanupUnderWay()) continue;
-            long remaining = deadline - System.nanoTime();
-            if (remaining <= 0) return;
-            try {
-                cell.awaitFinalized(remaining);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                return;
-            }
+        try {
+            for (ActorCell<?> cell : snapshot) cell.awaitSourceWork(deadline);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -13112,11 +13130,11 @@ public final class ActorRuntime implements AutoCloseable {
      * child spawns without executing cancellation callbacks or waiting for
      * worker/guest cleanup. Every live ActorCell is pre-sealed before I/O
      * transport wakeup begins. Subsequent close() still owns carrier teardown.
-     * The one wait is {@link #awaitSourceCleanups()}, which is short and bounded.
+     * The one wait is {@link #awaitSourceWork()}, which is short and bounded.
      */
     void sealShutdownAdmission() {
         requireSupervisorContext("seal ActorRuntime admission");
-        awaitSourceCleanups();
+        awaitSourceWork();
         final List<ActorCell<?>> snapshot;
         synchronized (runtimeLifecycleLock) {
             closed.set(true);
@@ -13263,6 +13281,7 @@ public final class ActorRuntime implements AutoCloseable {
             // until their executor finally exits.
             for (ActorCell<?> cell : snapshot) cell.cancelQueuedScheduleOnShutdown();
         }
+        for (ActorCell<?> cell : snapshot) cell.discardSourceTurnsAfterClose();
         // A nested retirement handoff may have been queued before shutdownNow.
         // Claim publication here if no carrier won it; every actor stays rooted.
         for (ActorCell<?> cell : snapshot) cell.completeFinalizationOutsideLock();
@@ -15469,19 +15488,27 @@ public final class ActorRuntime implements AutoCloseable {
             }
         }
 
-        private boolean sourceCleanupUnderWay() {
-            synchronized (lifecycleLock) {
-                return stopped.get() && !finalized && !forceKillFenced && !sourceStopCleanupAborted
-                        && (sourceStopCleanupPending || sourceStopCleanupActive);
-            }
-        }
-
         private boolean retirementFinished() {
             return ref.retirementBarrier.getCount() == 0;
         }
 
         private void awaitFinalized(long remainingNanos) throws InterruptedException {
             ref.retirementBarrier.await(Math.max(0L, remainingNanos), TimeUnit.NANOSECONDS);
+        }
+
+        private void awaitSourceWork(long deadline) throws InterruptedException {
+            synchronized (lifecycleLock) {
+                // An actor that is already stopping still needs turns for its own cleanup.
+                while (!finalized && !forceKillFenced && !sourceStopCleanupAborted && sourceScheduler != null
+                        && (stopped.get() || sourceReceiveSuspended || carrierActive
+                                || !sourceTaskMailbox.isEmpty())) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) return;
+                    // The end of a step does not always notify, so look again soon.
+                    TimeUnit.NANOSECONDS.timedWait(lifecycleLock,
+                            Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(1)));
+                }
+            }
         }
 
         private void cancelQueuedScheduleOnShutdown() {
@@ -15494,6 +15521,25 @@ public final class ActorRuntime implements AutoCloseable {
                 }
             }
             completeFinalizationOutsideLock();
+        }
+
+        /**
+         * No carrier takes a turn after the runtime closed. A source task whose next
+         * step is still queued must hear that, as if the step had been refused:
+         * otherwise this actor waits for a task that waits for a carrier.
+         * Nothing is queued later, because admission checks closed under the same lock.
+         */
+        private void discardSourceTurnsAfterClose() {
+            List<ActorContinuationLedger.Admission> unrun = new ArrayList<>();
+            synchronized (lifecycleLock) {
+                if (!closed.get() || carrierActive || finalized) return;
+                while (sourceTaskMailbox.drainOne(envelope -> {
+                    releaseMailboxSlot(true);
+                    unrun.add((ActorContinuationLedger.Admission) envelope.continuation());
+                })) { }
+            }
+            for (ActorContinuationLedger.Admission turn : unrun) turn.discard();
+            if (!unrun.isEmpty()) sourceTaskCleanupQuiesced();
         }
 
         /** Caller must hold lifecycleLock. Both output reservation and
@@ -15704,6 +15750,9 @@ public final class ActorRuntime implements AutoCloseable {
                         gracefulTeardownRevoked = true;
                     }
                     fail(rejected);
+                    // fail() does nothing if the actor is already ending, and that end
+                    // may have been waiting for this turn only.
+                    sourceTaskCleanupQuiesced();
                     if (!closed.get()) throw rejected;
                 }
             }
@@ -15837,6 +15886,7 @@ public final class ActorRuntime implements AutoCloseable {
                         ref.physicalCarrierExitsPending.decrementAndGet();
                     }
                 }
+                if (closed.get()) discardSourceTurnsAfterClose();
                 completeFinalizationOutsideLock();
                 if (reschedule) schedule(carrierEntered);
             }
