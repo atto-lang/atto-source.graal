@@ -16,6 +16,8 @@ abstract class AttoDelegatingActorExecutorV1 implements ActorRuntime.ActorCodeEx
 
     @Override public boolean servesUnaryHttp(String type) { return delegate.servesUnaryHttp(type); }
 
+    @Override public boolean lacksStorage(String type) { return delegate.lacksStorage(type); }
+
     @Override public ActorRuntime.SourceUpgradeIdentity upgradeIdentity(String type) {
         return delegate.upgradeIdentity(type);
     }

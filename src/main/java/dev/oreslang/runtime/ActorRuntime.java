@@ -4281,6 +4281,9 @@ public final class ActorRuntime implements AutoCloseable {
 
         default boolean servesUnaryHttp(String actorTypeName) { return false; }
 
+        /** Declared durable, and this executor has no storage for it. Such an actor may not run in memory only. */
+        default boolean lacksStorage(String actorTypeName) { return false; }
+
         ActorOwnedGuestState initializeActor(
                 String actorTypeName,
                 ActorContext<Object> context) throws Exception;
@@ -9830,6 +9833,10 @@ public final class ActorRuntime implements AutoCloseable {
                 throw new IllegalArgumentException(
                         "source actor type name cannot be blank");
             }
+            if (codeExecutor.lacksStorage(codeActorType)) {
+                throw new IllegalArgumentException("E_PERSISTENCE_IO: actor " + codeActorType
+                        + " is durable; start it with AttoDurableKeyedActorsV1, which stores it");
+            }
         } else {
             Objects.requireNonNull(behaviorFactory, "behaviorFactory");
         }
@@ -14072,6 +14079,10 @@ public final class ActorRuntime implements AutoCloseable {
             if (candidateImage == null) {
                 throw new SecurityException(
                         "source upgrade candidate must be identity-bound to a CodeImage");
+            }
+            if (candidate.lacksStorage(codeActorType) && !current.lacksStorage(codeActorType)) {
+                throw new IllegalArgumentException("E_PERSISTENCE_IO: the new version of " + codeActorType
+                        + " is durable, but this actor has no storage");
             }
             SourceUpgradeIdentity installed = current.upgradeIdentity(codeActorType);
             SourceUpgradeIdentity next = candidate.upgradeIdentity(codeActorType);

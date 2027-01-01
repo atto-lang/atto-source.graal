@@ -180,6 +180,8 @@ public final class Parser {
     private final AttoCallableVersion attoCallableVersion;
     /** Canonical AttoLang source rules, never guessed from a legacy filename. */
     private final boolean canonicalAttoSource;
+    /** Whether the statements being read end at a "fi" of an enclosing "then" or "do". */
+    private boolean insideKeywordArm;
     private boolean strictStaticTemplateKeys;
     private final List<SyntaxWarning> warnings = new ArrayList<>();
     private static final java.util.Set<String> BUILTIN_OF_TYPES =
@@ -3523,9 +3525,9 @@ public final class Parser {
      * allocation primitive. Actor construction/spawn must still be lowered by
      * the runtime before source programs may instantiate actor classes.
      */
-    private record ActorPrefix(Ast.ActorTransport transport, boolean serial, boolean unary) {
+    private record ActorPrefix(Ast.ActorTransport transport, boolean serial, boolean unary, boolean durable) {
         private static final ActorPrefix DEFAULT =
-                new ActorPrefix(Ast.ActorTransport.GENERIC, false, false);
+                new ActorPrefix(Ast.ActorTransport.GENERIC, false, false, false);
     }
 
     /**
@@ -3536,9 +3538,22 @@ public final class Parser {
     private ActorPrefix parseActorPrefix() {
         boolean serial = false;
         boolean unary = false;
+        boolean durable = false;
         Ast.ActorTransport transport = Ast.ActorTransport.GENERIC;
         boolean recognized = false;
         for (;;) {
+            if (isContextualIdentifier("persistent") || isContextualIdentifier("durable")) {
+                Token modifier = advance();
+                if (durable || isContextualIdentifier("persistent") || isContextualIdentifier("durable"))
+                    throw error(modifier, "E_ACTOR_PERSISTENCE_MODIFIER: an actor has at most one of 'persistent' and 'durable'");
+                if (check(CLASS) || check(INTERFACE) || check(TRAIT) || check(FNC) || check(ENUM))
+                    throw error(modifier, "E_ACTOR_PERSISTENCE_MODIFIER: '" + modifier.lexeme() + "' is only for actors");
+                if (modifier.lexeme().equals("persistent"))
+                    throw error(modifier, "persistent actors, with their own load_state and save_state, are not supported yet;"
+                            + " the runtime stores the state of a 'durable actor'");
+                durable = recognized = true;
+                continue;
+            }
             if (matchContextualIdentifier("serial")) {
                 if (serial) throw error(previous(), "duplicate serial actor modifier");
                 serial = true;
@@ -3569,7 +3584,9 @@ public final class Parser {
             throw error(peek(), "serial/http/tcp/websocket modifiers require an actor declaration");
         if (unary && transport != Ast.ActorTransport.HTTP)
             throw error(peek(), "unary actor modifier requires HTTP transport in this profile");
-        return new ActorPrefix(transport, serial, unary);
+        if (durable && transport != Ast.ActorTransport.GENERIC)
+            throw error(peek(), "a durable actor cannot have a transport: its messages are stored before they run");
+        return new ActorPrefix(transport, serial, unary, durable);
     }
 
     private Ast.Decl parseDefinedActorClass(
@@ -3958,7 +3975,10 @@ public final class Parser {
         if (isAbstract && (prefix.transport() != Ast.ActorTransport.GENERIC || prefix.serial())) {
             throw error(previous(), "abstract actor parents cannot declare transport/concurrency policy");
         }
+        if (isAbstract && prefix.durable()) throw error(previous(), "a durable actor cannot be abstract");
         List<Ast.TypeRef> interfaces = match(IMPLEMENTS, IMPL) ? parseTypeRefList() : List.of();
+        if (prefix.durable() && interfaces.stream().anyMatch(type -> type.name().equals("EventSourced")))
+            throw error(previous(), "an event-sourced actor is compiled on its own, with --event-sourced-actor-v1");
 
         // A definition must not be silently treated as a body-free nominal
         // declaration. Use the explicit, static-only declare actor grammar.
@@ -4079,6 +4099,8 @@ public final class Parser {
                     else throw error(peek(), "sealed actor state requires private 'let' or 'val' fields");
                     Ast.TypeRef type = parseTypeRef();
                     boolean scalar = dev.oreslang.runtime.SealedOwnedState.scalar(type);
+                    if (!scalar && prefix.durable())
+                        throw error(previous(), "E_NON_PERSISTABLE_STATE: the state of a durable actor holds int, bool and String fields");
                     if (!scalar && !dev.oreslang.runtime.SealedOwnedState.slotShape(type))
                         throw error(previous(), "sealed actor state requires scalar int/bool/String fields or checked owned nominal slots");
                     String fieldName = consume(IDENT, "expected sealed actor state field name").lexeme();
@@ -4112,7 +4134,7 @@ public final class Parser {
                 consume(RBRACE, "unterminated sealed actor state container");
                 // Serial slots can instead be initialized by a checked,
                 // unconditional startup transfer before the actor publishes READY.
-                if (sealedStateFields.isEmpty() && !inspectMachines)
+                if (sealedStateFields.isEmpty() && !inspectMachines && !prefix.durable())
                     throw error(previous(), "sealed actor state must contain at least one field");
                 continue;
             }
@@ -4189,6 +4211,8 @@ public final class Parser {
             if (explicitFnc || explicitMethod) {
                 mods = mergeModifiers(mods, parseModifiers());
             }
+            if (prefix.durable() && check(IDENT) && java.util.Set.of("load_state", "save_state").contains(peek().lexeme()))
+                throw error(peek(), "E_DURABLE_HOOK_OVERRIDE: the runtime stores the state of a durable actor; remove " + peek().lexeme());
             validateActorMethodModifiers(mods, isAbstract);
             if (mods.isStatic && explicitMethod) {
                 throw error(previous(), "static actor functions use 'static fnc', not 'static mtd'");
@@ -4339,6 +4363,8 @@ public final class Parser {
         }
         if (declaredSealedState && !fields.isEmpty())
             throw error(previous(), "sealed actor state cannot mix ordinary actor fields");
+        if (prefix.durable() && !declaredSealedState)
+            throw error(previous(), "a durable actor needs a state block: 'state { let int count = 0; }'");
         List<Ast.MethodDecl> ownMethods = List.copyOf(methods);
         List<dev.oreslang.ast.ActorMigration> migrations = new ArrayList<>();
         for (PendingMigration pending : pendingMigrations) {
@@ -4360,7 +4386,9 @@ public final class Parser {
                 name, visibility, isAbstract, actorKind, generics, parents, interfaces, fields, null, methods,
                 new Ast.ActorConcurrency(prefix.transport(), requestConcurrency, messageConcurrency,
                         prefix.serial(), prefix.unary()),
-                sealedStateFields, List.of(), new Ast.ActorMessageContract(receives, emits, sends, initInts), migrations);
+                sealedStateFields, prefix.durable()
+                        ? List.of(new Ast.Annotation(dev.oreslang.types.TypeChecker.DURABLE, List.of())) : List.of(),
+                new Ast.ActorMessageContract(receives, emits, sends, initInts), migrations);
     }
 
     /** A migration block as written. It is checked once the actor's own fields and on_start are known. */
@@ -7158,6 +7186,8 @@ public final class Parser {
         localTypeScopes.push(new java.util.HashSet<>());
         boolean outerCommaBody = commaBodyMode;
         commaBodyMode = false; // braces restore ordinary statement terminators
+        boolean outerArm = insideKeywordArm;
+        insideKeywordArm = false;
         try {
             List<Ast.Stmt> body = new ArrayList<>();
             while (!check(RBRACE) && !check(EOF)) body.add(parseStatement());
@@ -7165,6 +7195,7 @@ public final class Parser {
             return body;
         } finally {
             commaBodyMode = outerCommaBody;
+            insideKeywordArm = outerArm;
             localTypeScopes.pop();
         }
     }
@@ -9666,11 +9697,12 @@ public final class Parser {
         // Canonical braces are self-delimiting. Prefix do-if owns a
         // keyword-delimited statement chain, never a braced spelling.
         if (check(LBRACE)) {
-            if (canonicalAttoSource && explicitImperative) {
+            if (explicitImperative) {
                 throw error(peek(), "prefix 'do if' requires 'then', not a brace");
             }
             branches.add(new Ast.IfBranch(condition, parseConditionalBraceBody()));
-            while (matchConditionalBranch()) {
+            // In "if a then if b { } else c fi" the else belongs to the outer if.
+            while ((!insideKeywordArm || armContinuesWithBrace()) && matchConditionalBranch()) {
                 head = parseConditionHead(false);
                 bindings.add(head.binding());
                 condition = head.predicate();
@@ -9678,8 +9710,11 @@ public final class Parser {
             }
 
             List<Ast.Stmt> elseBody = List.of();
-            if (match(ELSE)) elseBody = parseConditionalBraceBody();
-            if (!canonicalAttoSource) consume(FI, "expected 'fi' to close if");
+            if (check(ELSE) && (!insideKeywordArm || checkNext(LBRACE))) {
+                advance();
+                elseBody = parseConditionalBraceBody();
+            }
+            if (!canonicalAttoSource) skipRedundantFi();
             return lowerConditionBindings(branches, bindings, elseBody);
         }
 
@@ -9711,6 +9746,7 @@ public final class Parser {
         // - 'elseif' aliases canonical 'elif'.
         // - 'else if ... then' is accepted as a single-fi branch alias.
         match(SEMICOLON);
+        boolean suffixDo = check(DO);
         consumeConditionalThen(introducer == IF ? "if" : introducer == IFNOT ? "ifnot" : "unless", explicitImperative);
         List<Ast.Stmt> body = parseUntil(ELSEIF, ELSE, FI);
         branches.add(new Ast.IfBranch(condition, body));
@@ -9728,10 +9764,8 @@ public final class Parser {
         List<Ast.Stmt> elseBody = List.of();
         if (match(ELSE)) {
             // Preserve a nested prefix "do if ... then" after a bare else.
-            if (canonicalAttoSource && !explicitImperative && check(DO)
-                    && previous().line() == peek().line()
-                    && !((checkNext(IF) || checkNext(IFNOT) || checkNext(UNLESS))
-                        && peek().line() == tokens.get(current + 1).line())) advance();
+            if (suffixDo && check(DO) && previous().line() == peek().line()
+                    && !(peek().line() == tokens.get(current + 1).line() && doStartsNextStatement())) advance();
             elseBody = parseUntil(FI);
         }
         consume(FI, "expected 'fi' to close if");
@@ -9765,18 +9799,49 @@ public final class Parser {
         return body;
     }
 
+    /** Braces delimit a branch on their own; they never end in "fi" (atto-spec chapter 27). */
     private List<Ast.Stmt> parseConditionalBraceBody() {
         if (canonicalAttoSource) return parseBlock();
         consume(LBRACE, "expected '{' before conditional branch");
         List<Ast.Stmt> body = parseUntil(RBRACE, FI);
-        if (match(RBRACE) && check(FI)) {
-            Token redundant = previous();
-            warnings.add(new SyntaxWarning(redundant.line(), redundant.column(),
-                    "redundant '}' before 'fi'; fi closes the final conditional branch"));
-        }
-        // The caller consumes the branch separator or the final fi. Retain
-        // the historical '} fi' spelling with a migration diagnostic.
+        consume(RBRACE, "expected '}': a branch that opens with '{' closes with '}', not 'fi'");
         return body;
+    }
+
+    /** Whether the next "elif" or "else if" arm, if there is one, also has a braced body. */
+    private boolean armContinuesWithBrace() {
+        if (!check(ELSEIF) && !check(ELSE)) return false;
+        int depth = 0;
+        for (int i = current + 1; i < tokens.size(); i++) {
+            switch (tokens.get(i).type()) {
+                case LPAREN, LBRACKET -> depth++;
+                case RPAREN, RBRACKET -> depth--;
+                case LBRACE -> { if (depth == 0) return true; }
+                case THEN, DO, FI, SEMICOLON, RBRACE, EOF -> { if (depth <= 0) return false; }
+                default -> { }
+            }
+        }
+        return false;
+    }
+
+    /** Whether the "do" here begins a statement of its own, such as "do if" or "do match". */
+    private boolean doStartsNextStatement() {
+        Token next = tokens.get(current + 1);
+        return switch (next.type()) {
+            case IF, IFNOT, UNLESS -> true;
+            case MATCH, SWITCH, AWAIT, READCH, WRITECH, NB -> !canonicalAttoSource;
+            case IDENT -> !canonicalAttoSource && (next.lexeme().equals("task")
+                    || next.lexeme().equals("sync") || next.lexeme().equals("select"));
+            default -> !canonicalAttoSource && next.lexeme().equals("select");
+        };
+    }
+
+    /** Accepts the old spelling "} fi" with a warning, unless an outer "then" or "do" owns the fi. */
+    private void skipRedundantFi() {
+        if (!check(FI) || (insideKeywordArm && !checkNext(FI))) return;
+        Token redundant = advance();
+        warnings.add(new SyntaxWarning(redundant.line(), redundant.column(),
+                "redundant 'fi' after '}'; braces already end the if"));
     }
 
     private void consumeConditionalThen(String branch, boolean prefixDo) {
@@ -11702,9 +11767,19 @@ public final class Parser {
 
     private List<Ast.Stmt> parseUntil(Token.Type... terminators) {
         List<Ast.Stmt> body = new ArrayList<>();
-        outer: while (!check(EOF)) {
-            for (Token.Type terminator : terminators) if (check(terminator)) break outer;
-            body.add(parseStatement());
+        boolean outerArm = insideKeywordArm;
+        insideKeywordArm = false;
+        for (Token.Type terminator : terminators) {
+            if (terminator == RBRACE) { insideKeywordArm = false; break; }
+            if (terminator == FI) insideKeywordArm = true;
+        }
+        try {
+            outer: while (!check(EOF)) {
+                for (Token.Type terminator : terminators) if (check(terminator)) break outer;
+                body.add(parseStatement());
+            }
+        } finally {
+            insideKeywordArm = outerArm;
         }
         return body;
     }
@@ -12154,8 +12229,9 @@ public final class Parser {
     }
 
     private Ast.Expr parseConditionalValueArm() {
-        if (pureConditionals || (strictStaticTemplateKeys && !check(RETURN) && !check(CARET)))
-            return parsePureValueArm();
+        if (pureConditionals || (!check(RETURN) && !check(CARET)
+                && (strictStaticTemplateKeys || isBindingKind(peek().type()) || check(AT))))
+            return parsePureValueArm(null);
         boolean explicitResult = match(RETURN, CARET);
         if (check(BREAK) || check(CONTINUE) || check(DO) || check(SEMICOLON)
                 || check(VOID) || check(FI) || check(ELSE)) {
@@ -12163,25 +12239,29 @@ public final class Parser {
         }
         Ast.Expr value = parseExpression();
         if (explicitResult) match(SEMICOLON);
+        else if (check(SEMICOLON) || check(COMMA)) return parsePureValueArm(value);
         return value;
     }
 
-    private Ast.Expr parsePureValueArm() {
+    /** Bindings and expressions that end in the value of the arm; {@code first} is already read. */
+    private Ast.Expr parsePureValueArm(Ast.Expr first) {
         List<Ast.Stmt> prefix = new ArrayList<>();
         while (true) {
-            if (isBindingKind(peek().type()) || check(AT)) {
+            if (first == null && (isBindingKind(peek().type()) || check(AT))) {
                 Ast.Stmt local = parseStatement();
-                if (!(local instanceof Ast.BindingStmt b) || b.kind() != Ast.BindingKind.CONST
-                        || b.mutableReferent() || b.initializer() == null) {
+                if (!(local instanceof Ast.BindingStmt b) || b.kind() == Ast.BindingKind.LET
+                        || (b.kind() == Ast.BindingKind.CONST && b.mutableReferent()) || b.initializer() == null) {
                     throw error(previous(), "E_IF_EFFECT: expected immutable initialized binding");
                 }
                 prefix.add(local);
                 continue;
             }
-            if (check(RETURN) || check(CARET) || check(DO) || check(FI) || check(ELSE) || check(ELSEIF)) {
+            if (first == null && (check(RETURN) || check(CARET) || check(DO) || check(FI)
+                    || check(ELSE) || check(ELSEIF))) {
                 throw error(peek(), "E_VALUE_ARM: expected implicit final expression");
             }
-            Ast.Expr value = parseExpression();
+            Ast.Expr value = first == null ? parseExpression() : first;
+            first = null;
             boolean comma = match(COMMA);
             boolean semi = !comma && match(SEMICOLON);
             if (check(ELSEIF) || check(ELSE) || check(FI)) {
@@ -16032,10 +16112,7 @@ public final class Parser {
         do {
             if (check(terminator)) throw error(peek(), "empty call argument");
             if (match(ELLIPSIS)) {
-                if (namedStarted) {
-                    throw error(previous(),
-                            "positional spread arguments cannot follow named arguments");
-                }
+                // A record may follow a label; the type checker refuses a tuple there.
                 args.add(new Ast.SpreadExpr(parseExpression()));
                 continue;
             }

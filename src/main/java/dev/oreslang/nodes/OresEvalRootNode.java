@@ -1057,6 +1057,11 @@ public final class OresEvalRootNode extends RootNode {
 
         // ---- In-place source actor hot upgrade (ActorUpgrade.source_checkpoint) ----
 
+        @Override
+        public boolean lacksStorage(String actorTypeName) {
+            return dev.oreslang.types.TypeChecker.isDurable(requireLocalActorClass(actorTypeName));
+        }
+
         /**
          * Code identity: this linked unit's program. The three compatibility
          * identities hash the same canonical strings as LLVM's
