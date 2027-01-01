@@ -40,7 +40,7 @@ jobs:
           test "$(git hash-object --no-filters contracts/sealed-scalar-lifecycle-traces-v1.json)" = f0af94eb072fa148bbf6db4780f05bd0c567ef5f
           rm -rf target/surefire-reports
           mvn -B -ntp '-Dtest=SharedSealedScalarLifecycleTest,ActorStateLoansTest,SealedActorStateRegionTest,SealedActorStateAdmissionTest' -Dsurefire.failIfNoSpecifiedTests=true test
-          for pair in runtime.SharedSealedScalarLifecycleTest:2 runtime.ActorStateLoansTest:8 runtime.SealedActorStateRegionTest:6 SealedActorStateAdmissionTest:13; do
+          for pair in runtime.SharedSealedScalarLifecycleTest:2 runtime.ActorStateLoansTest:8 runtime.SealedActorStateRegionTest:6 SealedActorStateAdmissionTest:14; do
             suite="${pair%:*}"
             count="${pair#*:}"
             report="target/surefire-reports/TEST-dev.oreslang.$suite.xml"
