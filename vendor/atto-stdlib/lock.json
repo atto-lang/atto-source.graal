@@ -307,8 +307,8 @@
       "output": "library/core/num.atto",
       "source_sha256": "b24ac2dc8edf162176d80ca9fea293afc1c991ef2652bc245c8b96380ee94c7c",
       "extension": "vendor/atto-stdlib/extensions/core/num.atto.inc",
-      "extension_sha256": "2c89f76e7dbd3d8ce9def87ef79641d1b1e5e7295101681f6df0637fb371b447",
-      "output_sha256": "541ec9516a7f84adc1e7638f30f7047fbab3c1d051d0becf36ff52b2b3c9071b"
+      "extension_sha256": "52ee2173832a1cc7bc6114e8530747a14df48038c076a2d0d5df9ec4efd72721",
+      "output_sha256": "a0716e46ac7887a869de159c24860997493ac167b72760607fb4f5b661d5c0aa"
     },
     {
       "source": "stdlib/core/option.atto",
