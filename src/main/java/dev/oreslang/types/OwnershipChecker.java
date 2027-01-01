@@ -2195,7 +2195,9 @@ public final class OwnershipChecker {
     }
 
     /** A literal, None, or a variant built from these: making it runs no code that could stop or look. */
-    private boolean cannotFail(Ast.Expr value) {
+    private boolean cannotFail(Ast.Expr written) {
+        Ast.Expr source = arrowOperand(written);
+        Ast.Expr value = source == null ? written : source;
         return value instanceof Ast.LiteralExpr
                 || value instanceof Ast.NameExpr none && none.name().equals("None")
                 || value instanceof Ast.MemberExpr && nominalEnums.caseOrNull(value) != null

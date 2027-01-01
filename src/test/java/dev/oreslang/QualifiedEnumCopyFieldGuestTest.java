@@ -136,7 +136,7 @@ final class QualifiedEnumCopyFieldGuestTest {
                 """;
         check(take.formatted("1"));
         IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
-                () -> check(take.formatted("keep(take! data).length")));
+                () -> check(take.formatted("keep(take! data).size()")));
         assertTrue(refused.getMessage().contains("match take!"), refused.getMessage());
     }
 
