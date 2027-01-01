@@ -1,5 +1,5 @@
 // An actor prints from its own thread. In a strict isolate that thread belongs to the isolate, not to the host.
-define actor Printer as
+define isolated actor Printer as
   receive(ActorMail<int> mail): void {
     stdio.println(mail.value);
     self.end();

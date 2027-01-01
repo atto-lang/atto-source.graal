@@ -19,6 +19,14 @@ public final class NativeBuildMode {
 
     private NativeBuildMode() { }
 
+    /**
+     * For the loop of a thread that lives as long as the process. An isolate ends before its process does: Native Image then
+     * interrupts all threads of the isolate and waits for them, so a loop that goes on keeps the host waiting forever.
+     */
+    static boolean isolateEnds() {
+        return ISOLATE && Thread.currentThread().isInterrupted();
+    }
+
     private static Kind imageBuildKind() {
         if (!ImageInfo.inImageBuildtimeCode()) return Kind.JVM;
         String selected = System.getProperty("ores.native.build-mode");
