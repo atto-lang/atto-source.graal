@@ -192,6 +192,7 @@ public final class LinkedProgramRunner {
             if (strictStandaloneAtto) collectStrictStandaloneAtto(entry, units);
             else {
                 PackageGraph packages = PackageGraph.load(projectConfig);
+                if (packages != null) packages.warnings().forEach(System.err::println);
                 collectImportClosure(entry, units, projectConfig, packages,
                         packages == null ? null : packages.root(), importResolutions,
                         new SourceAdmissionBudget(), 0);
@@ -469,6 +470,7 @@ public final class LinkedProgramRunner {
             if (strictStandaloneAtto) collectStrictStandaloneAtto(entry, units);
             else {
                 PackageGraph packages = PackageGraph.load(projectConfig);
+                if (packages != null) packages.warnings().forEach(System.err::println);
                 collectImportClosure(entry, units, projectConfig, packages,
                         packages == null ? null : packages.root(), importResolutions,
                         new SourceAdmissionBudget(), 0);
