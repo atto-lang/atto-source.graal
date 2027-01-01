@@ -1843,8 +1843,9 @@ public final class Parser {
         } while (match(COMMA));
         if (grouped) consume(RPAREN, "expected ')' after grouped imports");
         Token from = consume(FROM, "expected 'from' in import");
-        if (!check(STRING)) throw error(from, "E_UNSUPPORTED: this compiler imports extensions and grouped names from files only");
-        String path = advance().lexeme();
+        String library = matchLibraryName();
+        if (library == null && !check(STRING)) throw error(from, "E_UNSUPPORTED: this compiler imports extensions and grouped names from files only");
+        String path = library == null ? advance().lexeme() : libraryPath(library);
         if (path.isBlank()) throw error(previous(), "import path cannot be empty");
         if (path.startsWith(dev.oreslang.imports.ImportRules.JAVA_PREFIX)
                 || path.startsWith(dev.oreslang.imports.ImportRules.PACKAGE_PREFIX)) {
@@ -2041,6 +2042,11 @@ public final class Parser {
         }
 
         consume(FROM, "expected 'from' in import");
+        String library = matchLibraryName();
+        if (library != null) {
+            consume(SEMICOLON, "expected ';' after library import");
+            return new Ast.ImportDecl(kind, names, wildcard, namespace, libraryPath(library));
+        }
         boolean isPackage = check(IDENT) && "pkg".equals(peek().lexeme());
         if (isPackage) advance();
         String path = consume(STRING, "expected quoted import path").lexeme();
@@ -2087,18 +2093,18 @@ public final class Parser {
     }
 
     /**
-     * Parses a compiler-owned source after {@code from}, or returns null and
-     * consumes nothing when the source is a file or a package.
+     * Reads a library name after {@code from}, as in {@code std.fs} or {@code "std.fs"}.
+     * Returns null and consumes nothing when the source is a file or a package.
      */
+    private String matchLibraryName() {
+        if (check(IDENT) && isLibraryLayer(peek().lexeme())) return parseLibraryName();
+        if (check(STRING) && peek().lexeme().matches("(core|alloc|std)\\.[^/]*")) return advance().lexeme();
+        return null;
+    }
+
     private Ast.ImportDecl parseLibraryNamespace(String selected, String alias) {
-        String name;
-        if (check(IDENT) && isLibraryLayer(peek().lexeme())) {
-            name = parseLibraryName();
-        } else if (check(STRING) && peek().lexeme().matches("(core|alloc|std)\\.[^/]*")) {
-            name = advance().lexeme();
-        } else {
-            return null;
-        }
+        String name = matchLibraryName();
+        if (name == null) return null;
         String path = libraryPath(name);
         String unit = path.substring(path.lastIndexOf('/') + 1);
         if (!selected.equals(unit))
