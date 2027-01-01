@@ -55,7 +55,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf target/surefire-reports
-          mvn -B -ntp '-P!native-thread-unix' \
+          mvn -B -ntp \
             '-Dtest=SealedActorStateAdmissionTest,ActorStateLoansTest,SealedActorStateRegionTest' \
             -Dsurefire.failIfNoSpecifiedTests=true test
           test -f target/surefire-reports/TEST-dev.oreslang.SealedActorStateAdmissionTest.xml

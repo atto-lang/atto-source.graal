@@ -30,11 +30,14 @@ mkdir -p "$tmp/classes"
 cc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
   -I "$JAVA_HOME/include" -I "$JAVA_HOME/include/linux" \
   src/main/c/oresarena.c -o "$tmp/liboresarena.so"
-"$JAVA_HOME/bin/javac" -d "$tmp/classes" \
-  src/main/java/dev/oreslang/runtime/ActorNativeArena.java \
-  src/main/java/dev/oreslang/runtime/ActorLinearMemory.java \
-  src/main/java/dev/oreslang/runtime/OresSymbol.java \
-  src/main/java/dev/oreslang/runtime/NativeCarrierExecutor.java \
+# The arena uses other runtime classes, so take what Maven compiled from this
+# commit instead of a list of source files that goes stale. Only class files are
+# copied: the Native Image settings in META-INF belong to the compiler.
+test -f target/classes/dev/oreslang/runtime/ActorNativeArena.class || {
+  echo 'GRAAL_EPSILON_NOT_EXECUTED: run mvn test-compile first' >&2; exit 2;
+}
+cp -R target/classes/dev "$tmp/classes/dev"
+"$JAVA_HOME/bin/javac" -cp "$tmp/classes" -d "$tmp/classes" \
   src/test/java/dev/oreslang/runtime/ActorNativeArenaSoak.java
 "$JAVA_HOME/bin/native-image" --no-fallback --gc=epsilon \
   -H:Name=atto-native-arena-epsilon -cp "$tmp/classes" \
