@@ -857,7 +857,7 @@ public final class TypeChecker {
     private record Attempt(TypeCheckResult result, IdentityHashMap<Ast.Expr, Ast.Expr> extensionCalls) { }
 
     /**
-     * Checks a program and, when it calls extensions or leaves out arguments, replaces
+     * Checks a program and, when it calls extensions, spreads records or leaves out arguments, replaces
      * those calls by complete direct calls and checks the result again. Whatever follows
      * sees neither.
      */
@@ -1548,7 +1548,7 @@ public final class TypeChecker {
     /** Active extensions: receiver, then local method name, to the function that each call becomes. */
     private final Map<String, Map<String, Ast.Expr>> activeExtensions = new HashMap<>();
     private final Map<String, Ast.ModuleDecl> linkedModuleDeclarations = new HashMap<>();
-    /** Calls that a second check sees in another form: extension calls, and calls that leave out arguments. */
+    /** Calls that a second check sees in another form: extension calls, and calls that spread a record or leave out arguments. */
     private final IdentityHashMap<Ast.Expr, Ast.Expr> extensionCalls = new IdentityHashMap<>();
     private final Set<Ast.Param> checkedDefaults = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
     /** Calls that may name an active extension, on receivers whose type was unknown when they were checked. */
@@ -6618,6 +6618,10 @@ public final class TypeChecker {
                     throw new IllegalArgumentException(
                             "cannot spawn abstract actor '" + actorClass.name() + "'");
                 }
+                if (isDurable(actorClass)) {
+                    throw new IllegalArgumentException("E_PERSISTENCE_IO: spawn has no storage for the durable actor '"
+                            + actorClass.name() + "'; the host runs it, one actor per key");
+                }
                 if (actorClass.actorConcurrency().transport() != Ast.ActorTransport.GENERIC) {
                     throw new IllegalArgumentException(
                             "actor '" + actorClass.name() + "' is a "
@@ -6858,6 +6862,13 @@ public final class TypeChecker {
                             "E_TYPE_NOT_VALUE: call argument cannot use type declaration '"
                                     + name.name() + "' as a runtime value");
                 }
+            }
+            List<Ast.Expr> spreadOut = spreadOut(call.arguments(), env, generics, self);
+            if (spreadOut != null) {
+                Ast.CallExpr whole = call.rewrite(
+                        call.callee(), call.typeArguments(), call.typeArgumentsPresent(), spreadOut);
+                extensionCalls.put(call, whole);
+                return typeOf(whole, env, generics, self);
             }
             if (call.callee() instanceof Ast.MemberExpr member) {
                 Ast.CallExpr lowered = qualifiedExtensionCall(call, member, env);
@@ -9788,6 +9799,12 @@ public final class TypeChecker {
                 throw new IllegalArgumentException("canonical Json and JsonValue are opaque; use Json.parse");
             }
             Ast.ClassDecl made = findClass(created.type().name());
+            List<Ast.Expr> spreadOut = made == null ? null : spreadOut(created.arguments(), env, generics, self);
+            if (spreadOut != null) {
+                Ast.NewExpr whole = new Ast.NewExpr(created.type(), spreadOut);
+                extensionCalls.put(created, whole);
+                return typeOf(whole, env, generics, self);
+            }
             if (made != null && made.actorKind() == Ast.ActorKind.NONE && made.constructor() != null) {
                 List<Ast.Expr> complete = completeArguments(created.arguments(),
                         List.of(made.constructor().parameters()), "constructor for " + made.name(), env, generics, self);
@@ -10319,6 +10336,11 @@ public final class TypeChecker {
                     } else if (result == null) {
                         result = actual;
                     } else {
+                        // "low" in one arm and "high" in another give a String.
+                        if (!actual.equals(result)) {
+                            actual = widenLiteralForInference(actual);
+                            result = widenLiteralForInference(result);
+                        }
                         requireReadonlyCapabilityPreserved(actual, result, "value match arm");
                         requireAssignable(actual, result, "value match arm");
                         requireAssignable(result, actual, "value match arm");
@@ -10930,6 +10952,12 @@ public final class TypeChecker {
             return strictNumericName(payload) == null ? null : payload;
         }
         return null;
+    }
+
+    private List<Ast.Expr> spreadOut(List<Ast.Expr> arguments, Env env, Set<String> generics, Type self) {
+        if (arguments.stream().noneMatch(Ast.SpreadExpr.class::isInstance)) return null;
+        return SpreadArgumentsV1.expand(arguments, value -> deref(typeOf(value, env, generics, self)),
+                name -> env.lookup(name) != null);
     }
 
     /** The call with every left-out argument written out, or null when it needs no change. */
@@ -18332,6 +18360,8 @@ public final class TypeChecker {
 
     /** Marks a class whose arrays keep one column per field (atto-spec chapter 27). */
     public static final String INVERTED = "$Inverted";
+    /** Marks an actor whose state and messages the runtime stores (atto-spec chapter 22). */
+    public static final String DURABLE = "$Durable";
     /** On a file's root module: an imported class it uses with InvertedArray. */
     public static final String INVERTED_ELEMENT = "$InvertedElement";
 
@@ -18340,6 +18370,10 @@ public final class TypeChecker {
 
     public static boolean isInverted(Ast.ClassDecl klass) {
         return !klass.annotations().isEmpty() && hasClassMarker(klass, INVERTED);
+    }
+
+    public static boolean isDurable(Ast.ClassDecl klass) {
+        return !klass.annotations().isEmpty() && hasClassMarker(klass, DURABLE);
     }
 
     private boolean isInverted(Type type) {
