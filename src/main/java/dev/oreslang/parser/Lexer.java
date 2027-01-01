@@ -474,6 +474,12 @@ public final class Lexer {
                         || !isIdentPart(source.codePointAt(current + 3))))) {
             advance();
         }
+        // A name after a dot is a member, never a type, and keeps its spelling.
+        if (type == IDENT && (tokens.isEmpty() || tokens.getLast().type() != DOT)) {
+            tokens.add(new Token(IDENT, dev.oreslang.types.PrimitiveSpelling.canonical(text),
+                    line, startColumn, '\0', false, text.length()));
+            return;
+        }
         add(type);
     }
 
