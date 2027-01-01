@@ -13079,7 +13079,8 @@ public final class ActorRuntime implements AutoCloseable {
         if (closed.get()) return;
         final List<ActorCell<?>> snapshot;
         synchronized (runtimeLifecycleLock) {
-            snapshot = List.copyOf(actors.values());
+            snapshot = new ArrayList<>(actors.values());
+            snapshot.addAll(retiringActors);
         }
         for (ActorCell<?> cell : snapshot) {
             synchronized (cell.lifecycleLock) {
@@ -15446,9 +15447,10 @@ public final class ActorRuntime implements AutoCloseable {
 
         private void awaitReceivesInProgress(long deadline) throws InterruptedException {
             synchronized (lifecycleLock) {
-                while (!finalized && !stopped.get()
-                        && (sourceReceiveSuspended || !sourceTaskMailbox.isEmpty()
-                                || sourceScheduler != null && carrierActive)) {
+                // An actor that is already stopping still needs turns for its own cleanup.
+                while (!finalized && !sourceStopCleanupAborted && sourceScheduler != null
+                        && (stopped.get() || sourceReceiveSuspended || carrierActive
+                                || !sourceTaskMailbox.isEmpty())) {
                     long remaining = deadline - System.nanoTime();
                     if (remaining <= 0) return;
                     // The end of a step does not always notify, so look again soon.

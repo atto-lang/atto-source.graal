@@ -54,15 +54,19 @@ final class ActorCloseWithQueuedTurnTest {
         assertFalse(resumed.get(), "no actor code runs after the close");
     }
 
-    /** Close takes no new mail, but a step that is already queued still gets its turn. */
-    @Test @Timeout(20)
-    void closeLetsAQueuedStepFinish() throws Exception {
+    /**
+     * Close takes no new mail, but a step that is already queued still gets its turn.
+     * @param stopped the actor is already stopping, so the step is its task's cleanup
+     */
+    @ParameterizedTest @Timeout(20)
+    @ValueSource(booleans = {false, true})
+    void closeLetsAQueuedStepFinish(boolean stopped) throws Exception {
         var runtime = new ActorRuntime(IsolatePolicy.developer(), new ActorRuntime.DispatcherConfig(1, 1, 64));
         var answer = new OresFuture<Void>();
         var waiting = new CountDownLatch(1);
         var resumed = new AtomicBoolean();
         var actor = runtime.<String>spawnShared(() -> (message, context) -> {
-            runtime.startActorTask(resume -> {
+            runtime.startActorTask((OresScheduler.CleanupAwareTask<Void>) resume -> {
                 if (!resume.initial()) {
                     resumed.set(true);
                     return OresScheduler.done(null);
@@ -83,7 +87,9 @@ final class ActorCloseWithQueuedTurnTest {
         });
         holder.send("hold");
         assertTrue(held.await(5, TimeUnit.SECONDS));
-        answer.completeFromRuntime(null);
+        // The stop gives up waiting, because the cleanup has no carrier yet.
+        if (stopped) assertThrows(IllegalStateException.class, () -> runtime.stop(actor));
+        else answer.completeFromRuntime(null);
 
         // The only carrier comes free once the close has begun to refuse mail.
         var refusal = new AtomicReference<Throwable>();
