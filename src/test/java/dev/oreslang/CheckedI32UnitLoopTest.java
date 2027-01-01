@@ -21,7 +21,7 @@ final class CheckedI32UnitLoopTest {
                 const i32 limit = %d;
                 const i32 fallback = -1;
                 const i32 step = 1;
-                for (let i32 i = %d; i < limit; set i = i + step) {
+                for (let i32 i = %d; i < limit; set i <- i + step) {
                     %s
                 }
                 return fallback;

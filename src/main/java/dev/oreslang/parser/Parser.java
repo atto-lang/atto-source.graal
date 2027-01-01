@@ -9101,6 +9101,11 @@ public final class Parser {
             case Ast.ChannelOpExpr received -> true;
             case Ast.NameExpr name -> name.name().equals("None");
             case Ast.RuntimeCallExpr moved -> moved.operation().equals("take");
+            // A value with branches is new when every branch gives a new value.
+            case Ast.ConditionalExpr chosen -> isFreshUpdateValue(chosen.whenTrue())
+                    && isFreshUpdateValue(chosen.whenFalse());
+            case Ast.MatchExpr matched -> matched.arms().stream().allMatch(arm -> isFreshUpdateValue(arm.value()));
+            case Ast.SelectExpr selected -> selected.armValues().stream().allMatch(Parser::isFreshUpdateValue);
             default -> false;
         };
     }

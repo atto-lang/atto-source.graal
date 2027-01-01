@@ -31,8 +31,8 @@ pub fnc tcp_next_chunk(int remaining, int available_credit, int operation_limit)
   if available_credit <= 0 then return 0; fi
   if tcp_io_request_valid(operation_limit) == false then return 0; fi
   let candidate: int = remaining;
-  if candidate > operation_limit then candidate = operation_limit; fi
-  if candidate > available_credit then candidate = available_credit; fi
+  if candidate > operation_limit then set candidate <- operation_limit; fi
+  if candidate > available_credit then set candidate <- available_credit; fi
   return candidate;
 }
 

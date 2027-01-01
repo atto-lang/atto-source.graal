@@ -2391,6 +2391,51 @@ public final class Ast {
     }
 
     /**
+     * What the type checker proved about the right side of {@code set a <- b}: it is a plain value
+     * (number, bool, string), which the arrow reads and never lends or moves. The ownership checker sees
+     * syntax only, so it cannot tell this for a caught error's message or a conditional with a call in it.
+     * Keyed by the exact node, like {@link CheckedClassView}.
+     */
+    public static final class CheckedArrowValue {
+        private CheckedArrowValue() { }
+
+        private static final java.lang.ref.ReferenceQueue<Expr> CLEARED = new java.lang.ref.ReferenceQueue<>();
+        private static final java.util.Map<Key, Boolean> VALUES = new java.util.HashMap<>();
+
+        private static final class Key extends java.lang.ref.WeakReference<Expr> {
+            private final int hash;
+            private Key(Expr source, java.lang.ref.ReferenceQueue<Expr> queue) {
+                super(source, queue);
+                hash = System.identityHashCode(source);
+            }
+            @Override public int hashCode() { return hash; }
+            @Override public boolean equals(Object other) {
+                if (this == other) return true;
+                if (!(other instanceof Key key)) return false;
+                Expr value = get();
+                return value != null && value == key.get();
+            }
+        }
+
+        /** A node that is checked more than once is a value only if every check says so. */
+        public static synchronized void record(Expr source, boolean value) {
+            expunge();
+            VALUES.merge(new Key(source, CLEARED), value, Boolean::logicalAnd);
+        }
+
+        public static synchronized boolean isValue(Expr source) {
+            expunge();
+            return VALUES.getOrDefault(new Key(source, null), false);
+        }
+
+        private static void expunge() {
+            for (java.lang.ref.Reference<? extends Expr> cleared; (cleared = CLEARED.poll()) != null; ) {
+                VALUES.remove(cleared);
+            }
+        }
+    }
+
+    /**
      * Compiler-verified static ordinary-class domain for a computed-index
      * receiver. The key is the exact receiver AST node admitted by the type
      * checker, so runtime never has to rediscover a class view from syntax or
