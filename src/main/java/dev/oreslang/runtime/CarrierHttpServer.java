@@ -403,7 +403,8 @@ final class CarrierHttpServer {
             if (stopped || closed || closeRequested || surplus || !reusable) { close(); return; }
             expires = System.nanoTime() + timeout;
             decoder = newDecoder();
-            publish(this::read);
+            // The next request is still a network round trip away, so a read now would find nothing.
+            waitFor(SelectionKey.OP_READ, this::read);
         }
 
         OresFuture<Void> flush(byte[] bytes) {

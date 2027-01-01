@@ -639,7 +639,12 @@ public final class OriginClient implements AutoCloseable {
                     if ((offset += amount) == wire[part].length) { part++; offset = 0; }
                 }
                 buffer.flip();
-                if (!buffer.hasRemaining()) { buffer.clear(); return readHead(); }
+                if (!buffer.hasRemaining()) {
+                    // The origin needs at least a round trip, so wait first and do not hold a buffer.
+                    Buffers.give(buffer);
+                    buffer = null;
+                    return await(SelectionKey.OP_READ, deadline, this::readHead);
+                }
                 try { link.channel.write(buffer); }
                 catch (IOException stopped) {
                     // The origin may have answered before it stopped reading.

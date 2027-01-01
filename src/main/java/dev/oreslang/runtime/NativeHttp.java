@@ -1640,10 +1640,26 @@ public final class NativeHttp implements AutoCloseable {
             String requestId,
             boolean attested, boolean unary) { }
 
-    private static String receiptLabel(String value, String label) {
-        if (value == null || !value.matches("[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")) {
-            throw new IllegalArgumentException("invalid HTTP dispatch receipt " + label);
+    private static final Set<String> TRANSPORT_HEADERS = Set.of("content-length", "transfer-encoding",
+            "connection", "trailer", "upgrade", "te", "host", "keep-alive", "proxy-connection",
+            "http2-settings", "proxy-authenticate", "proxy-authorization");
+
+    private static boolean headerText(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < 32 || c == 127 || c > 255) return false;
         }
+        return true;
+    }
+
+    private static String receiptLabel(String value, String label) {
+        boolean valid = value != null && !value.isEmpty() && value.length() <= 128;
+        for (int i = 0; valid && i < value.length(); i++) {
+            char c = value.charAt(i);
+            valid = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+                    || i > 0 && (c == '.' || c == '_' || c == ':' || c == '/' || c == '-');
+        }
+        if (!valid) throw new IllegalArgumentException("invalid HTTP dispatch receipt " + label);
         return value;
     }
 
@@ -2098,12 +2114,9 @@ public final class NativeHttp implements AutoCloseable {
                     throw responseHeaderError("invalid HTTP header");
                 long bytes = (long) name.length() + value.length() + 4;
                 if (bytes > 32768) throw responseHeaderError("response headers exceed configured bounds");
-                if (!name.matches("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
-                        || value.chars().anyMatch(c -> c < 32 || c == 127 || c > 255))
+                if (!Http1Input.token(name) || !headerText(value))
                     throw responseHeaderError("invalid HTTP header");
-                if (Set.of("content-length", "transfer-encoding", "connection", "trailer", "upgrade",
-                        "te", "host", "keep-alive", "proxy-connection", "http2-settings",
-                        "proxy-authenticate", "proxy-authorization").contains(name.toLowerCase(Locale.ROOT)))
+                if (TRANSPORT_HEADERS.contains(name.toLowerCase(Locale.ROOT)))
                     throw responseHeaderError("transport-owned response header");
                 int fields = 1;
                 for (Map.Entry<String, List<String>> existing : state.raw.getResponseHeaders().entrySet()) {
