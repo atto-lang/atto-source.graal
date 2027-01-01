@@ -5989,6 +5989,9 @@ public final class Parser {
                 nonLexical = true;
             } else if (match(TRAP)) {
                 if (trapSeen) throw error(previous(), "duplicate 'trap' modifier");
+                if (previous().lexeme().endsWith("?")) {
+                    throw error(previous(), "'trap!?' is for a call; a function is declared with 'trap!'");
+                }
                 trapSeen = true;
                 trapped = true;
             } else if (match(STATIC)) {
@@ -12940,7 +12943,11 @@ public final class Parser {
             return new Ast.TaskExpr(domain, parseBlock(), false);
         }
 
-        if (match(TRAP)) return new Ast.TrapExpr(parseUnary());
+        if (match(TRAP)) {
+            Ast.TrapOption option = previous().lexeme().endsWith("?")
+                    ? Ast.TrapOption.KEEP : Ast.TrapOption.BY_TYPE;
+            return new Ast.TrapExpr(parseUnary(), option);
+        }
         if (match(RT)) return parseRuntimeExpression();
 
         if (match(NB)) {

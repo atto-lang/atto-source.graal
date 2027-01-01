@@ -3078,8 +3078,20 @@ public final class Ast {
         }
     }
 
+    /** What a trap does with an operand whose static type holds an Option. */
+    public enum TrapOption {
+        /** As the parser leaves it: the checker looks at the type of the operand. */
+        BY_TYPE,
+        /** {@code trap!?}: the Option stays. */
+        KEEP,
+        /** Set by the checker: one Option layer goes away, and None is an Err. */
+        REMOVE
+    }
+
     /** Caller-side capture of ordinary failure as a Result. */
-    public record TrapExpr(Expr expression) implements Expr { }
+    public record TrapExpr(Expr expression, TrapOption option) implements Expr {
+        public TrapExpr(Expr expression) { this(expression, TrapOption.BY_TYPE); }
+    }
 
     public record ChannelOpExpr(
             ChannelOperation operation,
