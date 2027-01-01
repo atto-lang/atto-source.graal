@@ -15628,6 +15628,10 @@ public final class ActorRuntime implements AutoCloseable {
             }
             try {
                 ExecutorService dispatcher = dispatcher();
+                // A full turn gate runs submit later, on whichever carrier gives
+                // up its permit. The home lane may then be busy with another
+                // actor's turn, so only this carrier may keep the turn there.
+                final Thread endingCarrier = endingTurn ? Thread.currentThread() : null;
                 Runnable dispatch = () -> runBatch(dispatchTicket);
                 java.util.function.Consumer<Runnable> submit = runnable -> {
                     if (dispatcher instanceof ActorAffinityDispatcher lanes) {
@@ -15650,7 +15654,7 @@ public final class ActorRuntime implements AutoCloseable {
                             // permit, cancellation and exactly-once claim.
                             runnable.run();
                         };
-                        if (endingTurn) lanes.continueOnLane(dispatchLane, entry);
+                        if (Thread.currentThread() == endingCarrier) lanes.continueOnLane(dispatchLane, entry);
                         else lanes.executeOnLane(dispatchLane, entry);
                     } else {
                         dispatcher.execute(runnable);

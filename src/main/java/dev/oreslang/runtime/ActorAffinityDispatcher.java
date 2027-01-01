@@ -464,8 +464,12 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
             lanes.get(lane).execute(new StealProbe(task, lane));
         } catch (RejectedExecutionException closedLane) {
             probesByLane.set(slot, 0);
+            return true;
         }
-        return true;
+        // Work that reached the lane after the checks above may be ahead of the
+        // probe and block it, so offer the turn to another lane as well. Work
+        // that arrives after the probe finds its turn behind it instead.
+        return queuedByLane.get(slot) == 0 && runningByLane.get(slot) == 0;
     }
 
     /** Waits out the grace on an idle lane, then runs the turn if it is still pending. */
