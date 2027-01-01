@@ -626,6 +626,86 @@ final class AttoDurableKeyedActorsGuestTest {
         }
     }
 
+    /** Chapter 22 of the spec: the declaration says that the runtime stores the actor. */
+    static final String DURABLE = COUNTER.replace("define actor", "define durable actor");
+
+    @Test void aDurableActorIsSaved() throws Exception {
+        run(DURABLE, null, "k", 1, 3, 1, 2);
+        run(DURABLE, null, "k", 3, 6, 3);
+        // The word adds no state, so an actor may gain or lose it between versions.
+        run(COUNTER, null, "k", 4, 10, 4);
+        run(DURABLE.replace("durable actor", "serial durable actor"), null, "k", 5, 15, 5);
+        run(DURABLE.replace("durable actor", "durable serial actor"), null, "k", 6, 21, 6);
+    }
+
+    /** Its messages are stored all the same. .NET stores the same bytes for it. */
+    @Test void aDurableActorMayHaveNoFields() throws Exception {
+        String echo = """
+                define durable actor Counter as
+                  state { }
+
+                  receive(ActorMail<int> mail): void { self.send(mail.value); return; }
+                end
+                pub routine main(): void { return; }
+                """;
+        try (Host h = new Host(echo, 8)) {
+            h.tell("x", "m1", 5L);
+            h.awaitOut("x", "m1/0=5");
+        }
+        open.clear();
+        assertTrue(storedState().endsWith("/1/4154544F4153303100000000"), storedState());
+        try (Host h = new Host(echo, 8)) {
+            h.tell("x", "m1", 5L);
+            h.tell("x", "m2", 6L);
+            h.awaitOut("x", "m2/0=6");
+        }
+        open.clear();
+    }
+
+    @Test void aDurableActorDoesNotRunInMemoryOnly() throws Exception {
+        List<Context> contexts = new ArrayList<>();
+        try {
+            Node durable = link(contexts, "a", DURABLE), plain = link(contexts, "b", COUNTER);
+            for (ActorRuntime.ActorKind kind : List.of(ActorRuntime.ActorKind.SHARED, ActorRuntime.ActorKind.PRIVATE)) {
+                var refused = assertThrows(IllegalArgumentException.class, () -> durable.actors().spawnCodeActor(
+                        kind, IsolatePolicy.developer(), durable.executor(), "Counter"));
+                assertTrue(refused.getMessage().startsWith("E_PERSISTENCE_IO: actor Counter is durable"), refused.getMessage());
+            }
+            var live = plain.actors().spawnCodeActor(
+                    ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), plain.executor(), "Counter");
+            var refused = assertThrows(Exception.class, () -> live.upgrade(ActorUpgrade.source_checkpoint(durable.executor()))
+                    .get(60, TimeUnit.SECONDS));
+            assertTrue(refused.toString().contains("E_PERSISTENCE_IO: the new version of Counter is durable"), refused.toString());
+        } finally {
+            contexts.forEach(Context::close);
+        }
+        String spawns = DURABLE.replace("  return;\n}\n", "  val c = spawn Counter();\n  return;\n}\n");
+        assertNotEquals(DURABLE, spawns);
+        refused(spawns, "E_PERSISTENCE_IO: spawn has no storage for the durable actor 'Counter'");
+    }
+
+    @Test void whatADurableActorMayNotDeclare() {
+        String state = "state { let int count = 0; }";
+        refused(DURABLE.replace("durable actor", "persistent durable actor"), "E_ACTOR_PERSISTENCE_MODIFIER");
+        refused(DURABLE.replace("durable actor", "durable persistent actor"), "E_ACTOR_PERSISTENCE_MODIFIER");
+        refused(DURABLE.replace("durable actor", "durable durable actor"), "E_ACTOR_PERSISTENCE_MODIFIER");
+        refused(DURABLE.replace("durable actor", "persistent actor"), "persistent actors");
+        refused("define durable class Cart as\nend\n", "E_ACTOR_PERSISTENCE_MODIFIER");
+        refused(DURABLE.replace("durable actor", "durable http actor"), "a durable actor cannot have a transport");
+        refused(DURABLE.replace(state, ""), "a durable actor needs a state block");
+        refused(DURABLE.replace(state, state + "\n" + state), "duplicate sealed actor state container");
+        refused(DURABLE.replace(state, "state { let int count = 0; let Option<Counter> other = None; }"), "E_NON_PERSISTABLE_STATE");
+        for (String hook : List.of("load_state", "save_state"))
+            refused(DURABLE.replace(state, state + "\n  susp fnc " + hook + "(int snapshot): int { return snapshot; }"),
+                    "E_DURABLE_HOOK_OVERRIDE");
+    }
+
+    private static void refused(String source, String reason) {
+        var problem = assertThrows(IllegalArgumentException.class, () -> dev.oreslang.types.TypeChecker.check(
+                dev.oreslang.parser.Parser.parse(source)));
+        assertTrue(problem.getMessage().contains(reason), problem.getMessage());
+    }
+
     private void sql(String statement) throws Exception {
         try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + folder.resolve("actors.db"))) {
             assertTrue(db.createStatement().executeUpdate(statement) > 0);
