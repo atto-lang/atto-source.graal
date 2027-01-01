@@ -260,6 +260,42 @@ with. So build the promoted version into the next program, or pass it as `newer`
 it has a `downgrade to` block. Otherwise the actors that it saved stop, with their
 data unchanged.
 
+## Several processes
+
+Several processes on one machine can run one actor type on one file, and share its
+shards. They may be Java and .NET processes, since the tables and rules are the same:
+
+```java
+var table = new AttoDurableKeyedActorsV1(store, ...).share("web-1", Duration.ofSeconds(10));
+// again and again, for instance every 10 ms from the host's own timer:
+table.shareShards();
+```
+
+- **Who runs a shard.** Each process gets the same number of shards, or one more. When one
+  joins, the others give it some of theirs, each after its running messages. All processes
+  need the same number of shards; `shareShards` refuses another one.
+- **Messages.** Any process may accept a message for any key. The process that has the
+  key's shard finds it in the file at its next `shareShards`.
+- **A process that dies.** It counts as dead when it has not called `shareShards` for the
+  time of its lease. Then the others take its shards and run the messages that wait there.
+  A process that closes its table gives its shards back at once.
+- **A process that was only slow** may still believe that it has a shard. That does no
+  harm: a key is activated only if the process has the shard, in the same transaction, and
+  activating raises the key's epoch, without which nothing is saved. An output can be
+  delivered by both, with the same ID.
+- **A key that stopped** is stopped only in the process where it did. When its shard moves,
+  the next process tries it again.
+- **Code.** Each process has its own nodes and its own deploys. A process with an older
+  version cannot continue keys that a newer one saved, unless it was given the newer one.
+  They stop there.
+
+SQLite lets one process write at a time. A process that stands still in the middle of a
+write, for instance in a debugger, blocks all others until it goes on or ends. After 30
+seconds their calls fail, and the keys that they were saving stop.
+
+The tables are `durable_processes` and `durable_shards`. A table without `share` does not
+look at them, so do not use both kinds on one file at the same time.
+
 ## Storage
 
 `SqliteDurableActorStore` keeps everything in one file, in WAL mode with
