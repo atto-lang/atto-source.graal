@@ -2390,6 +2390,12 @@ public final class Ast {
         }
     }
 
+    /** The value after {@code <-} where only its value matters; any other expression is returned as it is. */
+    public static Expr arrowSource(Expr value) {
+        return value instanceof RuntimeCallExpr arrow && arrow.operation().equals("$binding_transfer")
+                && arrow.arguments().size() == 1 ? arrow.arguments().getFirst() : value;
+    }
+
     /**
      * What the type checker proved about the right side of {@code set a <- b}: it is a plain value
      * (number, bool, string), which the arrow reads and never lends or moves. The ownership checker sees
