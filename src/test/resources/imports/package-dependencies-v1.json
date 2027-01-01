@@ -2026,6 +2026,75 @@
       ]
     },
     {
+      "id": "cycle-not-listed",
+      "packages": {
+        "app": {
+          "name": "@acme.bar.app",
+          "version": "1.0.0",
+          "dependencies": {
+            "@acme.bar.baz": {
+              "path": "../baz"
+            }
+          },
+          "namespaces": {
+            "http": "src/http.atto"
+          }
+        },
+        "baz": {
+          "name": "@acme.bar.baz",
+          "version": "1.0.0",
+          "dependencies": {
+            "@acme.net.http": {
+              "path": "../net"
+            },
+            "@acme.net.url": {
+              "path": "../url"
+            }
+          },
+          "namespaces": {
+            "http": "src/http.atto"
+          }
+        },
+        "net": {
+          "name": "@acme.net.http",
+          "version": "1.4.2",
+          "dependencies": {
+            "@acme.bar.baz": {
+              "path": "../baz"
+            }
+          },
+          "namespaces": {
+            "http": "src/http.atto"
+          }
+        },
+        "url": {
+          "name": "@acme.net.url",
+          "version": "1.0.0",
+          "dependencies": {
+            "@acme.net.http": {
+              "path": "../net"
+            }
+          },
+          "namespaces": {
+            "http": "src/http.atto"
+          }
+        }
+      },
+      "graph": [
+        "@acme.net.http",
+        "@acme.net.url",
+        "@acme.bar.baz",
+        "@acme.bar.app"
+      ],
+      "cycles": [
+        [
+          "@acme.bar.baz",
+          "@acme.net.http",
+          "@acme.bar.baz"
+        ]
+      ]
+    },
+    {
       "id": "cycle-locked",
       "packages": {
         "app": {

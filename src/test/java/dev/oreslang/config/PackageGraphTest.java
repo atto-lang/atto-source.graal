@@ -40,7 +40,7 @@ final class PackageGraphTest {
             "name-upper-case", "name-two-parts", "path-absolute", "path-backslash",
             "path-variable", "path-letter-case", "path-missing", "path-missing-unused",
             "wrong-name", "wrong-version", "self", "cycle",
-            "cycle-through-root", "cycles-that-share-a-package", "cycle-locked",
+            "cycle-through-root", "cycles-that-share-a-package", "cycle-not-listed", "cycle-locked",
             "two-folders", "path-and-version", "two-versions", "lock-missing",
             "lock-other-root", "lock-entry-missing", "lock-other-version", "lock-unused-entry",
             "lock-registry-not-vendored", "lock-deps-differ", "lock-vendor-leaves-root", "locked-package-with-path",

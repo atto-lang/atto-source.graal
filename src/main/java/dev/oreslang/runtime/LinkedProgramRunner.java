@@ -161,8 +161,16 @@ public final class LinkedProgramRunner {
     public static IncrementalCompiler.BuildResult validate(
             Path entryFile, Map<String, String> environment, IsolatePolicy policy,
             PermissionCheckMode permissionCheckMode, boolean strictStandaloneAtto) throws IOException {
+        return validate(entryFile, environment, policy, permissionCheckMode, strictStandaloneAtto, null);
+    }
+
+    /** Warnings go to {@code err}, or to the host process's error stream when it is null. */
+    public static IncrementalCompiler.BuildResult validate(
+            Path entryFile, Map<String, String> environment, IsolatePolicy policy,
+            PermissionCheckMode permissionCheckMode, boolean strictStandaloneAtto,
+            OutputStream err) throws IOException {
         return validateGraph(entryFile, environment, policy, permissionCheckMode,
-                strictStandaloneAtto, false).build();
+                strictStandaloneAtto, false, err).build();
     }
 
     /** The checked source graph and exact package edges used by offline emitters. */
@@ -171,13 +179,19 @@ public final class LinkedProgramRunner {
 
     public static StaticSourceGraph validateStaticSourceGraph(Path entryFile,
                                                               Map<String, String> environment) throws IOException {
-        return validateGraph(entryFile, environment, null, PermissionCheckMode.COMPILE, false, true);
+        return validateStaticSourceGraph(entryFile, environment, null);
+    }
+
+    /** Warnings go to {@code err}, or to the host process's error stream when it is null. */
+    public static StaticSourceGraph validateStaticSourceGraph(
+            Path entryFile, Map<String, String> environment, OutputStream err) throws IOException {
+        return validateGraph(entryFile, environment, null, PermissionCheckMode.COMPILE, false, true, err);
     }
 
     private static StaticSourceGraph validateGraph(
             Path entryFile, Map<String, String> environment, IsolatePolicy policy,
             PermissionCheckMode permissionCheckMode, boolean strictStandaloneAtto,
-            boolean staticSourceOnly) throws IOException {
+            boolean staticSourceOnly, OutputStream err) throws IOException {
         Path entry = entryFile.toAbsolutePath().normalize();
         if (!Files.isRegularFile(entry)) throw new IllegalArgumentException("not a file: " + entry);
 
@@ -194,7 +208,7 @@ public final class LinkedProgramRunner {
             if (strictStandaloneAtto) collectStrictStandaloneAtto(entry, units);
             else {
                 PackageGraph packages = PackageGraph.load(projectConfig);
-                if (packages != null) packages.warnings().forEach(System.err::println);
+                printWarnings(packages, err);
                 collectImportClosure(entry, units, projectConfig, packages,
                         packages == null ? null : packages.root(), importResolutions,
                         new SourceAdmissionBudget(), 0);
@@ -472,12 +486,7 @@ public final class LinkedProgramRunner {
             if (strictStandaloneAtto) collectStrictStandaloneAtto(entry, units);
             else {
                 PackageGraph packages = PackageGraph.load(projectConfig);
-                if (packages != null) {
-                    // The embedder's error stream, never the host process's when one was given.
-                    PrintStream warnings = err == null ? System.err
-                            : new PrintStream(forwardingStream(err), true, StandardCharsets.UTF_8);
-                    packages.warnings().forEach(warnings::println);
-                }
+                printWarnings(packages, err);
                 collectImportClosure(entry, units, projectConfig, packages,
                         packages == null ? null : packages.root(), importResolutions,
                         new SourceAdmissionBudget(), 0);
@@ -662,6 +671,14 @@ public final class LinkedProgramRunner {
      * standard streams. Always present host-selected output as an explicit,
      * non-closing redirection while preserving the caller-owned destination.
      */
+    /** The embedder's error stream, and the host process's only when none was given. */
+    private static void printWarnings(PackageGraph packages, OutputStream err) {
+        if (packages == null) return;
+        PrintStream warnings = err == null ? System.err
+                : new PrintStream(forwardingStream(err), true, StandardCharsets.UTF_8);
+        packages.warnings().forEach(warnings::println);
+    }
+
     private static OutputStream forwardingStream(OutputStream target) {
         return new OutputStream() {
             @Override public void write(int value) throws IOException {

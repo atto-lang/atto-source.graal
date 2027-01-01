@@ -5,6 +5,7 @@ import dev.oreslang.parser.Parser;
 import dev.oreslang.runtime.ExecutionProfile;
 import dev.oreslang.runtime.IsolatePolicy;
 import dev.oreslang.runtime.LinkedProgramRunner;
+import dev.oreslang.runtime.PermissionCheckMode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -133,12 +134,15 @@ final class PackageImportTest {
         put("app/src/main.atto", "import default as baz from pkg '@acme.bar.baz';\n" + print("baz.answer()"));
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         ByteArrayOutputStream err = new ByteArrayOutputStream();
+        ByteArrayOutputStream checked = new ByteArrayOutputStream();
         ByteArrayOutputStream host = new ByteArrayOutputStream();
         PrintStream before = System.err;
         System.setErr(new PrintStream(host, true, StandardCharsets.UTF_8));
         try {
             LinkedProgramRunner.run(temp.resolve("app/src/main.atto"), IsolatePolicy.developer(),
                     ExecutionProfile.serverJit(), Set.of(), Map.of(), out, err);
+            LinkedProgramRunner.validate(temp.resolve("app/src/main.atto"), Map.of(), null,
+                    PermissionCheckMode.COMPILE, false, checked);
         } finally {
             System.setErr(before);
         }
@@ -146,6 +150,7 @@ final class PackageImportTest {
         String warned = err.toString(StandardCharsets.UTF_8);
         assertTrue(warned.contains("W_PACKAGE_CYCLE"), warned);
         assertTrue(warned.contains("@acme.bar.baz -> @acme.net.http -> @acme.bar.baz"), warned);
+        assertTrue(checked.toString(StandardCharsets.UTF_8).contains("W_PACKAGE_CYCLE"));
         assertFalse(host.toString(StandardCharsets.UTF_8).contains("W_PACKAGE_CYCLE"));
     }
 
