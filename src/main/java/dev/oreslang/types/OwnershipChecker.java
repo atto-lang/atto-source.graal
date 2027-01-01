@@ -2900,7 +2900,8 @@ public final class OwnershipChecker {
                     nextArm = joinGuardFalsePathMoves(nextArm, afterGuard);
                 }
             }
-            exits.add(nextArm); // no arm may match
+            if (!alwaysMatches(matched.arms().stream().filter(arm -> arm.guard() == null).map(Ast.MatchArm::pattern).toList()))
+                exits.add(nextArm); // no arm may match
             mergeBranchState(base, exits);
             return;
         }
@@ -4614,7 +4615,8 @@ public final class OwnershipChecker {
                     nextArm = joinGuardFalsePathMoves(nextArm, afterGuard);
                 }
             }
-            exits.add(nextArm); // no arm may match
+            if (!alwaysMatches(match.arms().stream().filter(arm -> arm.guard() == null).map(Ast.MatchValueArm::pattern).toList()))
+                exits.add(nextArm); // no arm may match
             mergeBranchState(base, exits);
             return result;
         }
@@ -11703,6 +11705,19 @@ public final class OwnershipChecker {
         for (VarState state : onlyWhenLeaving) {
             if (!movedHere.contains(state)) state.moved = false;
         }
+    }
+
+    /** Whether one of these patterns accepts every value. This check also runs without the type checker, so it reads only the patterns. */
+    private static boolean alwaysMatches(List<Ast.Pattern> patterns) {
+        Set<Object> accepted = new HashSet<>();
+        for (Ast.Pattern pattern : patterns) {
+            if (pattern instanceof Ast.WildcardPattern || pattern instanceof Ast.BindingPattern) return true;
+            if (pattern instanceof Ast.LiteralPattern literal) accepted.add(literal.value());
+            else if (pattern instanceof Ast.ConstructorPattern sum && (sum.arguments().isEmpty() || alwaysMatches(sum.arguments())))
+                accepted.add(sum.constructor());
+        }
+        return accepted.containsAll(Set.of(true, false)) || accepted.containsAll(Set.of("Some", "None"))
+                || accepted.containsAll(Set.of("Ok", "Err"));
     }
 
     /**
