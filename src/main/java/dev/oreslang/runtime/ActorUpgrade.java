@@ -106,27 +106,27 @@ public final class ActorUpgrade<M> {
     final Migrate<M> migrate;
     /** Source actors only: generation N+1's executor, restored from a checkpoint. */
     final ActorRuntime.ActorCodeExecutor sourceCandidate;
-    final Predicate<? super M> admitsQueued;
+    final Predicate<? super M> admits_queued;
     final Consumer<ActorRuntime.ActorInboxMail<M>> on_rejected;
-    final Duration drainDeadline;
+    final Duration drain_deadline;
     final DeadlinePolicy deadlinePolicy;
     /** The actor moves elsewhere: all its queued mail goes to {@link #on_rejected}, in order. */
     final boolean handOff;
 
     private ActorUpgrade(Rebind<M> rebind, Migrate<M> migrate,
                          ActorRuntime.ActorCodeExecutor sourceCandidate,
-                         Predicate<? super M> admitsQueued,
-                         Consumer<ActorRuntime.ActorInboxMail<M>> on_rejected, Duration drainDeadline,
+                         Predicate<? super M> admits_queued,
+                         Consumer<ActorRuntime.ActorInboxMail<M>> on_rejected, Duration drain_deadline,
                          DeadlinePolicy deadlinePolicy, boolean handOff) {
         this.handOff = handOff;
         this.deadlinePolicy = Objects.requireNonNull(deadlinePolicy, "deadlinePolicy");
         this.rebind = rebind;
         this.migrate = migrate;
         this.sourceCandidate = sourceCandidate;
-        this.admitsQueued = Objects.requireNonNull(admitsQueued, "admitsQueued");
+        this.admits_queued = Objects.requireNonNull(admits_queued, "admits_queued");
         this.on_rejected = Objects.requireNonNull(on_rejected, "on_rejected");
-        this.drainDeadline = Objects.requireNonNull(drainDeadline, "drainDeadline");
-        if (drainDeadline.isNegative() || drainDeadline.isZero()) {
+        this.drain_deadline = Objects.requireNonNull(drain_deadline, "drain_deadline");
+        if (drain_deadline.isNegative() || drain_deadline.isZero()) {
             throw new IllegalArgumentException("drain deadline must be positive");
         }
     }
@@ -153,7 +153,7 @@ public final class ActorUpgrade<M> {
      * message type that can be compared. A mismatch is refused before the freeze, and
      * any snapshot/restore failure rolls back with generation N untouched.</p>
      */
-    public static ActorUpgrade<Object> sourceCheckpoint(ActorRuntime.ActorCodeExecutor candidate) {
+    public static ActorUpgrade<Object> source_checkpoint(ActorRuntime.ActorCodeExecutor candidate) {
         Objects.requireNonNull(candidate, "candidate");
         Objects.requireNonNull(candidate.codeImage(), "candidate code image");
         return new ActorUpgrade<>(null, null, candidate,
@@ -165,26 +165,26 @@ public final class ActorUpgrade<M> {
      * the switch. Called often and under the actor's lock, so it must only look
      * at the message. A source actor's message type already decides this.
      */
-    public ActorUpgrade<M> admitsQueued(Predicate<? super M> admits) {
-        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, admits, on_rejected, drainDeadline, deadlinePolicy, handOff);
+    public ActorUpgrade<M> admits_queued(Predicate<? super M> admits) {
+        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, admits, on_rejected, drain_deadline, deadlinePolicy, handOff);
     }
 
     /** All queued mail goes to {@code sink}, in order, and the candidate runs none of it. */
     ActorUpgrade<M> handOffQueued(Consumer<ActorRuntime.ActorInboxMail<M>> sink) {
-        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, mail -> false, sink, drainDeadline, deadlinePolicy, true);
+        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, mail -> false, sink, drain_deadline, deadlinePolicy, true);
     }
 
     /** Receives each rejected queued message, with its sender, on the actor's turn. */
     public ActorUpgrade<M> on_rejected(Consumer<ActorRuntime.ActorInboxMail<M>> sink) {
-        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, admitsQueued, sink, drainDeadline, deadlinePolicy, handOff);
+        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, admits_queued, sink, drain_deadline, deadlinePolicy, handOff);
     }
 
-    public ActorUpgrade<M> drainDeadline(Duration deadline) {
-        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, admitsQueued, on_rejected, deadline, deadlinePolicy, handOff);
+    public ActorUpgrade<M> drain_deadline(Duration deadline) {
+        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, admits_queued, on_rejected, deadline, deadlinePolicy, handOff);
     }
 
-    public ActorUpgrade<M> onDrainDeadline(DeadlinePolicy policy) {
-        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, admitsQueued, on_rejected, drainDeadline, policy, handOff);
+    public ActorUpgrade<M> on_drain_deadline(DeadlinePolicy policy) {
+        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, admits_queued, on_rejected, drain_deadline, policy, handOff);
     }
 
     /**

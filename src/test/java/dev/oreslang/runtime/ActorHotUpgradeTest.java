@@ -270,7 +270,7 @@ final class ActorHotUpgradeTest {
             ref.send("hold");
             await(() -> held.get() != null, "parked");
             OresFuture<ActorUpgrade.Result> upgrade = ref.upgrade(
-                    toV2(seen).drainDeadline(Duration.ofMillis(100)));
+                    toV2(seen).drain_deadline(Duration.ofMillis(100)));
             ref.send("queued");
             ActorUpgrade.Result result = upgrade.get(5, TimeUnit.SECONDS);
             assertEquals(Outcome.ROLLED_BACK_DRAIN_TIMEOUT, result.outcome());
@@ -301,7 +301,7 @@ final class ActorHotUpgradeTest {
             await(() -> held.get() != null, "parked");
             for (String message : List.of("legacy:1", "keep:1", "legacy:2", "keep:2")) ref.send(message);
             OresFuture<ActorUpgrade.Result> upgrade = ref.upgrade(toV2(seen)
-                    .admitsQueued(message -> !message.startsWith("legacy:"))
+                    .admits_queued(message -> !message.startsWith("legacy:"))
                     .on_rejected(mail -> rejected.add(mail.value())));
             assertThrows(ActorRuntime.ActorMessageClosedException.class, () -> ref.send("legacy:3"));
             queued.countDown();
@@ -336,10 +336,10 @@ final class ActorHotUpgradeTest {
             await(() -> seen.size() == 1, "a running turn");
             for (String message : List.of("legacy:1", "keep:1", "legacy:2", "keep:2")) ref.send(message);
             OresFuture<ActorUpgrade.Result> upgrade = ref.upgrade(toV2(seen)
-                    .admitsQueued(message -> !message.startsWith("legacy:"))
+                    .admits_queued(message -> !message.startsWith("legacy:"))
                     .on_rejected(mail -> lost.add(mail.value()))
-                    .drainDeadline(Duration.ofSeconds(1))
-                    .onDrainDeadline(ActorUpgrade.DeadlinePolicy.CANCEL));
+                    .drain_deadline(Duration.ofSeconds(1))
+                    .on_drain_deadline(ActorUpgrade.DeadlinePolicy.CANCEL));
             Thread.sleep(1300); // past the first deadline, and before the second
             late.countDown();
             assertEquals(new ActorUpgrade.Result(Outcome.COMMITTED, 2, 2, false, ""), upgrade.get(5, TimeUnit.SECONDS));
@@ -655,8 +655,8 @@ final class ActorHotUpgradeTest {
             await(() -> held.get() != null, "parked");
             ActorUpgrade.Result result = ref.upgrade(ActorUpgrade.<String>sameSchema(
                             (previous, context) -> (message, turn) -> seen.add(new Seen("v2", message, null, 0)))
-                    .drainDeadline(Duration.ofMillis(100))
-                    .onDrainDeadline(ActorUpgrade.DeadlinePolicy.CANCEL)).get(5, TimeUnit.SECONDS);
+                    .drain_deadline(Duration.ofMillis(100))
+                    .on_drain_deadline(ActorUpgrade.DeadlinePolicy.CANCEL)).get(5, TimeUnit.SECONDS);
             assertEquals(Outcome.COMMITTED, result.outcome(), "cancelling N's work lets the switch proceed");
             assertTrue(held.get().isCancelled(), "generation N's owned Future was cancelled");
             ref.send("next");
@@ -687,7 +687,7 @@ final class ActorHotUpgradeTest {
             asTurnEnds.set(() -> {
                 Thread host = new Thread(() -> {
                     try {
-                        requested.complete(ref.upgrade(toV2(seen).drainDeadline(Duration.ofSeconds(3))));
+                        requested.complete(ref.upgrade(toV2(seen).drain_deadline(Duration.ofSeconds(3))));
                     } catch (Throwable failure) {
                         requested.completeExceptionally(failure);
                     }
@@ -718,7 +718,7 @@ final class ActorHotUpgradeTest {
             var ref = runtime.<String>spawnSharedTrusted(context -> new V1(seen, held));
             ref.send("hold");
             await(() -> held.get() != null, "parked");
-            OresFuture<ActorUpgrade.Result> upgrade = ref.upgrade(toV2(seen).drainDeadline(Duration.ofSeconds(20)));
+            OresFuture<ActorUpgrade.Result> upgrade = ref.upgrade(toV2(seen).drain_deadline(Duration.ofSeconds(20)));
             ref.send("queued");
             long before = turnCount.get();
             Thread.sleep(200);

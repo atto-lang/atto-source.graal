@@ -533,7 +533,7 @@ public final class OresContext implements AutoCloseable {
     /**
      * Host/supervisor seam for in-place source actor upgrade: the linked
      * code unit's actor executor, bound to this context's ActorRuntime. Pass
-     * it to {@code ActorUpgrade.sourceCheckpoint} to move an actor spawned
+     * it to {@code ActorUpgrade.source_checkpoint} to move an actor spawned
      * from another unit of this context onto this unit's code.
      */
     public synchronized ActorRuntime.ActorCodeExecutor sourceActorExecutor(String codeUnitId) {

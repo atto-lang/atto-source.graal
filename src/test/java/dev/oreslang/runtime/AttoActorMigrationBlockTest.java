@@ -43,7 +43,7 @@ final class AttoActorMigrationBlockTest {
 
     private static ActorUpgrade.Outcome upgrade(ActorRuntime.ActorRef<Object> ref,
                                                 ActorRuntime.ActorCodeExecutor to) throws Exception {
-        return ref.upgrade(ActorUpgrade.sourceCheckpoint(to)).get(30, TimeUnit.SECONDS).outcome();
+        return ref.upgrade(ActorUpgrade.source_checkpoint(to)).get(30, TimeUnit.SECONDS).outcome();
     }
 
     private static ActorRuntime.ActorRef<Object> spawn(AttoActorCohortGuestTest.Host host,
@@ -101,7 +101,7 @@ final class AttoActorMigrationBlockTest {
                 assertEquals(ActorUpgrade.Outcome.COMMITTED, upgrade(ref, v3));
                 assertEquals(reply(total + 1, count + 1, 1), tell(ref, 1));
                 assertThrows(IllegalArgumentException.class,
-                        () -> ref.upgrade(ActorUpgrade.sourceCheckpoint(v1)), "v3 has no way back");
+                        () -> ref.upgrade(ActorUpgrade.source_checkpoint(v1)), "v3 has no way back");
                 assertEquals(reply(total + 2, count + 2, 1), tell(ref, 1));
             }
         }
@@ -336,7 +336,7 @@ final class AttoActorMigrationBlockTest {
             var changed = host.link("v3.atto", inPlace + MAIN);
             var ref = spawn(host, v1);
             assertEquals(1603, tell(ref, 3));
-            assertThrows(IllegalArgumentException.class, () -> ref.upgrade(ActorUpgrade.sourceCheckpoint(changed)));
+            assertThrows(IllegalArgumentException.class, () -> ref.upgrade(ActorUpgrade.source_checkpoint(changed)));
             assertEquals(ActorUpgrade.Outcome.COMMITTED, upgrade(ref, v2));
             assertEquals(52_603, tell(ref, 0));
         }

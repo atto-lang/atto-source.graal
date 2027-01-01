@@ -139,7 +139,7 @@ final class CompiledActorUpgradeV1Test {
 
         ActorUpgrade.Result upgrade(ActorRuntime.ActorRef<Object> actor, ActorRuntime.ActorCodeExecutor next)
                 throws Exception {
-            return runtime.upgrade(actor, ActorUpgrade.sourceCheckpoint(next)).get(5, TimeUnit.SECONDS);
+            return runtime.upgrade(actor, ActorUpgrade.source_checkpoint(next)).get(5, TimeUnit.SECONDS);
         }
 
         /** One request through the pool, as "status version". */
@@ -263,7 +263,7 @@ final class CompiledActorUpgradeV1Test {
             host.deliver(actor, "Counter", false);
             // Mail still queued would move to v2, so wait until v1 has really started.
             while (host.http.unclaimedTransfers() > 0) Thread.onSpinWait();
-            var upgrade = host.runtime.upgrade(actor, ActorUpgrade.sourceCheckpoint(v2));
+            var upgrade = host.runtime.upgrade(actor, ActorUpgrade.source_checkpoint(v2));
             var next = host.start(actor, "Counter", false);
             assertThrows(java.util.concurrent.TimeoutException.class, () -> next.get(300, TimeUnit.MILLISECONDS));
             assertFalse(upgrade.isDone(), "the switch must wait for the request in progress");

@@ -207,8 +207,8 @@ public final class AttoPoolDeployTargetV1 implements AttoRestartDeployTargetV1 {
                 boolean back = candidate == null || plan.to() != candidate.code();
                 // No further worker tries a version that has failed already.
                 if (!back && phase == CanaryPhase.RUNNING && bad.get() > policy.failures()) return false;
-                var how = ActorUpgrade.sourceCheckpoint(plan.to()).drainDeadline(drainDeadline);
-                if (back) how = how.onDrainDeadline(ActorUpgrade.DeadlinePolicy.CANCEL);
+                var how = ActorUpgrade.source_checkpoint(plan.to()).drain_deadline(drainDeadline);
+                if (back) how = how.on_drain_deadline(ActorUpgrade.DeadlinePolicy.CANCEL);
                 current = new Switch(plan, pool.switchOver(plan, how));
             }
             ActorUpgrade.Result result = null;

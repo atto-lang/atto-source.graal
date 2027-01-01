@@ -6,7 +6,7 @@ references, supervisor, mailbox or state.
 ```java
 OresContext runtime = OresContext.get(null);            // inside the guest context
 ActorCodeExecutor next = runtime.sourceActorExecutor("counter-v2.atto");
-ActorUpgrade.Result r = ref.upgrade(ActorUpgrade.sourceCheckpoint(next)).get();
+ActorUpgrade.Result r = ref.upgrade(ActorUpgrade.source_checkpoint(next)).get();
 ```
 
 Both code units must be linked into the **same** context. Each
@@ -131,7 +131,7 @@ into `IMAGE` and prints the SHA-256 of that file. The running program loads it:
 ```java
 var image = ActorImageV1.load(path, sha256, store, http);
 pool.upgrade(image.code(), drainDeadline);                               // a worker pool
-runtime.upgrade(ref, ActorUpgrade.sourceCheckpoint(image.code())).get(); // or one actor
+runtime.upgrade(ref, ActorUpgrade.source_checkpoint(image.code())).get(); // or one actor
 ```
 
 - An image holds compiled classes only. Nothing is compiled or interpreted in

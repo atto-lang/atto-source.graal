@@ -140,7 +140,7 @@ final class SourceActorUpgradeOldMailGuestTest {
             f.ref.send(msg(1, "Drop", 2, 3L));
             f.ref.send(msg(1, "Add", 1, 4L));
             f.ref.send(msg(1, "Close", 3, null));
-            var upgrade = f.ref.upgrade(ActorUpgrade.sourceCheckpoint(f.v2));
+            var upgrade = f.ref.upgrade(ActorUpgrade.source_checkpoint(f.v2));
 
             assertClosed(f.ref, msg(1, "Drop", 2, 5L));
             assertThrows(ActorRuntime.ActorMailboxFullException.class, () -> f.ref.send(msg(2, "Hold", 1, 6L)));
@@ -167,7 +167,7 @@ final class SourceActorUpgradeOldMailGuestTest {
             f.ref.send(msg(1, "Drop", 2, 2L));
             f.ref.send(msg(1, "Add", 1, 3L));
             f.ref.send(msg(1, "Drop", 2, 4L));
-            var upgrade = f.ref.upgrade(ActorUpgrade.sourceCheckpoint(f.v2));
+            var upgrade = f.ref.upgrade(ActorUpgrade.source_checkpoint(f.v2));
             assertClosed(f.ref, msg(1, "Add", 1, 5L));
             f.v1.release.countDown();
             assertEquals(Outcome.COMMITTED, upgrade.get(10, TimeUnit.SECONDS).outcome());
@@ -181,7 +181,7 @@ final class SourceActorUpgradeOldMailGuestTest {
     void anUnchangedEnumIsReadByTheNewCode() throws Exception {
         try (Fixture f = new Fixture(V1, V1.replace("1100 + n", "2100 + n"), msg(1, "Add", 1, 1L))) {
             f.ref.send(msg(1, "Add", 1, 2L));
-            var upgrade = f.ref.upgrade(ActorUpgrade.sourceCheckpoint(f.v2));
+            var upgrade = f.ref.upgrade(ActorUpgrade.source_checkpoint(f.v2));
             f.v1.release.countDown();
             assertEquals(Outcome.COMMITTED, upgrade.get(10, TimeUnit.SECONDS).outcome());
             f.ref.send(msg(1, "Add", 1, 3L));
@@ -194,8 +194,8 @@ final class SourceActorUpgradeOldMailGuestTest {
         try (Fixture f = new Fixture(V1, V2, msg(1, "Add", 1, 1L))) {
             f.ref.send(msg(1, "Drop", 2, 2L));
             f.ref.send(msg(1, "Add", 1, 3L));
-            ActorUpgrade.Result result = f.ref.upgrade(ActorUpgrade.sourceCheckpoint(f.v2)
-                    .drainDeadline(Duration.ofMillis(100))).get(10, TimeUnit.SECONDS);
+            ActorUpgrade.Result result = f.ref.upgrade(ActorUpgrade.source_checkpoint(f.v2)
+                    .drain_deadline(Duration.ofMillis(100))).get(10, TimeUnit.SECONDS);
             assertEquals(Outcome.ROLLED_BACK_DRAIN_TIMEOUT, result.outcome());
             f.ref.send(msg(1, "Drop", 2, 4L));
             f.v1.release.countDown();
@@ -228,7 +228,7 @@ final class SourceActorUpgradeOldMailGuestTest {
                 order(1, Map.of("text", "a")))) {
             f.ref.send(order(2, Map.of("text", "b")));
             f.ref.send(order(3, Map.of("text", "c")));
-            var upgrade = f.ref.upgrade(ActorUpgrade.sourceCheckpoint(f.v2));
+            var upgrade = f.ref.upgrade(ActorUpgrade.source_checkpoint(f.v2));
             assertClosed(f.ref, order(4, Map.of("text", "d")));
             assertThrows(ActorRuntime.ActorMailboxFullException.class,
                     () -> f.ref.send(order(5, Map.of("text", 5L))));
@@ -246,7 +246,7 @@ final class SourceActorUpgradeOldMailGuestTest {
         try (Fixture f = new Fixture(clerk(1, "text: String"), clerk(2, "text: String"),
                 order(1, Map.of("text", "a")))) {
             f.ref.send(order(2, Map.of("text", "b")));
-            var upgrade = f.ref.upgrade(ActorUpgrade.sourceCheckpoint(f.v2));
+            var upgrade = f.ref.upgrade(ActorUpgrade.source_checkpoint(f.v2));
             f.v1.release.countDown();
             assertEquals(Outcome.COMMITTED, upgrade.get(10, TimeUnit.SECONDS).outcome());
             assertEquals(List.of(1001L, 2002L), f.outputs(2));
@@ -259,7 +259,7 @@ final class SourceActorUpgradeOldMailGuestTest {
         String v1 = clerk(1, "text: i32"), v2 = clerk(2, "text: i64");
         try (Fixture f = new Fixture(v1, v2, order(1, Map.of("text", 1L)))) {
             f.ref.send(order(2, Map.of("text", 2L)));
-            var upgrade = f.ref.upgrade(ActorUpgrade.sourceCheckpoint(f.v2));
+            var upgrade = f.ref.upgrade(ActorUpgrade.source_checkpoint(f.v2));
             f.v1.release.countDown();
             assertEquals(Outcome.COMMITTED, upgrade.get(10, TimeUnit.SECONDS).outcome());
             f.ref.send(order(3, Map.of("text", 3L)));
@@ -291,7 +291,7 @@ final class SourceActorUpgradeOldMailGuestTest {
             root.ready().get(10, TimeUnit.SECONDS);
             try {
                 var first = children.current("desk", Object.class).orElseThrow();
-                assertEquals(Outcome.COMMITTED, first.upgrade(ActorUpgrade.sourceCheckpoint(crashing))
+                assertEquals(Outcome.COMMITTED, first.upgrade(ActorUpgrade.source_checkpoint(crashing))
                         .get(10, TimeUnit.SECONDS).outcome());
                 first.send(msg(2, "Hold", 1, 1L));
                 ActorRuntime.ActorRef<Object> second = first;
