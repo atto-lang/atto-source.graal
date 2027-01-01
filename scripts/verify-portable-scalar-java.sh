@@ -50,7 +50,10 @@ while IFS='|' read -r source expected blob extra || [[ -n "$source" ]]; do
   code=$?
   set -e
   [[ "$code" -eq "$expected" ]] || die "JVM guest returned $code instead of $expected"
-  [[ ! -s "$tmp/guest.stdout" && ! -s "$tmp/guest.stderr" ]] || die "unexpected guest output"
+  [[ ! -s "$tmp/guest.stdout" && ! -s "$tmp/guest.stderr" ]] || {
+    head -c 4000 "$tmp/guest.stdout" "$tmp/guest.stderr" >&2
+    die "unexpected guest output"
+  }
   [[ "$(git hash-object -- "$source")" == "$blob" ]] || die "source mutated while executing"
   [[ "$(sha256sum "$jar" | cut -d ' ' -f 1)" == "$jar_sha" ]] || die "compiler JAR changed during run"
   [[ "$(sha256sum "$native" | cut -d ' ' -f 1)" == "$native_sha" ]] || die "native carrier library changed"
