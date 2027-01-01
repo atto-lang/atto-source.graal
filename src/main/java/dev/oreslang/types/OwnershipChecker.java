@@ -103,6 +103,16 @@ public final class OwnershipChecker {
     private final Set<String> modules = new HashSet<>();
     private final Set<String> importedFncs = new HashSet<>();
     private final Map<String, Ast.FunctionDecl> linkedImportedFunctions = new HashMap<>();
+
+    /**
+     * A call of a function from another file while a loan is live. It is allowed only if
+     * that function cannot wait, which its signature does not say. {@code violation} is
+     * the error to report when the whole program does not prove it.
+     */
+    public record ImportedCallUnderLoan(String name, int arity, String violation) { }
+
+    /** Calls for the caller of this checker to prove; null when it cannot, so each one is refused here. */
+    private List<ImportedCallUnderLoan> importedCallsUnderLoan;
     /** By identity: a local parameter that looks the same must not lend its inferred loan. */
     private final Set<Ast.Param> foreignParams =
             java.util.Collections.newSetFromMap(new IdentityHashMap<>());
@@ -331,9 +341,21 @@ public final class OwnershipChecker {
             Map<String, Ast.FunctionDecl> linkedFunctions, Map<String, Ast.InterfaceDecl> linkedInterfaces,
             Set<Ast.Param> linkedReads, Set<Ast.MethodDecl> linkedWriters, Set<String> ownWriters,
             List<Boolean> exportedModes) {
+        return checkWithImportedClasses(program, linkedClasses, validatedShortAliases, linkedModules,
+                linkedFunctions, linkedInterfaces, linkedReads, linkedWriters, ownWriters, exportedModes, null);
+    }
+
+    /** As above. The caller must prove each call that this adds to {@code underLoan}, or refuse the program. */
+    public static Ast.Program checkWithImportedClasses(
+            Ast.Program program, Map<String, Ast.ClassDecl> linkedClasses,
+            Map<Ast.BindingStmt, String> validatedShortAliases,
+            Map<String, Ast.ModuleDecl> linkedModules,
+            Map<String, Ast.FunctionDecl> linkedFunctions, Map<String, Ast.InterfaceDecl> linkedInterfaces,
+            Set<Ast.Param> linkedReads, Set<Ast.MethodDecl> linkedWriters, Set<String> ownWriters,
+            List<Boolean> exportedModes, List<ImportedCallUnderLoan> underLoan) {
         checkLinkedOwnership(program, linkedClasses, validatedShortAliases, linkedModules,
                 linkedFunctions, linkedInterfaces,
-                linkedReads, linkedWriters, ownWriters, exportedModes, null);
+                linkedReads, linkedWriters, ownWriters, exportedModes, null, underLoan);
         return program;
     }
 
@@ -346,7 +368,7 @@ public final class OwnershipChecker {
         var candidate = java.util.Objects.requireNonNull(analysis.typedStdioSites(), "typed parking sites");
         checkLinkedOwnership(analysis.program(), linkedClasses, analysis.shortInferredAliases(),
                 linkedModules, linkedFunctions, linkedInterfaces,
-                linkedReads, linkedWriters, ownWriters, exportedModes, candidate);
+                linkedReads, linkedWriters, ownWriters, exportedModes, candidate, null);
         return candidate.afterLinkedOwnershipCheck(analysis.program());
     }
 
@@ -357,7 +379,7 @@ public final class OwnershipChecker {
             Map<String, Ast.FunctionDecl> linkedFunctions, Map<String, Ast.InterfaceDecl> linkedInterfaces,
             Set<Ast.Param> linkedReads, Set<Ast.MethodDecl> linkedWriters, Set<String> ownWriters,
             List<Boolean> exportedModes,
-            TypeChecker.BufferedStdioParkingProof candidate) {
+            TypeChecker.BufferedStdioParkingProof candidate, List<ImportedCallUnderLoan> underLoan) {
         if (linkedModules == null) {
             throw new IllegalArgumentException("linked modules cannot be null");
         }
@@ -365,6 +387,7 @@ public final class OwnershipChecker {
             throw new IllegalArgumentException("linked public classes cannot be null");
         }
         OwnershipChecker checker = new OwnershipChecker(program, validatedShortAliases);
+        checker.importedCallsUnderLoan = underLoan;
         if (candidate != null) {
             checker.typedParkingSites = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
             checker.typedParkingSites.addAll(candidate.linkedOwnershipSites(program));
@@ -1786,16 +1809,18 @@ public final class OwnershipChecker {
 
     private static final Set<String> HTTP_RESPONSES = Set.of("respond", "respond_bytes", "respond_response");
     private static final Set<String> SOCKETS = Set.of("NioConnection", "NioReader", "NioWriter");
+    private static final Set<String> FILE_WRITES = Set.of("append_async", "truncate_async");
 
     /**
      * Whether {@code body} returns {@code param} or moves it with {@code take!}. An HTTP
      * response holds its exchange until it is sent, so using its Future counts too.
-     * A socket can only move, so a {@code mut} socket parameter always owns it.
+     * A socket or file can only move, so a {@code mut} parameter holding one always owns it.
      */
     public static boolean givesAway(Object body, Ast.Param param) {
         if (param.receives() != null && param.receives().rebinds() && keptByLambda(body, param.name())) return true;
         Ast.TypeRef type = param.type().isBorrow() ? param.type().borrowedTarget() : param.type();
-        if (type.arguments().isEmpty() && SOCKETS.contains(type.name())) return true;
+        if (type.arguments().isEmpty()
+                && (SOCKETS.contains(type.name()) || type.name().equals("BinaryFile"))) return true;
         return givesAway(body, param.name(), type.equals(Ast.TypeRef.simple("HttpExchange")));
     }
 
@@ -6380,8 +6405,11 @@ public final class OwnershipChecker {
                 // does not outlive the call, so the declared loans are enough.
                 foreignParams.addAll(linked.parameters());
                 // Its body may still park the caller, which the signature does
-                // not say, so no loan or guard may already be live here.
-                checkSuspensionBorrows(scope, "call imports::" + qualified.member());
+                // not say, so a live loan or guard needs a proof from its own file.
+                String violation = suspensionLoanViolation(scope, "call imports::" + qualified.member());
+                if (violation != null && importedCallsUnderLoan == null) throw error(E_LOAN_SUSPEND, violation);
+                if (violation != null) importedCallsUnderLoan.add(new ImportedCallUnderLoan(
+                        qualified.member(), call.arguments().size(), error(E_LOAN_SUSPEND, violation).getMessage()));
                 checkArguments(call.arguments(), linked.parameters(), scope,
                         "function imports::" + qualified.member(), false);
                 // Nominal names belong to the other unit, so only scalars keep a type.
@@ -6881,7 +6909,7 @@ public final class OwnershipChecker {
                     "add", "set", "push", "pop", "reserve", "sort", "sort_desc", "erase_swap")
                     .contains(member.member());
             Ast.TypeRef memberReceiverType = receiverType(member.receiver(), scope);
-            requireWritableSocket(member, memberReceiverType, scope);
+            requireWritableStream(member, memberReceiverType, scope);
             if (Set.of("sort", "sort_desc").contains(member.member())
                     && memberReceiverType != null) {
                 Ast.TypeRef target = memberReceiverType.isBorrow()
@@ -8937,19 +8965,19 @@ public final class OwnershipChecker {
         ensureMutableReceiver(receiver, scope, "Map indexed/put mutation");
     }
 
-    /** Reading from or writing to a socket changes it, so a parameter needs {@code mut} (atto-spec chapter 26). */
-    private void requireWritableSocket(Ast.MemberExpr member, Ast.TypeRef receiverType, Scope scope) {
+    /** Socket reads and writes, and file changes, need a {@code mut} parameter (atto-spec chapter 26). */
+    private void requireWritableStream(Ast.MemberExpr member, Ast.TypeRef receiverType, Scope scope) {
         if (receiverType == null || !(member.receiver() instanceof Ast.NameExpr name)) return;
-        if (!member.member().startsWith("read_") && !member.member().startsWith("write_")) return;
         Ast.TypeRef target = receiverType.isBorrow() ? receiverType.borrowedTarget() : receiverType;
-        if (!SOCKETS.contains(target.name()) || findClass(target.name()) != null) {
-            return;
-        }
+        boolean socket = SOCKETS.contains(target.name())
+                && (member.member().startsWith("read_") || member.member().startsWith("write_"));
+        boolean file = target.name().equals("BinaryFile") && FILE_WRITES.contains(member.member());
+        if (!socket && !file || findClass(target.name()) != null) return;
         VarState state = scope.lookup(name.name());
         if (state == null) return;
         if (state.readOnlyParameter || state.kind == ValueKind.IMM_BORROW) {
-            throw error(E_MUTABILITY, "reading from or writing to the socket '" + name.name()
-                    + "' changes it; declare the parameter `mut`");
+            throw error(E_MUTABILITY, (socket ? "reading from or writing to the socket '" : "appending to or truncating the file '")
+                    + name.name() + "' changes it; declare the parameter `mut`");
         }
     }
 
