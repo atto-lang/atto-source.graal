@@ -7,6 +7,10 @@ on:
       - 'src/main/java/dev/oreslang/runtime/SealedActorStateRegion.java'
       - 'src/main/java/dev/oreslang/runtime/ActorRuntime.java'
       - 'src/test/java/dev/oreslang/runtime/SharedSealedScalarLifecycleTest.java'
+      # The job counts the tests in these classes.
+      - 'src/test/java/dev/oreslang/runtime/ActorStateLoansTest.java'
+      - 'src/test/java/dev/oreslang/runtime/SealedActorStateRegionTest.java'
+      - 'src/test/java/dev/oreslang/SealedActorStateAdmissionTest.java'
       - '.github/workflows/shared-sealed-scalar-lifecycle.yml'
       - 'pom.xml'
 permissions:
