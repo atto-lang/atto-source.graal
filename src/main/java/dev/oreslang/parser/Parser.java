@@ -15,6 +15,10 @@ import java.util.Set;
 import static dev.oreslang.parser.Token.Type.*;
 
 public final class Parser {
+    /** The old camelCase spellings are listed so that they get a clear error. */
+    private static final Set<String> ACTOR_CONCURRENCY_FIELDS = Set.of("request_concurrency", "message_concurrency",
+            "requestConcurrency", "messageConcurrency");
+
     public static final String ROOT_MODULE = "__root__";
     // '$' cannot appear in source identifiers; only parser can mint these namespaces.
     public static final String PKG_ROOT_NAMESPACE = "$pkg_root$";
@@ -180,6 +184,8 @@ public final class Parser {
     private final AttoCallableVersion attoCallableVersion;
     /** Canonical AttoLang source rules, never guessed from a legacy filename. */
     private final boolean canonicalAttoSource;
+    /** Whether the statements being read end at a "fi" of an enclosing "then" or "do". */
+    private boolean insideKeywordArm;
     private boolean strictStaticTemplateKeys;
     private final List<SyntaxWarning> warnings = new ArrayList<>();
     private static final java.util.Set<String> BUILTIN_OF_TYPES =
@@ -4180,17 +4186,21 @@ public final class Parser {
                 continue;
             }
             if (isContextualIdentifier("int") && current + 1 < tokens.size()
-                    && (tokens.get(current + 1).lexeme().equals("requestConcurrency")
-                        || tokens.get(current + 1).lexeme().equals("messageConcurrency"))) {
+                    && ACTOR_CONCURRENCY_FIELDS.contains(tokens.get(current + 1).lexeme())) {
                 if (prefix.transport() == Ast.ActorTransport.GENERIC)
-                    throw error(peek(), "requestConcurrency/messageConcurrency require an http/tcp/websocket actor");
+                    throw error(peek(), "request_concurrency/message_concurrency require an http/tcp/websocket actor");
                 if (!annotations.isEmpty() || mods.visibilitySeen || mods.async
                         || mods.generator || mods.isStatic || mods.isAbstract
                         || mods.shared || mods.untrusted || mods.structural
                         || mods.nonLexical || mods.trapped)
                     throw error(peek(), "actor concurrency declarations cannot use modifiers or annotations");
                 advance(); // int is a contextual type name
-                String property = consume(IDENT, "expected actor concurrency property").lexeme();
+                Token propertyName = consume(IDENT, "expected actor concurrency property");
+                String property = propertyName.lexeme();
+                if (property.equals("requestConcurrency"))
+                    throw error(propertyName, "requestConcurrency is now spelled request_concurrency");
+                if (property.equals("messageConcurrency"))
+                    throw error(propertyName, "messageConcurrency is now spelled message_concurrency");
                 consume(EQUAL, "actor concurrency configuration requires a constant initializer");
                 Token value = consume(INT, "actor concurrency must be a positive integer literal");
                 int count;
@@ -4201,12 +4211,12 @@ public final class Parser {
                 }
                 if (count < 1) throw error(value, "actor concurrency must be >= 1");
                 consume(SEMICOLON, "actor concurrency configuration requires ';'");
-                if (property.equals("requestConcurrency")) {
-                    if (declaredRequestConcurrency) throw error(value, "duplicate requestConcurrency");
+                if (property.equals("request_concurrency")) {
+                    if (declaredRequestConcurrency) throw error(value, "duplicate request_concurrency");
                     requestConcurrency = count;
                     declaredRequestConcurrency = true;
                 } else {
-                    if (declaredMessageConcurrency) throw error(value, "duplicate messageConcurrency");
+                    if (declaredMessageConcurrency) throw error(value, "duplicate message_concurrency");
                     messageConcurrency = count;
                     declaredMessageConcurrency = true;
                 }
@@ -7157,6 +7167,8 @@ public final class Parser {
         localTypeScopes.push(new java.util.HashSet<>());
         boolean outerCommaBody = commaBodyMode;
         commaBodyMode = false; // braces restore ordinary statement terminators
+        boolean outerArm = insideKeywordArm;
+        insideKeywordArm = false;
         try {
             List<Ast.Stmt> body = new ArrayList<>();
             while (!check(RBRACE) && !check(EOF)) body.add(parseStatement());
@@ -7164,6 +7176,7 @@ public final class Parser {
             return body;
         } finally {
             commaBodyMode = outerCommaBody;
+            insideKeywordArm = outerArm;
             localTypeScopes.pop();
         }
     }
@@ -9665,11 +9678,12 @@ public final class Parser {
         // Canonical braces are self-delimiting. Prefix do-if owns a
         // keyword-delimited statement chain, never a braced spelling.
         if (check(LBRACE)) {
-            if (canonicalAttoSource && explicitImperative) {
+            if (explicitImperative) {
                 throw error(peek(), "prefix 'do if' requires 'then', not a brace");
             }
             branches.add(new Ast.IfBranch(condition, parseConditionalBraceBody()));
-            while (matchConditionalBranch()) {
+            // In "if a then if b { } else c fi" the else belongs to the outer if.
+            while ((!insideKeywordArm || armContinuesWithBrace()) && matchConditionalBranch()) {
                 head = parseConditionHead(false);
                 bindings.add(head.binding());
                 condition = head.predicate();
@@ -9677,8 +9691,11 @@ public final class Parser {
             }
 
             List<Ast.Stmt> elseBody = List.of();
-            if (match(ELSE)) elseBody = parseConditionalBraceBody();
-            if (!canonicalAttoSource) consume(FI, "expected 'fi' to close if");
+            if (check(ELSE) && (!insideKeywordArm || checkNext(LBRACE))) {
+                advance();
+                elseBody = parseConditionalBraceBody();
+            }
+            if (!canonicalAttoSource) skipRedundantFi();
             return lowerConditionBindings(branches, bindings, elseBody);
         }
 
@@ -9710,6 +9727,7 @@ public final class Parser {
         // - 'elseif' aliases canonical 'elif'.
         // - 'else if ... then' is accepted as a single-fi branch alias.
         match(SEMICOLON);
+        boolean suffixDo = check(DO);
         consumeConditionalThen(introducer == IF ? "if" : introducer == IFNOT ? "ifnot" : "unless", explicitImperative);
         List<Ast.Stmt> body = parseUntil(ELSEIF, ELSE, FI);
         branches.add(new Ast.IfBranch(condition, body));
@@ -9727,10 +9745,8 @@ public final class Parser {
         List<Ast.Stmt> elseBody = List.of();
         if (match(ELSE)) {
             // Preserve a nested prefix "do if ... then" after a bare else.
-            if (canonicalAttoSource && !explicitImperative && check(DO)
-                    && previous().line() == peek().line()
-                    && !((checkNext(IF) || checkNext(IFNOT) || checkNext(UNLESS))
-                        && peek().line() == tokens.get(current + 1).line())) advance();
+            if (suffixDo && check(DO) && previous().line() == peek().line()
+                    && !(peek().line() == tokens.get(current + 1).line() && doStartsNextStatement())) advance();
             elseBody = parseUntil(FI);
         }
         consume(FI, "expected 'fi' to close if");
@@ -9764,18 +9780,49 @@ public final class Parser {
         return body;
     }
 
+    /** Braces delimit a branch on their own; they never end in "fi" (atto-spec chapter 27). */
     private List<Ast.Stmt> parseConditionalBraceBody() {
         if (canonicalAttoSource) return parseBlock();
         consume(LBRACE, "expected '{' before conditional branch");
         List<Ast.Stmt> body = parseUntil(RBRACE, FI);
-        if (match(RBRACE) && check(FI)) {
-            Token redundant = previous();
-            warnings.add(new SyntaxWarning(redundant.line(), redundant.column(),
-                    "redundant '}' before 'fi'; fi closes the final conditional branch"));
-        }
-        // The caller consumes the branch separator or the final fi. Retain
-        // the historical '} fi' spelling with a migration diagnostic.
+        consume(RBRACE, "expected '}': a branch that opens with '{' closes with '}', not 'fi'");
         return body;
+    }
+
+    /** Whether the next "elif" or "else if" arm, if there is one, also has a braced body. */
+    private boolean armContinuesWithBrace() {
+        if (!check(ELSEIF) && !check(ELSE)) return false;
+        int depth = 0;
+        for (int i = current + 1; i < tokens.size(); i++) {
+            switch (tokens.get(i).type()) {
+                case LPAREN, LBRACKET -> depth++;
+                case RPAREN, RBRACKET -> depth--;
+                case LBRACE -> { if (depth == 0) return true; }
+                case THEN, DO, FI, SEMICOLON, RBRACE, EOF -> { if (depth <= 0) return false; }
+                default -> { }
+            }
+        }
+        return false;
+    }
+
+    /** Whether the "do" here begins a statement of its own, such as "do if" or "do match". */
+    private boolean doStartsNextStatement() {
+        Token next = tokens.get(current + 1);
+        return switch (next.type()) {
+            case IF, IFNOT, UNLESS -> true;
+            case MATCH, SWITCH, AWAIT, READCH, WRITECH, NB -> !canonicalAttoSource;
+            case IDENT -> !canonicalAttoSource && (next.lexeme().equals("task")
+                    || next.lexeme().equals("sync") || next.lexeme().equals("select"));
+            default -> !canonicalAttoSource && next.lexeme().equals("select");
+        };
+    }
+
+    /** Accepts the old spelling "} fi" with a warning, unless an outer "then" or "do" owns the fi. */
+    private void skipRedundantFi() {
+        if (!check(FI) || (insideKeywordArm && !checkNext(FI))) return;
+        Token redundant = advance();
+        warnings.add(new SyntaxWarning(redundant.line(), redundant.column(),
+                "redundant 'fi' after '}'; braces already end the if"));
     }
 
     private void consumeConditionalThen(String branch, boolean prefixDo) {
@@ -11701,9 +11748,19 @@ public final class Parser {
 
     private List<Ast.Stmt> parseUntil(Token.Type... terminators) {
         List<Ast.Stmt> body = new ArrayList<>();
-        outer: while (!check(EOF)) {
-            for (Token.Type terminator : terminators) if (check(terminator)) break outer;
-            body.add(parseStatement());
+        boolean outerArm = insideKeywordArm;
+        insideKeywordArm = false;
+        for (Token.Type terminator : terminators) {
+            if (terminator == RBRACE) { insideKeywordArm = false; break; }
+            if (terminator == FI) insideKeywordArm = true;
+        }
+        try {
+            outer: while (!check(EOF)) {
+                for (Token.Type terminator : terminators) if (check(terminator)) break outer;
+                body.add(parseStatement());
+            }
+        } finally {
+            insideKeywordArm = outerArm;
         }
         return body;
     }
@@ -12153,8 +12210,9 @@ public final class Parser {
     }
 
     private Ast.Expr parseConditionalValueArm() {
-        if (pureConditionals || (strictStaticTemplateKeys && !check(RETURN) && !check(CARET)))
-            return parsePureValueArm();
+        if (pureConditionals || (!check(RETURN) && !check(CARET)
+                && (strictStaticTemplateKeys || isBindingKind(peek().type()) || check(AT))))
+            return parsePureValueArm(null);
         boolean explicitResult = match(RETURN, CARET);
         if (check(BREAK) || check(CONTINUE) || check(DO) || check(SEMICOLON)
                 || check(VOID) || check(FI) || check(ELSE)) {
@@ -12162,25 +12220,29 @@ public final class Parser {
         }
         Ast.Expr value = parseExpression();
         if (explicitResult) match(SEMICOLON);
+        else if (check(SEMICOLON) || check(COMMA)) return parsePureValueArm(value);
         return value;
     }
 
-    private Ast.Expr parsePureValueArm() {
+    /** Bindings and expressions that end in the value of the arm; {@code first} is already read. */
+    private Ast.Expr parsePureValueArm(Ast.Expr first) {
         List<Ast.Stmt> prefix = new ArrayList<>();
         while (true) {
-            if (isBindingKind(peek().type()) || check(AT)) {
+            if (first == null && (isBindingKind(peek().type()) || check(AT))) {
                 Ast.Stmt local = parseStatement();
-                if (!(local instanceof Ast.BindingStmt b) || b.kind() != Ast.BindingKind.CONST
-                        || b.mutableReferent() || b.initializer() == null) {
+                if (!(local instanceof Ast.BindingStmt b) || b.kind() == Ast.BindingKind.LET
+                        || (b.kind() == Ast.BindingKind.CONST && b.mutableReferent()) || b.initializer() == null) {
                     throw error(previous(), "E_IF_EFFECT: expected immutable initialized binding");
                 }
                 prefix.add(local);
                 continue;
             }
-            if (check(RETURN) || check(CARET) || check(DO) || check(FI) || check(ELSE) || check(ELSEIF)) {
+            if (first == null && (check(RETURN) || check(CARET) || check(DO) || check(FI)
+                    || check(ELSE) || check(ELSEIF))) {
                 throw error(peek(), "E_VALUE_ARM: expected implicit final expression");
             }
-            Ast.Expr value = parseExpression();
+            Ast.Expr value = first == null ? parseExpression() : first;
+            first = null;
             boolean comma = match(COMMA);
             boolean semi = !comma && match(SEMICOLON);
             if (check(ELSEIF) || check(ELSE) || check(FI)) {
