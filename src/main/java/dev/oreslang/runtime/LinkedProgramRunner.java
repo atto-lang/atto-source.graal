@@ -22,9 +22,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.FilterInputStream;
 import java.io.OutputStream;
+import java.io.PrintStream;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -470,7 +472,12 @@ public final class LinkedProgramRunner {
             if (strictStandaloneAtto) collectStrictStandaloneAtto(entry, units);
             else {
                 PackageGraph packages = PackageGraph.load(projectConfig);
-                if (packages != null) packages.warnings().forEach(System.err::println);
+                if (packages != null) {
+                    // The embedder's error stream, never the host process's when one was given.
+                    PrintStream warnings = err == null ? System.err
+                            : new PrintStream(forwardingStream(err), true, StandardCharsets.UTF_8);
+                    packages.warnings().forEach(warnings::println);
+                }
                 collectImportClosure(entry, units, projectConfig, packages,
                         packages == null ? null : packages.root(), importResolutions,
                         new SourceAdmissionBudget(), 0);

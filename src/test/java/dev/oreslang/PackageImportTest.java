@@ -12,6 +12,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -21,6 +22,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -115,6 +117,36 @@ final class PackageImportTest {
         assertTrue(hidden.getMessage().contains("unknown interface"), hidden.getMessage());
         assertThrows(IllegalArgumentException.class,
                 () -> run(imported + implementation.replace("pub read(): int", "pub other(): int"), Map.of()));
+    }
+
+    @Test
+    void packagesThatNeedEachOtherRunAndWarnOnTheCallersStream() throws Exception {
+        put("baz/.atto.pkg.toml", BAZ + "[dependencies]\n\"@acme.net.http\" = { path = \"../net\" }\n"
+                + "[namespaces]\ndefault = \"src/lib.atto\"\n");
+        put("net/.atto.pkg.toml", "[package]\nname = \"@acme.net.http\"\nversion = \"1.4.2\"\n"
+                + "[dependencies]\n\"@acme.bar.baz\" = { path = \"../baz\" }\n"
+                + "[namespaces]\ndefault = \"src/lib.atto\"\n");
+        put("baz/src/lib.atto", "import default as web from pkg '@acme.net.http';\n"
+                + "pub fnc one(): int { return 1; }\npub fnc answer(): int { return web.more(); }\n");
+        put("net/src/lib.atto", "import default as baz from pkg '@acme.bar.baz';\n"
+                + "pub fnc more(): int { return baz.one() + 41; }\n");
+        put("app/src/main.atto", "import default as baz from pkg '@acme.bar.baz';\n" + print("baz.answer()"));
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        ByteArrayOutputStream host = new ByteArrayOutputStream();
+        PrintStream before = System.err;
+        System.setErr(new PrintStream(host, true, StandardCharsets.UTF_8));
+        try {
+            LinkedProgramRunner.run(temp.resolve("app/src/main.atto"), IsolatePolicy.developer(),
+                    ExecutionProfile.serverJit(), Set.of(), Map.of(), out, err);
+        } finally {
+            System.setErr(before);
+        }
+        assertEquals("42", out.toString(StandardCharsets.UTF_8));
+        String warned = err.toString(StandardCharsets.UTF_8);
+        assertTrue(warned.contains("W_PACKAGE_CYCLE"), warned);
+        assertTrue(warned.contains("@acme.bar.baz -> @acme.net.http -> @acme.bar.baz"), warned);
+        assertFalse(host.toString(StandardCharsets.UTF_8).contains("W_PACKAGE_CYCLE"));
     }
 
     @Test
