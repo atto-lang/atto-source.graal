@@ -689,6 +689,7 @@ public final class Parser {
         DottedModuleNames.Joined joined = DottedModuleNames.join(tokens);
         this.modulePaths = joined.paths();
         this.tokens = new ArrayList<>(lowerStateContainers(joined.tokens(), stateContainerRanges)); // see renameReceiver
+        admitDoneBinding(this.tokens);
         // A public parser must not trust an externally supplied Token stream to
         // have come from Lexer. In particular, a synthesized IDENT("unsafe")
         // must not bypass the same G0 admission gate as ordinary source text.
@@ -783,6 +784,28 @@ public final class Parser {
 
     public static Ast.Program parse(String source) {
         return new Parser(ContextualIntLowering.lower(new Lexer(source).scan())).parseProgram();
+    }
+
+    /**
+     * `done` closes a loop body, and only there. Where a local is declared with
+     * that name, every other `done` in the unit is the name.
+     */
+    private static void admitDoneBinding(List<Token> tokens) {
+        boolean declared = false;
+        for (int i = 1; i + 1 < tokens.size() && !declared; i++) {
+            Token.Type before = tokens.get(i - 1).type(), after = tokens.get(i + 1).type();
+            declared = tokens.get(i).type() == DONE && (before == VAL || before == LET || before == CONST)
+                    && (after == EQUAL || after == COLON);
+        }
+        if (!declared) return;
+        for (int i = 1; i + 1 < tokens.size(); i++) {
+            Token token = tokens.get(i);
+            if (token.type() != DONE) continue;
+            Token.Type before = tokens.get(i - 1).type(), after = tokens.get(i + 1).type();
+            boolean closesLoop = after != DOT && (before == SEMICOLON || before == RBRACE || before == DO
+                    || before == DONE || before == FI || before == END);
+            if (!closesLoop) tokens.set(i, new Token(IDENT, token.lexeme(), token.line(), token.column()));
+        }
     }
 
     /** Explicit draft v1/v2 source grammar. This is a real parser entrypoint,
@@ -903,16 +926,26 @@ public final class Parser {
         return parseStrictAtto(source, false, false).program();
     }
 
+    /** As {@link #parseStrictAtto(String)}, and keeps {@code trap!} for an offline lowerer that checks each one. */
+    public static Ast.Program parseStrictAttoForStaticAot(String source) {
+        return parseStrictAtto(source, false, false, true).program();
+    }
+
     private final List<Ast.Expr> strictValues = new ArrayList<>();
     private boolean pureConditionals;
 
     private static VerifiedConditionals parseStrictAtto(String source, boolean pureConditionals, boolean listProfile) {
+        return parseStrictAtto(source, pureConditionals, listProfile, false);
+    }
+
+    private static VerifiedConditionals parseStrictAtto(String source, boolean pureConditionals, boolean listProfile,
+                                                        boolean staticAot) {
         List<Token> scanned = new Lexer(source).scan();
         for (int i = 0; i < scanned.size(); i++) {
             Token token = scanned.get(i);
             // Admit only the exact terminal overflow catch mismatch rethrow.
             // The type checker independently validates the resulting catch AST.
-            if (token.type() == TRAP || token.type() == THROW && !isBoundedCaughtRethrow(scanned, i)) {
+            if (token.type() == TRAP && !staticAot || token.type() == THROW && !isBoundedCaughtRethrow(scanned, i)) {
                 throw new IllegalArgumentException("ATTO_STRICT_TYPED_TRAP_UNSUPPORTED at "
                         + token.line() + ":" + token.column()
                         + ": source trap/throw requires checked Error identity and ordinary throw lowering");
@@ -1613,8 +1646,19 @@ public final class Parser {
             }
         }
         modules = modules.stream().map(Parser::completeForwardActors).toList();
+        if (originClientAlias != null && !usesHttpLibrary()) imports.removeIf(imported -> originClientAlias.equals(imported.namespace()));
         return StaticProxySynthesis.expand(
                 FunctionalLocalStreamLowering.lower(LocalStdinFlowLowering.lower(new Ast.Program(namespace, imports, modules, exports))), staticProxyTargets, staticProxyInterceptors);
+    }
+
+    /** Whether the alias names anything of std.http besides the host operations. */
+    private boolean usesHttpLibrary() {
+        for (int i = 1; i + 2 < tokens.size(); i++) {
+            if (tokens.get(i).type() != IDENT || !tokens.get(i).lexeme().equals(originClientAlias)
+                    || tokens.get(i - 1).type() == AS && tokens.get(i + 1).type() == FROM) continue;
+            if (tokens.get(i + 1).type() != DOT || !ORIGIN_CLIENT_MEMBERS.contains(tokens.get(i + 2).lexeme())) return true;
+        }
+        return false;
     }
 
     /** `export pub Foo;` and `export pub[pkg] class Bar;` are file-level declarations. */
@@ -2151,6 +2195,15 @@ public final class Parser {
      * Parses a compiler-owned source after {@code from}, or returns null and
      * consumes nothing when the source is a file or a package.
      */
+    /**
+     * Host operations that `import namespace http as client from std.http` adds to
+     * the library module. They have a receiver that no source name can spell.
+     */
+    public static final String ORIGIN_CLIENT = "$http_client";
+    private static final java.util.Set<String> ORIGIN_CLIENT_MEMBERS =
+            java.util.Set.of("configure_pool", "request", "forward");
+    private String originClientAlias;
+
     private Ast.ImportDecl parseLibraryNamespace(String selected, String alias) {
         String name;
         if (check(IDENT) && isLibraryLayer(peek().lexeme())) {
@@ -2162,6 +2215,7 @@ public final class Parser {
         }
         String path = libraryPath(name);
         String unit = path.substring(path.lastIndexOf('/') + 1);
+        if (name.equals("std.http") && !alias.equals(unit)) originClientAlias = alias;
         if (!selected.equals(unit))
             throw error(previous(), "library '" + name + "' has no namespace '" + selected + "'");
         consume(SEMICOLON, "expected ';' after library import");
@@ -13697,6 +13751,9 @@ public final class Parser {
                     } else {
                         expr = new Ast.MemberExpr(expr, member);
                     }
+                } else if (expr instanceof Ast.NameExpr client && client.name().equals(originClientAlias)
+                        && ORIGIN_CLIENT_MEMBERS.contains(member)) {
+                    expr = new Ast.MemberExpr(new Ast.NameExpr(ORIGIN_CLIENT), member);
                 } else {
                     expr = new Ast.MemberExpr(expr, member);
                 }
