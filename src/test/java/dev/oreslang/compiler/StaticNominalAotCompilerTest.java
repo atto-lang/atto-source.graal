@@ -226,7 +226,7 @@ final class StaticNominalAotCompilerTest {
                 end
                 define class Marker as final int value = 0; end
                 fnc marker(): Shared<Marker> { return share! new Marker(); }
-                fnc same(borrow! Shared<Marker> left, borrow! Shared<Marker> right): bool {
+                fnc same(Shared<Marker> left, Shared<Marker> right): bool {
                   return left is right;
                 }
                 fnc answer(int value): Result<Cell, String> {

@@ -1,8 +1,8 @@
 {
   "version": 1,
   "upstream": {
-    "commit": "f52d6a5dbbf2813046fe6df86324a36fbdd7def6",
-    "tree": "4e09bffb5c4f34c558caa6e2b3be2e5cc0ace302"
+    "commit": "f9894bd666aa4205ce452d4ad2e3974e02e3226a",
+    "tree": "c057b66f461a0be0e4781e9fcd4daf8755aea6f2"
   },
   "units": [
     {
@@ -549,8 +549,8 @@
     {
       "source": "stdlib/std/stream.atto",
       "output": "library/std/stream.atto",
-      "source_sha256": "3b1bede7f5275df4afeb250c007e0c1af9d1ef5950accd8e5cb5a8145c323976",
-      "output_sha256": "3b1bede7f5275df4afeb250c007e0c1af9d1ef5950accd8e5cb5a8145c323976"
+      "source_sha256": "5f482693a85cbb406ca487067f07d7bc345021870fad66b04cdf7cce1e2d47ed",
+      "output_sha256": "5f482693a85cbb406ca487067f07d7bc345021870fad66b04cdf7cce1e2d47ed"
     },
     {
       "source": "stdlib/std/time.atto",

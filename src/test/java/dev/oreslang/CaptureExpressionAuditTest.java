@@ -112,9 +112,10 @@ final class CaptureExpressionAuditTest {
     void consumingTheCapturedOwnerCannotLeaveAReusableAlias() {
         rejectOwnership("""
                 define class Box as end
-                fnc ready(take! Box value):bool{return true;}
+                define class Keeper as val Box box; constructor(rebind Box box) { self.box = take! box; } end
+                fnc ready(rebind Box value):bool{val kept = new Keeper(take! value); return true;}
                 pub fnc main():void {
-                  if ready(new Box() as let value) { ready(value); fi
+                  if ready(new Box() as let value) { ready(take! value); fi
                   return;
                 }
                 """);
@@ -160,10 +161,10 @@ final class CaptureExpressionAuditTest {
         rejectOwnership("""
                 define class Box as end
                 fnc ready(borrow Box value):bool{return true;}
-                fnc consume(take! Box value):void{return;}
+                fnc consume(rebind Box value):void{return;}
                 fnc f():void {
                   val Box owner=new Box();
-                  if ready((rt borrow owner) as let view) {consume(owner);fi
+                  if ready((rt borrow owner) as let view) {consume(take! owner);fi
                   return;
                 }
                 """);
