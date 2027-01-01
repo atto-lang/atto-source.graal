@@ -13070,6 +13070,31 @@ public final class ActorRuntime implements AutoCloseable {
     }
 
     /**
+     * Shutdown closes new mail, then drains within a bound. A receive that has
+     * answered may still have its last step to run; once the runtime is closed that
+     * step is refused and its cleanup counts as incomplete. A receive that does not
+     * finish in time is revoked by the close, as before.
+     */
+    private void drainReceivesBeforeClose() {
+        if (closed.get()) return;
+        final List<ActorCell<?>> snapshot;
+        synchronized (runtimeLifecycleLock) {
+            snapshot = List.copyOf(actors.values());
+        }
+        for (ActorCell<?> cell : snapshot) {
+            synchronized (cell.lifecycleLock) {
+                if (!cell.finalized) cell.sealing = true;
+            }
+        }
+        long deadline = System.nanoTime() + CLOSE_WAIT_NANOS;
+        try {
+            for (ActorCell<?> cell : snapshot) cell.awaitReceivesInProgress(deadline);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
      * Finite linked-process mailbox drain, not the embedder's general close.
      * All callbacks/waits run outside admission locks. One deadline bounds
      * the cohort. A failed drain must not become a successful process exit.
@@ -13168,6 +13193,7 @@ public final class ActorRuntime implements AutoCloseable {
         if (finalizingActor.get() != null) {
             throw new IllegalStateException("runtime close cannot join its own actor retirement callback");
         }
+        drainReceivesBeforeClose();
         sealShutdownAdmission();
         // Seal SyncCell handles immediately, even if physical actor execution
         // cannot retire within CLOSE_WAIT_NANOS. This is an atomic flag only:
@@ -15418,6 +15444,20 @@ public final class ActorRuntime implements AutoCloseable {
             ref.retirementBarrier.await(Math.max(0L, remainingNanos), TimeUnit.NANOSECONDS);
         }
 
+        private void awaitReceivesInProgress(long deadline) throws InterruptedException {
+            synchronized (lifecycleLock) {
+                while (!finalized && !stopped.get()
+                        && (sourceReceiveSuspended || !sourceTaskMailbox.isEmpty()
+                                || sourceScheduler != null && carrierActive)) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) return;
+                    // The end of a step does not always notify, so look again soon.
+                    TimeUnit.NANOSECONDS.timedWait(lifecycleLock,
+                            Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(1)));
+                }
+            }
+        }
+
         private void cancelQueuedScheduleOnShutdown() {
             synchronized (lifecycleLock) {
                 if (scheduled.get() && !carrierActive) {
@@ -15657,6 +15697,9 @@ public final class ActorRuntime implements AutoCloseable {
                         gracefulTeardownRevoked = true;
                     }
                     fail(rejected);
+                    // fail() does nothing if the actor is already ending, and that end
+                    // may have been waiting for this turn only.
+                    sourceTaskCleanupQuiesced();
                     if (!closed.get()) throw rejected;
                 }
             }

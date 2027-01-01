@@ -54,6 +54,56 @@ final class ActorCloseWithQueuedTurnTest {
         assertFalse(resumed.get(), "no actor code runs after the close");
     }
 
+    /** Close takes no new mail, but a step that is already queued still gets its turn. */
+    @Test @Timeout(20)
+    void closeLetsAQueuedStepFinish() throws Exception {
+        var runtime = new ActorRuntime(IsolatePolicy.developer(), new ActorRuntime.DispatcherConfig(1, 1, 64));
+        var answer = new OresFuture<Void>();
+        var waiting = new CountDownLatch(1);
+        var resumed = new AtomicBoolean();
+        var actor = runtime.<String>spawnShared(() -> (message, context) -> {
+            runtime.startActorTask(resume -> {
+                if (!resume.initial()) {
+                    resumed.set(true);
+                    return OresScheduler.done(null);
+                }
+                waiting.countDown();
+                return OresScheduler.await(answer);
+            });
+        });
+        actor.send("start");
+        assertTrue(waiting.await(5, TimeUnit.SECONDS));
+
+        var held = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var holder = runtime.<String>spawnShared(() -> (message, context) -> {
+            if (!message.equals("hold")) return;
+            held.countDown();
+            release.await();
+        });
+        holder.send("hold");
+        assertTrue(held.await(5, TimeUnit.SECONDS));
+        answer.completeFromRuntime(null);
+
+        // The only carrier comes free once the close has begun to refuse mail.
+        var refusal = new AtomicReference<Throwable>();
+        var sender = Thread.ofPlatform().start(() -> {
+            try {
+                while (true) {
+                    holder.send("more");
+                    Thread.sleep(1);
+                }
+            } catch (Throwable refused) {
+                refusal.set(refused);
+                release.countDown();
+            }
+        });
+        runtime.close();
+        sender.join();
+        assertInstanceOf(ActorRuntime.ActorSealedException.class, refusal.get());
+        assertTrue(resumed.get(), "the queued step ran");
+    }
+
     /** The actor stops while its task's next step is being handed over, and then the step is refused. */
     @Test @Timeout(20)
     void theStoppingActorHearsOfATaskThatLetsGoLast() {
