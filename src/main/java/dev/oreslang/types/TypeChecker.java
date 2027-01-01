@@ -10106,6 +10106,11 @@ public final class TypeChecker {
                     } else if (result == null) {
                         result = actual;
                     } else {
+                        // "low" in one arm and "high" in another give a String.
+                        if (!actual.equals(result)) {
+                            actual = widenLiteralForInference(actual);
+                            result = widenLiteralForInference(result);
+                        }
                         requireReadonlyCapabilityPreserved(actual, result, "value match arm");
                         requireAssignable(actual, result, "value match arm");
                         requireAssignable(result, actual, "value match arm");
