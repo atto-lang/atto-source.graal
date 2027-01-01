@@ -429,7 +429,7 @@ public final class OwnershipChecker {
                     : Ast.ImportKind.ACTOR;
             boolean directlyNamed = name.equals(declaration.name());
             boolean imported = directlyNamed && program.imports().stream().anyMatch(use ->
-                    use.kind() == expectedKind && !use.wildcard()
+                    (use.kind() == expectedKind || expectedKind.isClass() && use.kind().isClass()) && !use.wildcard()
                             && use.names().contains(name)
                             && (use.namespace() == null
                                     || use.namespace().equals(name)));

@@ -50,7 +50,12 @@ public final class Ast {
         public Program(List<ModuleDecl> modules) { this(null, List.of(), modules); }
     }
 
-    public enum ImportKind { MODULE, ACTOR, CLASS, FUNCTION, INTERFACE, CONTRACT, TRAIT, STRUCT, TYPE, TYPES, ALL }
+    public enum ImportKind {
+        MODULE, ACTOR, CLASS, FUNCTION, INTERFACE, CONTRACT, TRAIT, STRUCT, TYPE, TYPES, ALL;
+
+        /** Whether the imported name is a class, or a struct, which is checked and run as one. */
+        public boolean isClass() { return this == CLASS || this == STRUCT; }
+    }
 
     public record ImportDecl(
             ImportKind kind,
@@ -2682,8 +2687,12 @@ public final class Ast {
     public record MemberExpr(Expr receiver, String member) implements Expr { }
     public record IndexExpr(Expr receiver, Expr index) implements Expr { }
 
-    public record NewExpr(TypeRef type, List<Expr> arguments) implements Expr {
+    /** {@code struct} marks the literal {@code P{x: 1}}, which is the only way to build a struct. */
+    public record NewExpr(TypeRef type, List<Expr> arguments, boolean struct) implements Expr {
         public NewExpr { arguments = List.copyOf(arguments); }
+        public NewExpr(TypeRef type, List<Expr> arguments) { this(type, arguments, false); }
+        /** The same expression with other arguments. */
+        public NewExpr with(List<Expr> replaced) { return new NewExpr(type, replaced, struct); }
     }
 
     /**
