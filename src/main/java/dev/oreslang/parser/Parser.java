@@ -8818,12 +8818,10 @@ public final class Parser {
             advance(); // <
             advance(); // -
             Ast.Expr rhs = parseExpression();
-            if (target instanceof Ast.NameExpr local && arrowSource(rhs) instanceof Ast.NameExpr source
-                    && source.name().equals(local.name())) {
-                throw error(previous(), "E_OWNERSHIP: '" + local.name()
-                        + "' cannot be set from itself (self-move)");
-            }
-            value = arrowValue(rhs);
+            // OwnershipChecker refuses a self-move; the wrapper tells it that an arrow was written.
+            boolean takesItself = target instanceof Ast.NameExpr local && rhs instanceof Ast.RuntimeCallExpr taken
+                    && taken.operation().equals("take") && taken.arguments().equals(List.of(local));
+            value = takesItself ? new Ast.RuntimeCallExpr("$binding_transfer", List.of(rhs)) : arrowValue(rhs);
         } else {
             consume(EQUAL, "expected '=' or explicit update operator");
             value = parseExpression();
@@ -8843,12 +8841,6 @@ public final class Parser {
         Ast.Expr source = value instanceof Ast.RuntimeCallExpr loan && loan.operation().equals("borrow")
                 && loan.arguments().size() == 1 ? loan.arguments().getFirst() : value;
         return new Ast.RuntimeCallExpr("$binding_transfer", List.of(source));
-    }
-
-    private static Ast.Expr arrowSource(Ast.Expr value) {
-        return value instanceof Ast.RuntimeCallExpr action && action.arguments().size() == 1
-                && java.util.Set.of("take", "borrow").contains(action.operation())
-                ? action.arguments().getFirst() : value;
     }
 
     private static boolean isFreshUpdateValue(Ast.Expr value) {
