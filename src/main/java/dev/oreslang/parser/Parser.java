@@ -1415,7 +1415,7 @@ public final class Parser {
                 if (matchContextualIdentifier("enum")) {
                     validateOnlyVisibilityModifiers(modifiers, "enums");
                     rejectCallableStructuralAnnotation(annotations, "enum declarations");
-                    rootDeclarations.add(parseTaggedEnum());
+                    rootDeclarations.add(parseTaggedEnum().withVisibility(modifiers.visibility));
                     rootDeclarations.addAll(pendingEnumMethods);
                     pendingEnumMethods.clear();
                     continue;
@@ -2339,7 +2339,7 @@ public final class Parser {
             if (matchContextualIdentifier("enum")) {
                 validateOnlyVisibilityModifiers(modifiers, "enums");
                 rejectCallableStructuralAnnotation(annotations, "enum declarations");
-                Ast.EnumDecl enumeration = parseTaggedEnum();
+                Ast.EnumDecl enumeration = parseTaggedEnum().withVisibility(modifiers.visibility);
                 if (!pendingEnumMethods.isEmpty()) {
                     pendingEnumMethods.clear();
                     throw error(previous(), "enum methods are supported only on root enum declarations");

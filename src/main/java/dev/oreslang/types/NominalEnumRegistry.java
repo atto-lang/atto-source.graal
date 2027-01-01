@@ -27,11 +27,19 @@ public final class NominalEnumRegistry {
         }
     }
 
-    /** @param parameters the type parameters, in the order of the declaration */
-    public record EnumType(String name, List<Ast.EnumParameter> parameters, List<Case> cases) {
+    /**
+     * @param parameters the type parameters, in the order of the declaration
+     * @param origin     the unit that declares an imported enum, or null for one of this file
+     */
+    public record EnumType(String name, List<Ast.EnumParameter> parameters, List<Case> cases, String origin) {
         public EnumType {
             parameters = List.copyOf(parameters);
             cases = List.copyOf(cases);
+        }
+
+        /** The name in the file that declares it: {@code Poll} for {@code lib.Poll}. */
+        public String declaredName() {
+            return origin == null ? name : name.substring(name.lastIndexOf('.') + 1);
         }
 
         public List<String> parameterNames() {
@@ -193,7 +201,7 @@ public final class NominalEnumRegistry {
                         source.payload(),
                         source.tag()));
             }
-            enums.put(name, new EnumType(name, enumeration.genericParameters(), cases));
+            enums.put(name, new EnumType(name, enumeration.genericParameters(), cases, enumeration.origin()));
         }
         requirePossibleValues(enums);
         return new Registry(enums, recursive(enums));

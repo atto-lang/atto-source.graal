@@ -431,7 +431,7 @@ public final class IncrementalCompiler {
                         normalizedImportResolutions);
                 TypeChecker.TypeCheckResult analysis =
                         TypeChecker.checkTypesWithLinkedMetadataWithDiagnostics(
-                                stagedParsed.get(id).rawProgram(),
+                                withImportedEnums(stagedParsed.get(id).rawProgram(), linkedModules),
                                 linked.classes(), linked.aliases(), contracts, linkedModules,
                                 linkedFunctions, strictAtto,
                                 dev.oreslang.runtime.AttoCheckedI64Profile.select(normalized.get(id), id),
@@ -517,10 +517,44 @@ public final class IncrementalCompiler {
         return linkedImportedModules(id, program, parsed, importResolutions, new java.util.IdentityHashMap<>());
     }
 
+    private static Ast.ModuleDecl withDeclarations(Ast.ModuleDecl module, List<Ast.Decl> declarations) {
+        return new Ast.ModuleDecl(module.name(), module.annotations(), module.contracts(),
+                declarations, module.visibility());
+    }
+
+    /**
+     * The public enums of the imported files, as declarations of this one under the
+     * names that it uses. So {@code lib.Poll.Ready} is found like a variant of its own.
+     */
+    private static Ast.Program withImportedEnums(Ast.Program program, Map<String, Ast.ModuleDecl> linkedModules) {
+        List<Ast.Decl> imported = new ArrayList<>();
+        for (Ast.ModuleDecl module : linkedModules.values()) {
+            for (Ast.Decl declaration : module.declarations()) {
+                if (declaration instanceof Ast.EnumDecl enumeration && enumeration.origin() != null
+                        && enumeration.visibility() == Ast.Visibility.PUBLIC) imported.add(enumeration);
+            }
+        }
+        if (imported.isEmpty()) return program;
+        List<Ast.ModuleDecl> modules = new ArrayList<>(program.modules());
+        int root = 0;
+        while (root < modules.size() && !modules.get(root).name().equals(Parser.ROOT_MODULE)) root++;
+        if (root == modules.size()) {
+            modules.add(new Ast.ModuleDecl(Parser.ROOT_MODULE, List.of(), List.of(), imported, Ast.Visibility.PRIVATE));
+        } else {
+            List<Ast.Decl> declarations = new ArrayList<>(modules.get(root).declarations());
+            declarations.addAll(imported);
+            modules.set(root, withDeclarations(modules.get(root), declarations));
+        }
+        return new Ast.Program(program.namespace(), program.imports(), modules, program.exports());
+    }
+
     /** Qualifies a module under its alias, and records which parameter each function parameter came from. */
     private static Ast.ModuleDecl qualifyLinkedModule(
-            String alias, Ast.ModuleDecl module, Map<Ast.Param, Ast.Param> origins) {
+            String alias, String unitId, Ast.ModuleDecl module, Map<Ast.Param, Ast.Param> origins) {
         Ast.ModuleDecl qualified = ForeignModuleQualifier.qualify(alias, module);
+        qualified = withDeclarations(qualified, qualified.declarations().stream()
+                .map(each -> each instanceof Ast.EnumDecl enumeration
+                        ? enumeration.importedAs(alias + "." + enumeration.name(), unitId) : each).toList());
         for (int i = 0; i < module.declarations().size(); i++) {
             if (!(module.declarations().get(i) instanceof Ast.FunctionDecl original)) continue;
             var linked = (Ast.FunctionDecl) qualified.declarations().get(i);
@@ -555,9 +589,21 @@ public final class IncrementalCompiler {
                             + "' is private and is not exported through 'import * as "
                             + imported.namespace() + "'");
                 }
+                java.util.Set<String> privateEnums = new java.util.HashSet<>();
+                for (Ast.ModuleDecl module : target.modules()) {
+                    for (Ast.Decl declaration : module.declarations()) {
+                        if (declaration instanceof Ast.EnumDecl enumeration
+                                && enumeration.visibility() != Ast.Visibility.PUBLIC) privateEnums.add(enumeration.name());
+                    }
+                }
+                String hidden = ImportedMemberScan.firstReference(program, imported.namespace(), privateEnums);
+                if (hidden != null) {
+                    throw new IllegalArgumentException("enum '" + hidden + "' in '" + imported.path()
+                            + "' is private; declare it with pub to use it as " + imported.namespace() + "." + hidden);
+                }
                 for (Ast.ModuleDecl module : Reexports.publicRoot(targetId, parsed, importResolutions)) {
                     if (onlyPrelude(module)) continue;
-                    Ast.ModuleDecl qualified = qualifyLinkedModule(imported.namespace(), module, origins);
+                    Ast.ModuleDecl qualified = qualifyLinkedModule(imported.namespace(), targetId, module, origins);
                     if (result.putIfAbsent(imported.namespace(), new Ast.ModuleDecl(imported.namespace(),
                             qualified.annotations(), qualified.contracts(), qualified.declarations(),
                             Ast.Visibility.PUBLIC)) != null) {
@@ -578,7 +624,7 @@ public final class IncrementalCompiler {
                 for (Ast.ModuleDecl module : target.modules()) {
                     if (module.name().equals(name)) {
                         String alias = dev.oreslang.imports.ImportRules.localName(imported, name);
-                        if (result.putIfAbsent(alias, qualifyLinkedModule(alias, module, origins)) != null) {
+                        if (result.putIfAbsent(alias, qualifyLinkedModule(alias, targetId, module, origins)) != null) {
                             throw new IllegalArgumentException(
                                     "duplicate imported module binding '" + alias + "'");
                         }

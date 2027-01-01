@@ -1258,13 +1258,28 @@ public final class Ast {
     /** Closed nominal enum case. The positive tag is declaration identity metadata. */
     public record EnumCase(String name, TypeRef payload, int tag) { }
 
-    /** Closed nominal enum declaration used by compiler-owned exhaustive matching. */
-    public record EnumDecl(String name, List<EnumParameter> genericParameters, List<EnumCase> cases) implements Decl {
+    /**
+     * Closed nominal enum declaration used by compiler-owned exhaustive matching.
+     *
+     * @param origin the unit that declares it, or null for an enum of this file. An
+     *               imported one has the name that this file uses, such as {@code lib.Poll}.
+     */
+    public record EnumDecl(String name, Visibility visibility, List<EnumParameter> genericParameters,
+                           List<EnumCase> cases, String origin) implements Decl {
         public EnumDecl {
             genericParameters = List.copyOf(genericParameters);
             cases = List.copyOf(cases);
         }
         public EnumDecl(String name, List<EnumCase> cases) { this(name, List.of(), cases); }
+        public EnumDecl(String name, List<EnumParameter> genericParameters, List<EnumCase> cases) {
+            this(name, Visibility.PRIVATE, genericParameters, cases, null);
+        }
+        public EnumDecl withVisibility(Visibility visibility) {
+            return new EnumDecl(name, visibility, genericParameters, cases, origin);
+        }
+        public EnumDecl importedAs(String name, String origin) {
+            return new EnumDecl(name, visibility, genericParameters, cases, origin);
+        }
     }
 
     /** A type parameter of an enum. {@code equatable} is the bound {@code Eq}. */

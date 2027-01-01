@@ -1945,7 +1945,7 @@ public final class TypeChecker {
                         Set<String> aliasGenerics = uniqueGenerics(alias.genericParameters(), "type alias " + alias.name());
                         requireDeclaredAliasNames(alias, alias.target(), aliasGenerics);
                         resolve(alias.target(), aliasGenerics, null);
-                    } else if (decl instanceof Ast.EnumDecl enumeration) {
+                    } else if (decl instanceof Ast.EnumDecl enumeration && enumeration.origin() == null) {
                         Set<String> parameters = Set.copyOf(
                                 nominalEnums.requireEnum(enumeration.name()).parameterNames());
                         for (Ast.EnumCase variant : enumeration.cases()) {
@@ -7903,14 +7903,22 @@ public final class TypeChecker {
                         && nominalEnums.enums().containsKey(enumReceiver.name())) {
                     // Enum body methods are lowered to `Enum$method(Enum self, ...)`.
                     String lowered = enumReceiver.name() + "$" + member.member();
-                    if (findSingleFunction(lowered) == null) {
+                    int alias = nominalEnums.requireEnum(enumReceiver.name()).origin() == null
+                            ? -1 : lowered.lastIndexOf('.', enumReceiver.name().length());
+                    Ast.ModuleDecl home = alias < 0 ? null : linkedModuleDeclarations.get(lowered.substring(0, alias));
+                    String imported = lowered.substring(alias + 1);
+                    if (alias < 0 ? findSingleFunction(lowered) == null
+                            : home == null || home.declarations().stream().noneMatch(declaration ->
+                                    declaration instanceof Ast.FunctionDecl fn && fn.name().equals(imported))) {
                         throw new IllegalArgumentException("enum " + enumReceiver.name()
                                 + " has no method '" + member.member() + "'");
                     }
                     List<Ast.Expr> bound = new ArrayList<>();
                     bound.add(member.receiver());
                     bound.addAll(call.arguments());
-                    return typeOf(new Ast.CallExpr(new Ast.NameExpr(lowered), call.typeArguments(),
+                    Ast.Expr callee = alias < 0 ? new Ast.NameExpr(lowered)
+                            : new Ast.MemberExpr(new Ast.NameExpr(lowered.substring(0, alias)), imported);
+                    return typeOf(new Ast.CallExpr(callee, call.typeArguments(),
                             call.typeArgumentsPresent(), bound, call.origin()), env, generics, self);
                 }
                 if (member.member().equals("unwrap_all")

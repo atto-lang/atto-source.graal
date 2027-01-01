@@ -6,10 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.oreslang.ast.Ast;
 import dev.oreslang.parser.Parser;
+import dev.oreslang.runtime.ExecutionProfile;
+import dev.oreslang.runtime.IsolatePolicy;
+import dev.oreslang.runtime.LinkedProgramRunner;
 import dev.oreslang.types.OwnershipChecker;
 import dev.oreslang.types.ReturnCleanupChecker;
 import dev.oreslang.types.TypeChecker;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.stream.Stream;
@@ -64,6 +68,27 @@ final class OwningEnumProgramsTest {
         String source = Files.readString(program);
         String message = String.valueOf(assertThrows(RuntimeException.class, () -> check(source)).getMessage());
         assertTrue(message.contains(note(source, "expect")), message);
+    }
+
+    static Stream<Path> importsPass() throws IOException { return programs("imports/pass"); }
+
+    static Stream<Path> importsReject() throws IOException { return programs("imports/reject"); }
+
+    /** Enums of another file, under the names that the importing file uses for them. */
+    @ParameterizedTest
+    @MethodSource("importsPass")
+    void runsWithEnumsOfAnotherFile(Path program) throws Exception {
+        var result = LinkedProgramRunner.runWithExitStatus(program, IsolatePolicy.developer(),
+                ExecutionProfile.serverJit(), OutputStream.nullOutputStream(), OutputStream.nullOutputStream());
+        assertEquals(Integer.parseInt(note(Files.readString(program), "exit")), result.exitStatus());
+    }
+
+    @ParameterizedTest
+    @MethodSource("importsReject")
+    void refusesWrongUseOfEnumsOfAnotherFile(Path program) throws Exception {
+        String message = String.valueOf(assertThrows(Exception.class,
+                () -> LinkedProgramRunner.validate(program)).getMessage());
+        assertTrue(message.contains(note(Files.readString(program), "expect")), message);
     }
 
     /** A generic function that copies a field out of a lent enum needs a type that can be copied. */

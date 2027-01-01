@@ -1150,10 +1150,12 @@ public final class OresEvalRootNode extends RootNode {
             Ast.TypeAliasDecl alias = findTypeAlias(type.name());
             if (alias != null) return alias.genericParameters().isEmpty() ? readMessage(value, alias.target(), caseOnly) : value;
             if (nominalEnums.enums().containsKey(type.name())) {
-                if (!(value instanceof NominalEnumValue made) || !made.enumName().equals(type.name())) return null;
+                NominalEnumRegistry.EnumType wanted = nominalEnums.requireEnum(type.name());
+                if (!(value instanceof NominalEnumValue made) || !made.enumName().equals(wanted.declaredName())) return null;
                 NominalEnumRegistry.Case known = nominalEnums.caseOrNull(type.name() + "." + made.variant());
                 if (known == null) return null;
-                if (made.ownerUnitId().equals(codeUnitId)) return made.tag() == known.tag() ? made : null;
+                if (isOfEnum(made, wanted)) return made.tag() == known.tag() ? made : null;
+                if (wanted.origin() != null) return null;
                 if (!(context.linkedCodeUnit(made.ownerUnitId()) instanceof Evaluator maker)
                         || !enumDefinition(made, caseOnly).equals(maker.enumDefinition(made, caseOnly))) return null;
                 return new NominalEnumValue(codeUnitId, type.name(), made.variant(), known.tag(), made.payload());
@@ -1594,7 +1596,7 @@ public final class OresEvalRootNode extends RootNode {
                 cases.put(each.name(), new SourceActorCheckpointCodecV1.Case(each.tag(), record, fields));
             }
             var shape = new SourceActorCheckpointCodecV1.EnumShape(
-                    codeUnitId, enumeration.name(), cases, ReadonlyRecordValue::new);
+                    homeUnit(enumeration), enumeration.declaredName(), cases, ReadonlyRecordValue::new);
             enumShapes.put(enumeration.name(), shape);
             return new SourceActorCheckpointCodecV1.Field(name, shape);
         }
@@ -13541,6 +13543,23 @@ public final class OresEvalRootNode extends RootNode {
             return parameterOrder(arguments, List.copyOf(values));
         }
 
+        private String homeUnit(NominalEnumRegistry.EnumType enumeration) {
+            return enumeration.origin() == null ? codeUnitId : normalizeUnitId(enumeration.origin());
+        }
+
+        private boolean isOfEnum(NominalEnumValue value, NominalEnumRegistry.EnumType enumeration) {
+            return value.enumName().equals(enumeration.declaredName())
+                    && value.ownerUnitId().equals(homeUnit(enumeration));
+        }
+
+        /** The name that this file has for the enum of a value, or null if it has none. */
+        private String localEnumName(NominalEnumValue value) {
+            NominalEnumRegistry.EnumType own = nominalEnums.enums().get(value.enumName());
+            if (own != null && isOfEnum(value, own)) return own.name();
+            return nominalEnums.enums().values().stream().filter(each -> isOfEnum(value, each))
+                    .map(NominalEnumRegistry.EnumType::name).findFirst().orElse(null);
+        }
+
         /** The variant that an expression names, unless a local binding has the first name of it. */
         private NominalEnumRegistry.Case freeVariant(Ast.Expr expression, Env env) {
             NominalEnumRegistry.Case variant = nominalEnums.enums().isEmpty() ? null : nominalEnums.caseOrNull(expression);
@@ -13569,9 +13588,10 @@ public final class OresEvalRootNode extends RootNode {
                             variantPayload(enumCase, null),
                             args.getFirst(),
                             "enum constructor " + enumCase.qualifiedName());
+            NominalEnumRegistry.EnumType enumeration = nominalEnums.requireEnum(enumCase.owner());
             return new NominalEnumValue(
-                    codeUnitId,
-                    enumCase.owner(),
+                    homeUnit(enumeration),
+                    enumeration.declaredName(),
                     enumCase.name(),
                     enumCase.tag(),
                     payload);
@@ -15121,12 +15141,14 @@ public final class OresEvalRootNode extends RootNode {
                 return (long) text.codePointCount(0, text.length());
             }
             if (receiver instanceof NominalEnumValue nominal) {
-                Ast.FunctionDecl enumMethod = findSingleFunction(nominal.enumName() + "$" + name);
+                Evaluator home = nominal.ownerUnitId().equals(codeUnitId) ? this
+                        : context.linkedCodeUnit(nominal.ownerUnitId()) instanceof Evaluator maker ? maker : this;
+                Ast.FunctionDecl enumMethod = home.findSingleFunction(nominal.enumName() + "$" + name);
                 if (enumMethod != null) return (Invokable) args -> {
                     List<Object> bound = new ArrayList<>(args.size() + 1);
                     bound.add(receiver);
                     bound.addAll(args);
-                    return callFunction(enumMethod, bound);
+                    return home.callFunction(enumMethod, bound);
                 };
             }
             if (receiver instanceof dev.oreslang.runtime.OresJsonValue json) {
@@ -18598,7 +18620,7 @@ public final class OresEvalRootNode extends RootNode {
             if (pattern instanceof Ast.TypePattern typed && typed.binding() != null
                     && value instanceof NominalEnumValue made && !typed.type().isComplement()
                     && typed.type().arguments().isEmpty()
-                    && nominalEnums.patternCase(typed.type().name(), made.enumName()) != null) {
+                    && nominalEnums.patternCase(typed.type().name(), localEnumName(made)) != null) {
                 // `on Ready as r` gives the fields of the variant one name.
                 return patternMatches(new Ast.ConstructorPattern(typed.type().name(),
                         List.of(new Ast.BindingPattern(typed.binding()))), value, bindings);
@@ -18662,11 +18684,10 @@ public final class OresEvalRootNode extends RootNode {
             if (pattern instanceof Ast.ConstructorPattern constructor) {
                 String name = constructor.constructor();
                 NominalEnumRegistry.Case enumCase = nominalEnums.patternCase(
-                        name, value instanceof NominalEnumValue made ? made.enumName() : null);
+                        name, value instanceof NominalEnumValue made ? localEnumName(made) : null);
                 if (enumCase != null) {
                     if (!(value instanceof NominalEnumValue nominal)
-                            || !nominal.ownerUnitId().equals(codeUnitId)
-                            || !nominal.enumName().equals(enumCase.owner())
+                            || !isOfEnum(nominal, nominalEnums.requireEnum(enumCase.owner()))
                             || !nominal.variant().equals(enumCase.name())
                             || nominal.tag() != enumCase.tag()) {
                         return false;
@@ -18920,13 +18941,12 @@ public final class OresEvalRootNode extends RootNode {
                     nominalEnums.enums().get(name);
             if (enumeration != null) {
                 if (!(value instanceof NominalEnumValue nominal)
-                        || !nominal.ownerUnitId().equals(codeUnitId)
-                        || !nominal.enumName().equals(name)) {
+                        || !isOfEnum(nominal, enumeration)) {
                     return false;
                 }
                 NominalEnumRegistry.Case enumCase =
                         nominalEnums.caseOrNull(
-                                nominal.enumName() + "." + nominal.variant());
+                                enumeration.name() + "." + nominal.variant());
                 if (enumCase == null || enumCase.tag() != nominal.tag()) {
                     return false;
                 }
@@ -19470,13 +19490,12 @@ public final class OresEvalRootNode extends RootNode {
                     nominalEnums.enums().get(declared.name());
             if (enumType != null) {
                 if (!(value instanceof NominalEnumValue nominal)
-                        || !nominal.ownerUnitId().equals(codeUnitId)
-                        || !nominal.enumName().equals(enumType.name())) {
+                        || !isOfEnum(nominal, enumType)) {
                     throw returnTypeMismatch(callable, declared, value);
                 }
                 NominalEnumRegistry.Case enumCase =
                         nominalEnums.caseOrNull(
-                                nominal.enumName() + "." + nominal.variant());
+                                enumType.name() + "." + nominal.variant());
                 if (enumCase == null || enumCase.tag() != nominal.tag()) {
                     throw returnTypeMismatch(callable, declared, value);
                 }
