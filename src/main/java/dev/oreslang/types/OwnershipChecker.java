@@ -841,7 +841,7 @@ public final class OwnershipChecker {
             validateCopyPolicyAnnotations(field.annotations(), "field " + klass.name() + "." + field.name());
         }
         rejectBorrowedFields(klass);
-        var init = dev.oreslang.runtime.ActorStartupProfile.init(klass);
+        var init = dev.oreslang.runtime.ActorStartupProfile.init(klass, this::isCopyEnum);
         if (init != null) {
             for (var parameter : init.parameters()) {
                 if (!isCopyType(parameter.type()))
@@ -4903,7 +4903,8 @@ public final class OwnershipChecker {
                 Ast.ClassDecl actor = findClass(created.type().name());
                 if (actor == null || actor.actorKind() == Ast.ActorKind.NONE)
                     throw error(E_UNSUPPORTED, "actor spawn target requires a resolved actor declaration");
-                var parameters = dev.oreslang.runtime.ActorStartupProfile.requireArity(actor, created.arguments().size());
+                var parameters = dev.oreslang.runtime.ActorStartupProfile.requireArity(
+                        actor, created.arguments().size(), this::isCopyEnum);
                 for (int i = 0; i < parameters.size(); i++) {
                     var argument = created.arguments().get(i);
                     ValueInfo value = checkExpr(argument, scope, false);
@@ -10708,12 +10709,12 @@ public final class OwnershipChecker {
                 definePatternAliases(field.value(), type, isCopyType(type) ? null : source, destination);
                 continue;
             }
+            // An ActorRef is a handle: a copy of it does not own the actor either.
             if (type == null || type.inferArguments()
-                    || !type.arguments().isEmpty()
-                    || !java.util.Set.of(
-                            "int", "bool", "Bool", "string", "String", "Symbol")
-                            .contains(type.name())
-                    && !nominalEnums.enums().containsKey(type.name())
+                    || !isVerifiedActorReference(type) && !nominalEnums.enums().containsKey(type.name())
+                            && (!type.arguments().isEmpty()
+                            || !java.util.Set.of("int", "bool", "Bool", "string", "String", "Symbol", "float")
+                                    .contains(type.name()))
                     || kindOfType(type) != ValueKind.COPY) {
                 throw error(E_BORROW, "record field pattern cannot capture a borrowed, "
                         + "hidden or move-only value: " + field.name());
@@ -10733,7 +10734,7 @@ public final class OwnershipChecker {
                     subjectType.isBorrow()
                             ? subjectType.borrowedTarget()
                             : subjectType;
-            if (!domain.name().equals(enumCase.owner())) {
+            if (!isOfEnum(domain, enumCase.owner())) {
                 throw error(E_ARITY, 
                         "enum case " + enumCase.qualifiedName()
                                 + " does not belong to match subject "
@@ -10757,6 +10758,17 @@ public final class OwnershipChecker {
             return List.of(subjectType.arguments().getFirst());
         }
         return List.of();
+    }
+
+    /** The inferred type of a local may also be one case of the enum, or a union of its cases. */
+    private boolean isOfEnum(Ast.TypeRef type, String enumName) {
+        if (type.isUnion()) {
+            return !type.arguments().isEmpty()
+                    && type.arguments().stream().allMatch(each -> isOfEnum(each, enumName));
+        }
+        NominalEnumRegistry.Case made = nominalEnums.caseOrNull(type.name());
+        return !type.isBorrow()
+                && (made == null ? type.name() : made.owner()).equals(enumName);
     }
 
     private static boolean isTryWriteResult(Ast.TypeRef type) {
@@ -13654,6 +13666,10 @@ public final class OwnershipChecker {
             }
         }
         stack.remove(klass);
+    }
+
+    private boolean isCopyEnum(String name) {
+        return nominalEnums.enums().containsKey(name) && isCopyType(Ast.TypeRef.simple(name));
     }
 
     private boolean isCopyType(Ast.TypeRef type) {
