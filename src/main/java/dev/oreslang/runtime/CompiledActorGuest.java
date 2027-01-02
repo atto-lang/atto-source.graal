@@ -126,6 +126,15 @@ public final class CompiledActorGuest {
         });
     }
 
+    /** A compiled task begins where it was created. The immediate caller takes
+     * its handle and joins the child through CompiledFrame.awaitTask. */
+    public TaskHandle<Object> startTask(CompiledFrame child) {
+        var driver = new CompiledFrame.Driver(runtime, child);
+        return ActorRuntime.inActorExecution()
+                ? runtime.startTrackedActorTask(driver)
+                : OresScheduler.requireCurrent().startTracked(driver);
+    }
+
     /** Runs a receive that can wait. Until it ends, a serial actor takes no other message. */
     public void receive(CompiledFrame receive) {
         var result = runtime.startActorReceiveTask(new CompiledFrame.Driver(runtime, receive));
