@@ -268,6 +268,63 @@ final class CompiledActorDeployTest {
         assertFalse(Files.readString(errors).contains("went back"));
     }
 
+    /** Version 2 of PROGRAM: both fields have new names, and there is one more. */
+    private static String renamed(String visits) {
+        return PROGRAM.replace("ROUNDS", "1").replace(" v1 ", " v2 ").replace("s.total", "s.visits").replace("s.name", "s.label")
+                .replace("state { let int total = 0; let String name = \"\"; }", """
+                        state { let int visits = 0; let String label = ""; let bool moved = false; }
+                          upgrade from (String name, int total) as |old, s| -> {
+                            s.visits = VISITS;
+                            s.label = if old.total > 0 then old.name + "!" else old.name fi;
+                            s.moved = true;
+                          }
+                          downgrade to (int total, String name) as |now, s| -> {
+                            s.total = now.visits;
+                            s.name = if now.moved then "back" else now.label fi;
+                          }""".replace("VISITS", visits));
+    }
+
+    @Test void upgradeBlocksCarryTheStateThereAndBack() throws Exception {
+        Running running = start(PROGRAM.replace("ROUNDS", "20000"));
+        var operator = running.operator("Cart");
+        await(() -> running.versions().size() == 8);
+        operator.operate(0, "stage", stage(image(renamed("old.total"), "Cart")));
+        operator.operate(0, "traffic", "--percent", "100");
+        await(() -> operator.own("draining").equals("0"));
+        int then = running.lines().size();
+        await(() -> running.lines().size() > then + 100);
+        int until = running.lines().size();
+        operator.operate(0, "rollback");
+        await(() -> operator.own("draining").equals("0"));
+        int after = running.lines().size();
+        await(() -> running.lines().size() > after + 100);
+        running.process.destroyForcibly().waitFor();
+        // The state of each cart counts on under three names, of which each tells which block gave it.
+        Map<String, Integer> totals = new HashMap<>();
+        assertTrue(running.lines().subList(then, until).stream().allMatch(line -> line.contains("! v2 ")), () -> running.lines().get(then));
+        assertTrue(running.lines().subList(after, running.lines().size()).stream().allMatch(line -> line.startsWith("back v1 ")), () -> running.lines().get(after));
+        for (String line : running.lines()) {
+            String[] words = line.split(" ");
+            totals.merge(words[2], 1, Integer::sum);
+        }
+        // Eight carts that each count 1, 2, 3 and so on print each number eight times, but for the last ones.
+        int full = totals.keySet().stream().mapToInt(Integer::parseInt).max().orElseThrow() - 20;
+        for (int number = 1; number <= full; number++) assertEquals(8, totals.get(String.valueOf(number)), "number " + number);
+    }
+
+    @Test void aBlockThatFailsLeavesTheActorAsItWas() throws Exception {
+        Running running = start(PROGRAM.replace("ROUNDS", "20000"));
+        var operator = running.operator("Cart");
+        await(() -> running.versions().size() == 8);
+        operator.operate(0, "stage", stage(image(renamed("Integer.div_trunc(7, old.total - old.total)"), "Cart")));
+        operator.operate(0, "traffic", "--percent", "100");
+        await(() -> operator.own("candidate_unhealthy").equals("8"));
+        int then = running.lines().size();
+        await(() -> running.lines().size() > then + 100);
+        assertEquals(Set.of("v1"), Set.copyOf(running.versions().values()));
+        running.countWithoutGaps();
+    }
+
     /** atto-deploy with the compiler of this repository: it finds out what changed, builds it and brings it there. */
     @Test @EnabledIfEnvironmentVariable(named = "ATTO_DEPLOY", matches = ".+") void aReleaseBuildsFromSource() throws Exception {
         String program = PROGRAM.replace("ROUNDS", "20000");
@@ -281,6 +338,20 @@ final class CompiledActorDeployTest {
         tool(0, "release", running, first, "--from", second.toString());
         await(() -> Set.copyOf(running.versions().values()).equals(Set.of("v1")));
         running.countWithoutGaps();
+    }
+
+    /** UPGRADE-06 in atto-spec conformance/actor-hot-upgrade-v1.json. */
+    @Test @EnabledIfEnvironmentVariable(named = "ATTO_DEPLOY", matches = ".+") void onlyActorsCanBeDeployed() throws Exception {
+        Running running = start(PROGRAM.replace("ROUNDS", "20000"));
+        var operator = running.operator("Cart");
+        String before = operator.own("epoch");
+        for (String program : List.of("pub fnc Cart(int n): int { return n * 2; }\n\npub fnc main(): int { return Cart(4); }\n",
+                "define class Cart as\n  let int n = 1;\n  pub twice(): int { return self.n * 2; }\nend\n\npub fnc main(): int { val c = new Cart(); return c.twice(); }\n")) {
+            String answer = tool(2, "stage", running, source(program), "--cohort", "Cart");
+            assertTrue(answer.contains("unknown actor Cart") && answer.contains("no action taken"), answer);
+        }
+        assertEquals(List.of("none", before), List.of(operator.own("candidate"), operator.own("epoch")));
+        assertTrue(running.versions().values().stream().allMatch("v1"::equals));
     }
 
     private static String tool(int code, String verb, Running running, Path source, String... options) throws Exception {
