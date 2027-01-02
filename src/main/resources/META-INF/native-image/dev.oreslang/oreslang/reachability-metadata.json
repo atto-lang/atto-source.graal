@@ -1,4 +1,100 @@
 {
+  "foreign": {
+    "downcalls": [
+      {
+        "returnType": "int",
+        "parameterTypes": [
+          "int",
+          "void*",
+          "int",
+          "int"
+        ],
+        "options": {
+          "captureCallState": true,
+          "firstVariadicArg": 3
+        }
+      },
+      {
+        "returnType": "long long",
+        "parameterTypes": [
+          "long long",
+          "long long",
+          "void*",
+          "void*",
+          "long long"
+        ],
+        "options": {
+          "captureCallState": true,
+          "firstVariadicArg": 1
+        }
+      },
+      {
+        "returnType": "int",
+        "parameterTypes": [
+          "int",
+          "void*"
+        ],
+        "options": {
+          "captureCallState": true
+        }
+      },
+      {
+        "returnType": "int",
+        "parameterTypes": [
+          "int",
+          "void*",
+          "void*",
+          "int"
+        ],
+        "options": {
+          "captureCallState": true
+        }
+      },
+      {
+        "returnType": "long long",
+        "parameterTypes": [
+          "int",
+          "void*",
+          "long long"
+        ],
+        "options": {
+          "captureCallState": true
+        }
+      },
+      {
+        "returnType": "int",
+        "parameterTypes": [
+          "int"
+        ],
+        "options": {
+          "captureCallState": true
+        }
+      },
+      {
+        "returnType": "int",
+        "parameterTypes": [
+          "int",
+          "void*",
+          "int",
+          "void*"
+        ],
+        "options": {
+          "captureCallState": true
+        }
+      },
+      {
+        "returnType": "int",
+        "parameterTypes": [
+          "int",
+          "void*",
+          "int"
+        ],
+        "options": {
+          "captureCallState": true
+        }
+      }
+    ]
+  },
   "jni": [
     {
       "type": "java.lang.IllegalStateException",
@@ -29,7 +125,37 @@
       ]
     }
   ],
+  "reflection": [
+    {
+      "type": "java.lang.Long",
+      "methods": [
+        {
+          "name": "sum",
+          "parameterTypes": [
+            "long",
+            "long"
+          ]
+        }
+      ]
+    }
+  ],
   "resources": [
+    {
+      "module": "dev.oreslang",
+      "glob": "dev/oreslang/shared/lock.json"
+    },
+    {
+      "module": "dev.oreslang",
+      "glob": "dev/oreslang/shared/core/reactive.atto"
+    },
+    {
+      "module": "dev.oreslang",
+      "glob": "dev/oreslang/shared/alloc/reactive.atto"
+    },
+    {
+      "module": "dev.oreslang",
+      "glob": "dev/oreslang/shared/std/reactive.atto"
+    },
     {
       "module": "dev.oreslang",
       "glob": "dev/oreslang/lib/core/utf8_width_v1.atto"

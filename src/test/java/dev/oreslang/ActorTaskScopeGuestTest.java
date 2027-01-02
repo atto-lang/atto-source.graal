@@ -57,6 +57,31 @@ final class ActorTaskScopeGuestTest {
     }
 
     @ParameterizedTest @ValueSource(strings = {"serial", "isolated", "shared"})
+    void actorTasksMayCallFileFunctionsAcrossSuspension(String kind) throws Exception {
+        assertEquals("42\n", run("""
+                fnc twice(int n): int { return n * 2; }
+                susp fnc later(int n): int {
+                  await process.sleep_async(1);
+                  return twice(n);
+                }
+                define %s actor Worker as
+                  susp receive(ActorMail<int> mail): void {
+                    val n = mail.value;
+                    val work = task<int> { return await later(n); };
+                    val answer = await work;
+                    stdio.println(to_string(answer));
+                  }
+                end
+                pub susp fnc main(): void {
+                  val w = await spawn Worker();
+                  w.send(21);
+                  stop! w;
+                  await w.get_done();
+                }
+                """.formatted(kind)));
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"serial", "isolated", "shared"})
     void aScopeWaitsForItsChildren(String kind) throws Exception {
         assertEquals("child\nafter\nended\n", receive(kind, """
                 task scope {
@@ -140,8 +165,8 @@ final class ActorTaskScopeGuestTest {
                 """));
     }
 
-    /** One receive waits in a scope while the other one crashes the actor. */
-    @Test void aCrashedActorCleansUpItsOpenScope() throws Exception {
+    /** One receive waits in a scope while the other one fails, which restarts the actor. */
+    @Test void aReceiveThatFailsCleansUpTheOpenScopeOfAnother() throws Exception {
         assertEquals("open\nchild\nover\n", run("define isolated actor Worker as\n" + LEAVES + """
                   susp receive(ActorMail<int> mail): void {
                     val n = mail.value;
@@ -159,7 +184,8 @@ final class ActorTaskScopeGuestTest {
                   worker.send(1);
                   await process.sleep_async(300);
                   worker.send(2);
-                  try { await worker.get_done(); } catch (e) { }
+                  stop! worker;
+                  await worker.get_done();
                   stdio.println("over");
                 }
                 """));
@@ -214,5 +240,29 @@ final class ActorTaskScopeGuestTest {
         StringBuilder all = new StringBuilder();
         for (Throwable t = refused; t != null; t = t.getCause()) all.append(t.getMessage()).append('\n');
         assertTrue(all.toString().contains("task scope is not enabled inside untrusted actors"), all.toString());
+    }
+
+    @Test void suspendedActorCallsResumeBothInvocationStacks() throws Exception {
+        String result = run("""
+                susp fnc down(int n): int {
+                  if n eq 0 do await process.sleep_async(5); return 0; fi
+                  val int rest = await down(n - 1);
+                  return rest + 1;
+                }
+                define actor Worker receives int as
+                  susp receive(ActorMail<int> mail): void {
+                    val int depth = await down(mail.value);
+                    stdio.println(to_string(mail.value) + " " + to_string(depth));
+                    return;
+                  }
+                end
+                pub fnc main(): int {
+                  val worker = spawn Worker();
+                  worker.send(2500);
+                  worker.send(2501);
+                  return 0;
+                }
+                """);
+        assertEquals(java.util.List.of("2500 2500", "2501 2501"), result.lines().sorted().toList());
     }
 }

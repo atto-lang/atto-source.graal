@@ -51,6 +51,8 @@ public final class OresContext implements AutoCloseable {
     private final AsyncRuntime asyncRuntime;
     private final RuntimeGarbageCollector garbageCollector;
     private final AsyncNativeIo nativeIo = new AsyncNativeIo();
+    private final HostFiles hostFiles = new HostFiles(this);
+    public HostFiles hostFiles() { return hostFiles; }
     private final SourceSqlite sourceSqlite = new SourceSqlite(this);
     public SourceSqlite sourceSqlite() { return sourceSqlite; }
     private final SourceStdin sourceStdin = new SourceStdin();
@@ -769,6 +771,15 @@ public final class OresContext implements AutoCloseable {
         com.oracle.truffle.api.TruffleSafepoint.setBlockedThreadInterruptible(
                 location, AsyncRuntime::awaitCancelledTurns, asyncRuntime);
         return actors.workerFailed();
+    }
+
+    /** One line on stderr. Output that is closed or full drops it: a report must not fail an actor. */
+    public void reportActorFailure(String line) {
+        try {
+            asyncStderr.logAsync(line + "\n");
+        } catch (RuntimeException unavailable) {
+            // Nothing is left that could take the report.
+        }
     }
 
     private void executeRootTurn(Runnable turn) {
