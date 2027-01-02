@@ -8940,7 +8940,7 @@ public final class OwnershipChecker {
         }
         // The name of a declared function is not an owner that the call could give up.
         if (param.receives() != null && !param.type().isBorrow() && kindOfType(param.type()) != ValueKind.COPY
-                && lendsPlace(arg) && selectedFunction(arg, scope, true) == null
+                && lendsPlace(arg) && selectedFunction(arg, scope, true) == null && freeVariant(arg, scope) == null
                 && !(arg instanceof Ast.NameExpr none && none.name().equals("None") && scope.lookup("None") == null)) {
             checkExpr(arg, scope, false);
             throw error(E_OWNERSHIP, callable + " argument " + position

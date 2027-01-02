@@ -1938,6 +1938,7 @@ public final class TypeChecker {
             currentLexicalModule = module.name();
             try {
                 validateModuleValueNamespace(module);
+                requirePublicEnums(program, module);
                 checkModuleAdherence(module);
                 for (Ast.Decl decl : module.declarations()) {
                     if (decl instanceof Ast.FunctionDecl fn) checkFunction(module.name(), fn);
@@ -2011,6 +2012,20 @@ public final class TypeChecker {
                         if (visited.add(callee)) pending.addLast(callee);
                     }
                 }
+            }
+        }
+    }
+
+    /** Inside the module the name is one token, so only the other modules can write `paint.Color` this way. */
+    private static void requirePublicEnums(Ast.Program program, Ast.ModuleDecl module) {
+        if (module.name().equals(Parser.ROOT_MODULE)) return;
+        Set<String> hidden = dev.oreslang.compiler.ImportedMemberScan.privateEnums(module);
+        for (Ast.ModuleDecl other : hidden.isEmpty() ? List.<Ast.ModuleDecl>of() : program.modules()) {
+            if (other == module) continue;
+            String used = dev.oreslang.compiler.ImportedMemberScan.firstReference(other, module.name(), hidden);
+            if (used != null) {
+                throw new IllegalArgumentException("module '" + module.name() + "' does not export '" + used
+                        + "'; it is private to that module");
             }
         }
     }
