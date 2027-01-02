@@ -6,6 +6,7 @@ on:
       - "src/main/java/dev/oreslang/parser/Parser.java"
       - "src/main/java/dev/oreslang/parser/Lexer.java"
       - "src/main/java/dev/oreslang/compiler/StaticNominalAotCompiler.java"
+      - "tools/SignalImportCheck.java"
       - "library/*/reactive.atto"
       - ".github/workflows/signal-frontend.yml"
 permissions:
@@ -44,3 +45,8 @@ jobs:
           done
       - name: Check direct JAR and Native Image outcomes
         run: python3 cases/tools/reactive_jvm.py direct spec --native-image
+      - name: Check direct library import boundaries
+        run: |
+          set -euo pipefail
+          cp="target/classes:$(cat target/shared-stdlib-classpath)"
+          java --enable-native-access=ALL-UNNAMED -cp "$cp" tools/SignalImportCheck.java
