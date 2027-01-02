@@ -306,7 +306,7 @@ final class ValueMatchExpressionTest {
             }
             fnc last(int level): String {
                 let word = match level over on 0 -> other(), on _ -> "last" end;
-                word = word + "!";
+                set word <- word + "!";
                 return word;
             }
             fnc both(bool loud): String {
