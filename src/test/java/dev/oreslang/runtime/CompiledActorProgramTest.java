@@ -217,7 +217,7 @@ final class CompiledActorProgramTest {
                     default -> { return ((TaskHandle.Success<?>) in).value(); }
                 }
             }
-        });
+        }, "");
         assertEquals(29, status);
     }
 
@@ -241,7 +241,7 @@ final class CompiledActorProgramTest {
                 catch (java.lang.reflect.InvocationTargetException failure) {
                     throw failure.getCause() instanceof Exception cause ? cause : failure;
                 }
-            }, new PrintStream(out, false, StandardCharsets.UTF_8), new PrintStream(err, false, StandardCharsets.UTF_8));
+            }, "", new PrintStream(out, false, StandardCharsets.UTF_8), new PrintStream(err, false, StandardCharsets.UTF_8));
             return new Result(status, out.toString(StandardCharsets.UTF_8), err.toString(StandardCharsets.UTF_8));
         }
     }
@@ -1127,7 +1127,7 @@ final class CompiledActorProgramTest {
         refused("define actor A as\n  receive(ActorMail<int> mail): void { return; }\n  tear_down(): void { return; }\nend" + main,
                 "tear_down of A");
         refused("define actor A as\n  receive(ActorMail<int> mail): void { return; }\n  susp on_start(): void { await sleep(1ms); }\nend" + main,
-                "must be synchronous");
+                "on_start of A, which waits");
         refused("susp fnc yes(): bool { return true; }\npub susp fnc main(): int { val bool b = true && await yes(); return 0; }\n",
                 "waiting on the right of &&");
         refused("pub fnc main(): int { val a = spawn Missing(); return 0; }\n", "Missing");
