@@ -61,9 +61,14 @@ public final class DurableCounterSourceV1 {
         }
         Cursor c=new Cursor(new Lexer(source).scan());
         c.expect("define","durable","actor","Counter","as","state");
+        // The typed state block and the original broker spelling share one ABI.
+        boolean block=c.peek().equals("{");
+        if(block)c.expect("{","let","int");
         String field=c.peek();
         if(!field.equals("count")&&!field.equals("balance"))throw deny();
-        c.expect(field,":","int","=","0",";","receive","(","ActorMail","<","int",">");
+        if(block)c.expect(field,"=","0",";","}");
+        else c.expect(field,":","int","=","0",";");
+        c.expect("receive","(","ActorMail","<","int",">");
         String mail=c.peek();
         if(!mail.equals("mail")&&!mail.equals("event"))throw deny();
         c.expect(mail,")","->","void","{");
