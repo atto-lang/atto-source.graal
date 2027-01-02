@@ -173,10 +173,12 @@ public final class OresEvalRootNode extends RootNode {
         }
     }
 
+    private static final int OVERFLOW_CODE = dev.oreslang.runtime.GuestErrorValue.arithmeticOverflow().abiCode();
+
     // Classify only an escaping guest arithmetic fault, after guest catch/trap
     // handling. A scheduler wrapper must have no competing cleanup failure.
     @TruffleBoundary
-    private static RuntimeException classifyOverflow(RuntimeException failure) {
+    static RuntimeException classifyOverflow(RuntimeException failure) {
         Throwable candidate = failure;
         if (failure.getClass() == java.util.concurrent.CompletionException.class
                 && failure.getSuppressed().length == 0) {
@@ -184,7 +186,7 @@ public final class OresEvalRootNode extends RootNode {
         }
         if (!(candidate instanceof dev.oreslang.runtime.GuestOrdinaryThrow signal)
                 || signal.getCause() != null
-                || signal.error().abiCode() != dev.oreslang.runtime.GuestErrorValue.arithmeticOverflow().abiCode()) {
+                || signal.error().abiCode() != OVERFLOW_CODE) {
             return failure;
         }
         var guest = new CheckedOverflowGuestException(signal.error().diagnostic());
