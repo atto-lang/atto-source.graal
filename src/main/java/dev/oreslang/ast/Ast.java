@@ -564,6 +564,12 @@ public final class Ast {
     /** @param defaultValue the constant a call may leave out, or null when the argument is required */
     public record Param(TypeRef type, String name, boolean structural, boolean mutable, boolean consuming,
                         Receives receives, Expr defaultValue) {
+        /** Replacing the local binding and writing through it are distinct permissions. */
+        public boolean rebindable() {
+            return !structural && (receives == null ? mutable : receives.rebinds());
+        }
+        public BindingKind bindingKind() { return rebindable() ? BindingKind.LET : BindingKind.VAL; }
+
         public enum Receives {
             REBIND, MUT, REBIND_MUT;
             public boolean writes() { return this != REBIND; }

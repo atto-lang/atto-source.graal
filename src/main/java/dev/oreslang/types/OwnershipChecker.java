@@ -2553,7 +2553,7 @@ public final class OwnershipChecker {
             received.readOnlyParameter = !param.receives().writes();
             return received;
         }
-        VarState state = new VarState(param.type(), mutableOwner, kind, Origin.PARAM);
+        VarState state = new VarState(param.type(), mutableOwner, param.rebindable(), kind, Origin.PARAM);
         state.readOnlyParameter = !mutableOwner && !(param.type().isBorrow() && param.type().mutableBorrow());
         state.lentFunction = param.type().isBorrow() && isImplicitBorrowParam(param)
                 && isFunctionValueType(param.type().borrowedTarget());

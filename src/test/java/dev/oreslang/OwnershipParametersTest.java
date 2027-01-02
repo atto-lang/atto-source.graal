@@ -93,6 +93,41 @@ final class OwnershipParametersTest {
         assertEquals("42", run(program(declarations, body)));
     }
 
+    private static final String ITEM = "define class Item as pub let int x; end\n";
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            rebind      | set p <- new Item(42);                | take! a
+            rebind mut  | set p <- new Item(42);                | take! a
+            rebind      | set p <- new Item(42);                | borrow! a
+            rebind mut  | set p <- new Item(0); set p.x <- 42;   | borrow! a
+            """)
+    void replacingTheParameterOnlyChangesTheLocalName(String mark, String body, String argument)
+            throws Exception {
+        String source = ITEM + "fnc inspect(" + mark + " Item p): int { " + body + " return p.x; }"
+                + " pub fnc main(): void { let mut Item a = new Item(41);"
+                + " stdio.stdout.write(inspect(" + argument + "));"
+                + (argument.equals("borrow! a") ? " stdio.stdout.write(a.x);" : "")
+                + " return; }";
+        assertEquals(argument.equals("borrow! a") ? "4241" : "42", run(source));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            E_IMMUTABLE_REBIND | Item p            | set p <- new Item(42);             | a
+            E_IMMUTABLE_REBIND | mut Item p        | set p <- new Item(42);             | take! a
+            E_MUTABILITY       | rebind Item p     | set p.x <- 42;                     | a
+            E_MUTABILITY       | rebind Item p     | set p <- new Item(1); set p.x <- 42; | take! a
+            E_BORROW_MUT_REQUIRED | rebind mut Item p | set p <- new Item(42);            | a
+            """)
+    void replacingAnObjectAndWritingItsFieldsNeedSeparatePermissions(
+            String diagnostic, String formal, String body, String argument) {
+        String source = ITEM + "fnc inspect(" + formal + "): int { " + body + " return p.x; }"
+                + " pub fnc main(): int { let mut Item a = new Item(41); return inspect(" + argument + "); }";
+        var failure = assertThrows(IllegalArgumentException.class, () -> TypeChecker.check(Parser.parse(source)));
+        assertTrue(failure.getMessage().contains(diagnostic), failure::getMessage);
+    }
+
     @ParameterizedTest
     @CsvSource(delimiter = '|', quoteCharacter = '`', value = {
             "E_OWNERSHIP           | fnc f(rebind P p): P { return p; }              | val a = new P(); val q = f(a); return q.v;",
