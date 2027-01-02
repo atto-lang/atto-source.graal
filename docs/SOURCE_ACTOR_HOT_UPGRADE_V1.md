@@ -242,6 +242,11 @@ and the first three as messages. Everything the compiler does not know is refuse
 it writes a file. After `main` has returned, the program runs until its actors have
 nothing left to do.
 
+A `finally` runs when a receive is cancelled too, and may wait itself. In an actor it does
+not run after a `panic!`. `await` can stand inside an expression. It is refused on the right
+of `&&` and `||`, in the guard of a `match`, in an arm of a `match` that gives a value, and
+next to an object that has no name.
+
 #### After a restart
 
 Without more options, a restarted program runs the versions it was built with.
