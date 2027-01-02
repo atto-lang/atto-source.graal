@@ -26,7 +26,15 @@ public final class StructTierSuite extends StructPlanRoot {
         if (first.compiled) throw new AssertionError("no interpreter observation");
         for (int pass = 0; pass < (invalidate ? 2 : 1); pass++) {
             boolean compiled = false;
-            for (int i = 0; i < 8192 && !compiled; i++) {
+            // Unbound roots can use an engine with asynchronous compilation
+            // and a higher threshold than the embedding context. Bound both
+            // elapsed time and work, and let the compiler thread make progress.
+            long started = System.nanoTime();
+            for (int i = 0; !compiled && i < 8_388_608; i++) {
+                if ((i & 2047) == 2047) {
+                    if (System.nanoTime() - started > 10_000_000_000L) break;
+                    java.util.concurrent.locks.LockSupport.parkNanos(500_000L);
+                }
                 var next = (Observation) target.call(false);
                 if (next.value != first.value) throw new AssertionError("tier mismatch");
                 compiled = next.compiled;
