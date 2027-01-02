@@ -57,13 +57,15 @@ final class SharedTaskProgramsTest {
     }
 
     static {
-        gap("An actor cannot call the functions of its own file yet: atto-source.java#4366, not ported yet.",
-                List.of("cannot implicitly access file/module callable", "state authority requires an owning instance method"),
-                "actor-tasks-v1/pass/failures", "actor-tasks-v1/pass/nested", "actor-tasks-v1/pass/own-pool",
-                "actor-tasks-v1/pass/scopes", "actor-tasks-v1/pass/thread-name", "actor-tasks-v1/pass/threads",
-                "actor-tasks-v1/pass/values", "task-scope-v1/pass/actor-panicked",
-                "task-scope-v1/pass/cleanup-scopes", "actor-pools-v1/pass/own-carrier",
-                "actor-pools-v1/pass/shared-carrier");
+        gap("These non-serial actors still need state access: atto-source.graal#123.",
+                List.of("state authority requires an owning instance method"),
+                "actor-tasks-v1/pass/failures", "actor-tasks-v1/pass/values");
+        gap("A panic still ends the actor before it restarts: atto-source.graal#123.",
+                List.of("terminated: FAILURE [dev.oreslang.nodes.OresEvalRootNode$OresPanic]"),
+                "task-scope-v1/pass/actor-panicked");
+        gap("The task cleans up, but SIGTERM still cuts off the receive cleanup: atto-source.java#4371.",
+                List.of("no line 'receive heard' in its place\nexit 143\ntask heard\ntask cleaned\ngone\nwaiting"),
+                "task-scope-v1/pass/cleanup-scopes");
         gap("A function cannot have susp defer yet: atto-source.java#4371, not ported yet.",
                 List.of("parse error"),
                 "tasks-v1/pass/cleanup-tasks-limit", "tasks-v1/pass/long-cleanup-in-function",
@@ -81,7 +83,7 @@ final class SharedTaskProgramsTest {
                         "no line 'cleaning'"),
                 "task-scope-v1/pass/actor-stopped");
         gap("handle_state cannot use an ActorRef that is in the state yet.",
-                List.of("critical-state body admits only bounded scalar expressions", "cannot implicitly access file/module callable", "state authority requires an owning instance method"),
+                List.of("critical-state body admits only bounded scalar expressions", "state authority requires an owning instance method"),
                 "actor-tasks-v1/pass/sends", "task-scope-v1/pass/actors", "task-scope-v1/pass/isolated",
                 "actor-pools-v1/pass/many");
         gap("An actor cannot have both init and on_start yet.",
@@ -94,7 +96,7 @@ final class SharedTaskProgramsTest {
                 List.of("unary actor modifier requires HTTP"),
                 "tasks-v1/pass/mixed");
         gap("An actor has no limit of 128 tasks here, and atto-spec names none.",
-                List.of("cannot implicitly access file/module callable", "more than 128 unfinished tasks"),
+                List.of("more than 128 unfinished tasks"),
                 "actor-tasks-v1/pass/limit");
         gap("Accepted here. atto-spec does not say whether a task of an actor can make a channel.",
                 List.of("nothing was thrown"),

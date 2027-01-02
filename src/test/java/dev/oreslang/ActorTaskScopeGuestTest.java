@@ -57,6 +57,31 @@ final class ActorTaskScopeGuestTest {
     }
 
     @ParameterizedTest @ValueSource(strings = {"serial", "isolated", "shared"})
+    void actorTasksMayCallFileFunctionsAcrossSuspension(String kind) throws Exception {
+        assertEquals("42\n", run("""
+                fnc twice(int n): int { return n * 2; }
+                susp fnc later(int n): int {
+                  await process.sleep_async(1);
+                  return twice(n);
+                }
+                define %s actor Worker as
+                  susp receive(ActorMail<int> mail): void {
+                    val n = mail.value;
+                    val work = task<int> { return await later(n); };
+                    val answer = await work;
+                    stdio.println(to_string(answer));
+                  }
+                end
+                pub susp fnc main(): void {
+                  val w = await spawn Worker();
+                  w.send(21);
+                  stop! w;
+                  await w.get_done();
+                }
+                """.formatted(kind)));
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"serial", "isolated", "shared"})
     void aScopeWaitsForItsChildren(String kind) throws Exception {
         assertEquals("child\nafter\nended\n", receive(kind, """
                 task scope {
