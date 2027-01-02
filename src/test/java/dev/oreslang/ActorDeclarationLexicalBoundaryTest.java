@@ -695,10 +695,10 @@ final class ActorDeclarationLexicalBoundaryTest {
     @Test
     void actorFieldInitializersAndStaticFunctionsMayCallFunctionsOfTheFile() {
         assertDoesNotThrow(() -> TypeChecker.check(Parser.parse("""
-                        fnc helper(): int { return 7; }
+                        fnc helper(): Array<int> { return [7]; }
 
                         define actor Worker as
-                          let int value = helper();
+                          state { let Array<int> value = helper(); }
 
                           receive(ActorMail<String> mail): void {
                             self.end();
