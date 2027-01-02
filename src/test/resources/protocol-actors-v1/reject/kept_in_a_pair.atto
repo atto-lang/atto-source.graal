@@ -1,4 +1,4 @@
-// expect: parse error
+// expect: E_PROTOCOL_HANDLE
 define protocol Counting as
   initial Idle
   state Idle as

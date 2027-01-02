@@ -1,4 +1,4 @@
-// expect: sealed actor state requires
+// expect: E_PROTOCOL_HANDLE
 define protocol Counting as
   initial Idle
   state Idle as
