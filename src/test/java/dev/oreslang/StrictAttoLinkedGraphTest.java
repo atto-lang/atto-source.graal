@@ -41,7 +41,7 @@ final class StrictAttoLinkedGraphTest {
     void importedUnitMustAlsoPassStrictChecksEvenIfNeverExecuted() {
         var files = new LinkedHashMap<>(graph());
         files.put("src/helper.atto", """
-                pub fnc answer(): bool { return 7 eq 7.0; }
+                pub fnc answer(): bool { return 9007199254740993 eq 7.0; }
                 """);
         SourceUnitDiagnosticException error = assertThrows(
                 SourceUnitDiagnosticException.class,
@@ -70,7 +70,7 @@ final class StrictAttoLinkedGraphTest {
         var bad = Map.of(
                 "src/types.atto", files.get("src/types.atto"),
                 "src/use.atto", files.get("src/use.atto")
-                        .replace("options.limit eq options.limit", "options.limit eq 7.0"));
+                        .replace("options.limit eq options.limit", "options.limit eq 7.5"));
         SourceUnitDiagnosticException error = assertThrows(
                 SourceUnitDiagnosticException.class,
                 () -> new IncrementalCompiler().compileStrictAtto(bad));
@@ -100,7 +100,7 @@ final class StrictAttoLinkedGraphTest {
                         pub fnc main(): bool { return 7 neq 8; }
                         """,
                 "src/helper.atto", """
-                        pub fnc answer(): bool { return 7 neq 8.0; }
+                        pub fnc answer(): bool { return 9007199254740993 neq 8.0; }
                         """);
         var resolver = Map.of("src/use.atto",
                 Map.of("package.helper", "src/helper.atto"));
@@ -171,7 +171,7 @@ final class StrictAttoLinkedGraphTest {
     @Test
     void strictCacheCanNeverReuseLegacyAcceptedSource() {
         var files = Map.of("src/main.atto",
-                "pub fnc main(): bool { return 7 eq 7.0; }");
+                "pub fnc main(): bool { return 9007199254740993 eq 7.0; }");
         var compiler = new IncrementalCompiler();
         assertEquals(1, compiler.compile(files).rebuiltUnits().size());
         assertThrows(SourceUnitDiagnosticException.class,
