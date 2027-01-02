@@ -1269,11 +1269,11 @@ public final class Ast {
     /**
      * Closed nominal enum declaration used by compiler-owned exhaustive matching.
      *
-     * @param origin the unit that declares it, or null for an enum of this file. An
+     * @param origin where it is declared, or null for an enum of this file. An
      *               imported one has the name that this file uses, such as {@code lib.Poll}.
      */
     public record EnumDecl(String name, Visibility visibility, List<EnumParameter> genericParameters,
-                           List<EnumCase> cases, String origin) implements Decl {
+                           List<EnumCase> cases, EnumOrigin origin) implements Decl {
         public EnumDecl {
             genericParameters = List.copyOf(genericParameters);
             cases = List.copyOf(cases);
@@ -1285,10 +1285,13 @@ public final class Ast {
         public EnumDecl withVisibility(Visibility visibility) {
             return new EnumDecl(name, visibility, genericParameters, cases, origin);
         }
-        public EnumDecl importedAs(String name, String origin) {
-            return new EnumDecl(name, visibility, genericParameters, cases, origin);
+        public EnumDecl importedAs(String local, EnumOrigin origin) {
+            return new EnumDecl(local, visibility, genericParameters, cases, origin);
         }
     }
+
+    /** The unit that declares an enum, and its name there, such as {@code paint.Color}. */
+    public record EnumOrigin(String unit, String name) { }
 
     /** A type parameter of an enum. {@code equatable} is the bound {@code Eq}. */
     public record EnumParameter(String name, boolean equatable) { }
