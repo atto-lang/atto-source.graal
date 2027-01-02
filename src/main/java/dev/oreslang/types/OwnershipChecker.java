@@ -132,7 +132,8 @@ public final class OwnershipChecker {
     /** Only this exact expression may discard a freshly staged response receipt. */
     private Ast.Expr discardedExpression;
     private int lambdaBodyDepth;
-    private boolean inSuspendingLambda;
+    /** In the body of a suspending lambda or a task: a wait there is not a wait of the callable around it. */
+    private boolean waitsElsewhere;
     // Conservative stand-in only for unproved call targets in the staged typed lane.
     private final Object unresolvedParkingTarget = new Object();
     // Check-only provenance from the exact expanded/type-checked AST; null for legacy passes.
@@ -3442,7 +3443,7 @@ public final class OwnershipChecker {
      * it does not mark the callable that contains it.
      */
     private void checkExplicitSuspension(Scope scope, String operation) {
-        if (lambdaBodyDepth == 0) runtimeParking.markParking(currentParkingCallable);
+        if (lambdaBodyDepth == 0 && !waitsElsewhere) runtimeParking.markParking(currentParkingCallable);
         checkSuspensionBorrows(scope, operation);
     }
 
@@ -3454,7 +3455,7 @@ public final class OwnershipChecker {
 
     private void recordRuntimeParkingCall(Object target, Scope scope, String label) {
         // What a suspending lambda calls makes the lambda wait, not the callable that creates it.
-        runtimeParking.edge(inSuspendingLambda ? null : currentParkingCallable, target,
+        runtimeParking.edge(waitsElsewhere ? null : currentParkingCallable, target,
                 suspensionLoanViolation(scope, "call potentially runtime-parking " + label));
     }
 
@@ -5773,11 +5774,15 @@ public final class OwnershipChecker {
                     ? Ast.TypeRef.simple("void") : Ast.TypeRef.inferred();
             int savedLoopDepth = loopDepth;
             boolean savedDiscard = discardingSelectReturn;
+            boolean enclosingWait = waitsElsewhere;
             loopDepth = 0;
             discardingSelectReturn = false;
+            // The task waits, not the callable that starts it.
+            waitsElsewhere = true;
             try {
                 checkBlock(task.body(), taskScope, taskPayload);
             } finally {
+                waitsElsewhere = enclosingWait;
                 loopDepth = savedLoopDepth;
                 discardingSelectReturn = savedDiscard;
                 taskScope.close();
@@ -6876,7 +6881,8 @@ public final class OwnershipChecker {
             }
         }
 
-        // A call result of unknown type has unknown members. Checking that receiver
+        // A call result of unknown type has unknown members, and a string has no
+        // member that an owner could be read from. Checking that receiver
         // a second time would use whatever its arguments moved twice.
         boolean opaqueCallReceiver = false;
         if (call.callee() instanceof Ast.MemberExpr member) {
@@ -7339,7 +7345,8 @@ public final class OwnershipChecker {
                         ? receiverValue.type.borrowedTarget() : receiverValue.type;
             }
             opaqueCallReceiver = member.receiver() instanceof Ast.CallExpr
-                    && concreteReceiver.name().equals(Ast.TypeRef.inferred().name());
+                    && (concreteReceiver.name().equals(Ast.TypeRef.inferred().name())
+                        || isTextType(concreteReceiver));
             if (borrowedHttpResponseReceiver(member, receiverValue, concreteReceiver, scope)) {
                 // Staging the response is synchronous. Its affine receipt can
                 // be retired by discarding this direct middleware operation,
@@ -9639,13 +9646,13 @@ public final class OwnershipChecker {
             Ast.TypeRef expectedCallback,
             boolean immediatePipelineStage) {
         lambdaBodyDepth++;
-        boolean enclosing = inSuspendingLambda;
-        inSuspendingLambda |= lambda.suspends() && !(lambda.expressionBody() instanceof Ast.TaskExpr);
+        boolean enclosing = waitsElsewhere;
+        waitsElsewhere |= lambda.suspends() && !(lambda.expressionBody() instanceof Ast.TaskExpr);
         try {
             return checkLambdaBody(lambda, outer, recursiveBinding, allowActorSelfCapture,
                     deferredCleanup, expectedCallback, immediatePipelineStage);
         } finally {
-            inSuspendingLambda = enclosing;
+            waitsElsewhere = enclosing;
             lambdaBodyDepth--;
         }
     }
