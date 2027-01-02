@@ -3726,6 +3726,8 @@ public final class OresEvalRootNode extends RootNode {
             }
 
             private static SourceFlow throwing(Throwable failure) {
+                // A checked ? can return from the middle of a resumed expression.
+                if (failure instanceof ReturnSignal returned) return returning(returned.value);
                 return new SourceFlow(
                         SourceFlowKind.THROW,
                         null,
@@ -10194,6 +10196,19 @@ public final class OresEvalRootNode extends RootNode {
             }
         }
 
+        /** What `?` gives, or the signal that returns the error or the none from this function. */
+        private static Object propagate(Object value) {
+            if (value instanceof ResultValue result) {
+                if (result.ok()) return result.value();
+                throw new ReturnSignal(result);
+            }
+            if (value instanceof OptionValue option) {
+                if (option.present()) return option.value();
+                throw new ReturnSignal(option);
+            }
+            throw new IllegalStateException("'?' reached a value that is not a Result or Option");
+        }
+
         private void evalSuspendableRuntimeCall(
                 SourceTask task,
                 Ast.RuntimeCallExpr runtime,
@@ -10316,6 +10331,7 @@ public final class OresEvalRootNode extends RootNode {
                                     switch (runtime.operation()) {
                                         case Ast.VerifiedI64.CHECK_REFINEMENT -> checkedRefinement(runtime, value);
                                         case "workflow_request" -> submitWorkflowGuestIntrinsic(value, env);
+                                        case "propagate" -> propagate(value);
                                         default -> applyScopedMapOwnership(runtime, value, env);
                                     },
                                     null);
@@ -15406,17 +15422,7 @@ public final class OresEvalRootNode extends RootNode {
                     return null;
                 }
                 if (runtime.operation().equals("typeof")) return typeInfoOf(value);
-                if (runtime.operation().equals("propagate")) {
-                    if (value instanceof ResultValue result) {
-                        if (result.ok()) return result.value();
-                        throw new ReturnSignal(result);
-                    }
-                    if (value instanceof OptionValue option) {
-                        if (option.present()) return option.value();
-                        throw new ReturnSignal(option);
-                    }
-                    throw new IllegalStateException("'?' reached a value that is not a Result or Option");
-                }
+                if (runtime.operation().equals("propagate")) return propagate(value);
                 if (runtime.operation().equals("detach")) {
                     // `do task`: the root program joins detached tasks before shutdown.
                     context.registerDetachedTask(value);
@@ -21292,6 +21298,9 @@ public final class OresEvalRootNode extends RootNode {
             Objects.requireNonNull(object, "object");
         }
 
+        @Override public boolean terminalRequestFailure() {
+            return dev.oreslang.ast.ProtocolActor.isSession(object.klass);
+        }
         @Override public boolean serialReceive() {
             return object.klass.actorConcurrency().serialReceive();
         }
