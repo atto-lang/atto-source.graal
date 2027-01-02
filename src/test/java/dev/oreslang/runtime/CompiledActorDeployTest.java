@@ -283,6 +283,20 @@ final class CompiledActorDeployTest {
         running.countWithoutGaps();
     }
 
+    /** UPGRADE-06 in atto-spec conformance/actor-hot-upgrade-v1.json. */
+    @Test @EnabledIfEnvironmentVariable(named = "ATTO_DEPLOY", matches = ".+") void onlyActorsCanBeDeployed() throws Exception {
+        Running running = start(PROGRAM.replace("ROUNDS", "20000"));
+        var operator = running.operator("Cart");
+        String before = operator.own("epoch");
+        for (String program : List.of("pub fnc Cart(int n): int { return n * 2; }\n\npub fnc main(): int { return Cart(4); }\n",
+                "define class Cart as\n  let int n = 1;\n  pub twice(): int { return self.n * 2; }\nend\n\npub fnc main(): int { val c = new Cart(); return c.twice(); }\n")) {
+            String answer = tool(2, "stage", running, source(program), "--cohort", "Cart");
+            assertTrue(answer.contains("unknown actor Cart") && answer.contains("no action taken"), answer);
+        }
+        assertEquals(List.of("none", before), List.of(operator.own("candidate"), operator.own("epoch")));
+        assertTrue(running.versions().values().stream().allMatch("v1"::equals));
+    }
+
     private static String tool(int code, String verb, Running running, Path source, String... options) throws Exception {
         List<String> line = new ArrayList<>(List.of(System.getenv("ATTO_DEPLOY"), verb, "--socket", running.socket.toString(),
                 "--source", source.toString(), "--compiler", "atto-java"));
