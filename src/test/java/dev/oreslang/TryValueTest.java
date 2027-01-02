@@ -20,6 +20,7 @@ final class TryValueTest {
             define class C as pub let mut int x = 1; end
             fnc risky(int n): int { if n > 2 do throw new Error("big"); fi return n * 10; }
             fnc nothing(): void { }
+            define class Lost extends Error as end
             async fnc later(int n): int {
               const ch = new Channel<int>(1); writech ch, n; let int v = readch ch; return risky(v);
             }
@@ -28,6 +29,23 @@ final class TryValueTest {
 
     private static Arguments pick(String name, long expected, String body) {
         return Arguments.of(name, expected, "fnc pick(int n): int { " + body + " }\n" + MAIN);
+    }
+
+    /** kinds(1) gives 1; 2, 3 and 4 throw a Low, a High and a plain Error. */
+    private static final String TYPED = """
+            define class Low extends Error as pub val int code; end
+            define class High extends Error as pub val int code; end
+            fnc kinds(int n): int {
+              if n == 2 do throw! new Low("low", 2); fi
+              if n == 3 do throw! new High("high", 30); fi
+              if n == 4 do throw! new Error("plain"); fi
+              return n;
+            }
+            """;
+
+    private static Arguments typed(String name, long expected, String value) {
+        return Arguments.of(name, expected, TYPED + "fnc pick(int n): int { let int v = " + value + "; return v; }\n"
+                + "pub fnc main(): int { return pick(1) * 1000 + pick(2) * 100 + pick(3) * 10 + pick(4); }\n");
     }
 
     static List<Arguments> programs() {
@@ -63,6 +81,23 @@ final class TryValueTest {
                 }
                 fnc pick(int n): int { return match wrap(n) over on Full { item } -> item.x + 9, on Empty -> 7 end; }
                 """ + MAIN),
+            typed("the first catch that fits gives the value", 1234,
+                "try kinds(n); catch (Low e) e.code; catch (High e) 3; catch (e) 4; end"),
+            typed("a catch that returns its value, and finally", 1234,
+                "try kinds(n); catch (Low e) return e.code; catch (High e) let int v = 3; v; catch () return 4; finally nothing(); end"),
+            typed("an error that no catch fits goes to the try around it", 1234,
+                "try try kinds(n); catch (Low e) e.code; end catch (High e) 3; catch (e) 4; end"),
+            typed("a try with typed catches as the last statement of a body", 1234,
+                "try try kinds(n); catch (Low e) e.code; catch (High e) 3; end catch (e) 4; end"),
+            Arguments.of("typed catches around a wait", 1234L, TYPED + """
+                async fnc wait(int n): int {
+                  const ch = new Channel<int>(1); writech ch, n; let int v = readch ch; return kinds(v);
+                }
+                async fnc pick(int n): int { return try await wait(n); catch (Low e) e.code; catch (High e) 3; catch (e) 4; end; }
+                pub async fnc main(): int {
+                  return (await pick(1)) * 1000 + (await pick(2)) * 100 + (await pick(3)) * 10 + await pick(4);
+                }
+                """),
             pick("do try leaves the function", 10007, "do try let int r = risky(n); return r; catch (Error e) return 7; end"),
             pick("do try and the loop around it", 11022, "let int i = 0; while true do set i <- i + 1; "
                 + "do try risky(i); if i eq n do break; fi catch (e) break; finally set i <- i + 10; end done return i;"),
@@ -101,6 +136,9 @@ final class TryValueTest {
             no("cannot leave a try value", "while true do let int v = try break; risky(n) catch (e) 1 end; done return 1;"),
             no("'return' may only stand at the end", "let int v = try if n > 1 do return 3; fi risky(n) catch (e) 1 end; return v;"),
             no("ends without an expression", "let int v = try risky(n) catch (e) let int k = 1; end; return v;"),
+            no("ends without an expression", "let int v = try risky(n) catch (Error e) 1 end; "
+                + "set v <- try risky(n) catch (Lost e) let int k = 1; catch (e) 2 end; return v;"),
+            no("expected INT", "let int v = try risky(n) catch (Lost e) \"x\" catch (e) 2 end; return v;"),
             no("needs a known value", "let v = try nothing() catch (e) nothing() end; return 1;"),
             no("no body of this try gives a value", "let int v = try throw! new Error(\"a\"); catch (e) throw! new Error(\"b\"); end; return v;"),
             no("is a statement and gives no value", "let int v = try { risky(n); } catch (e) { 7; }; return v;"),
