@@ -6598,7 +6598,7 @@ public final class OwnershipChecker {
                 String violation = suspensionLoanViolation(scope, "call imports::" + qualified.member());
                 if (violation != null && crossFile == null) throw error(E_LOAN_SUSPEND, violation);
                 // This function's own callers wait too when the imported one does.
-                runtimeParking.edge(inSuspendingLambda ? null : currentParkingCallable, linked, null);
+                runtimeParking.edge(waitsElsewhere ? null : currentParkingCallable, linked, null);
                 if (violation != null) crossFile.calls.add(new ImportedCallUnderLoan(
                         qualified.member(), call.arguments().size(), error(E_LOAN_SUSPEND, violation).getMessage()));
                 checkArguments(call.arguments(), linked.parameters(), scope,
