@@ -8797,7 +8797,7 @@ public final class TypeChecker {
                     }
                     for (int i = 0; i < builtin.parameters().size(); i++) {
                         Type actualArgument =
-                                typeOf(call.arguments().get(i), env, generics, self);
+                                slotArgumentType(call.arguments().get(i), builtin.parameters().get(i), env, generics, self);
                         requireReadonlyCapabilityPreserved(
                                 actualArgument,
                                 builtin.parameters().get(i),
@@ -10218,7 +10218,7 @@ public final class TypeChecker {
                     Type expectedPattern = resolveParam(param, classGenerics, constructorSelf);
                     Type expected = substituteGenerics(expectedPattern, classBindings);
                     Type actualArgument =
-                            constructorArgumentType(arguments.get(i), expected, env, generics, self);
+                            slotArgumentType(arguments.get(i), expected, env, generics, self);
                     requireReadonlyCapabilityPreserved(
                             actualArgument,
                             expected,
@@ -10257,7 +10257,7 @@ public final class TypeChecker {
                             fieldPattern,
                             classGenericBindings(resolvedField.owner(), resolvedField.ownerType()));
                     Type actualArgument =
-                            constructorArgumentType(arguments.get(i), expected, env, generics, self);
+                            slotArgumentType(arguments.get(i), expected, env, generics, self);
                     requireReadonlyCapabilityPreserved(
                             actualArgument,
                             expected,
@@ -20267,7 +20267,7 @@ public final class TypeChecker {
         return fn == null ? null : suspendingFunction(trapFunctionType(fn, Set.of(), null));
     }
 
-    private Type constructorArgumentType(
+    private Type slotArgumentType(
             Ast.Expr argument, Type expected, Env env, Set<String> generics, Type self) {
         return isSuspendingFunction(expected)
                 ? suspendingValueAgainst(argument, expected, env, generics, self)
