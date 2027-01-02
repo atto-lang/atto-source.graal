@@ -112,7 +112,7 @@ final class CanonicalAttoStdFiveMoreTest {
     @Test
     void unknownAndUnmigratedAttoModulesRemainFailClosed() {
         for (String unknown : new String[]{
-                "std/missing.atto", "std/testing.atto", "std/data_pool.atto",
+                "std/missing.atto", "std/testing.atto", "std/data_pool.ores",
                 "std/trace.atto.ores", "std/http_wire.java",
                 "std/../actor_persistence.atto"}) {
             assertThrows(IllegalArgumentException.class,

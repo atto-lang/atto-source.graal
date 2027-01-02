@@ -56,7 +56,6 @@ public final class CoreLibrarySources {
             "core.atto", "testing.ores", "assert.atto", "trace.atto", "telemetry.atto",
             "http_wire.atto", "compute.atto", "db/sqlite.atto", "fs.atto",
             "actor_persistence.atto",
-            "data_pool.ores",
             "otp/supervisor.ores",
             "bounds.atto",
             "text.atto",
@@ -203,10 +202,18 @@ public final class CoreLibrarySources {
             "ores.core/error", "ores.core/error.atto",
             "ores.core/borrow_admission", "ores.core/borrow_admission.atto");
 
-    /** The connection pool needs no operating system, so it moved from std to alloc. */
-    private static final Set<String> DB_POOL_IMPORTS = Set.of(
-            "std/db_pool", "std/db_pool.atto", "atto.std/db_pool", "atto.std/db_pool.atto",
-            "ores.std/db_pool", "ores.std/db_pool.atto");
+    /** These need no operating system, so they moved from std to alloc. Old imports still work. */
+    private static final Set<String> MOVED_TO_ALLOC = Set.of("db_pool", "data_pool");
+
+    private static String movedToAlloc(String importPath) {
+        for (String prefix : new String[]{"std/", "atto.std/", "ores.std/"}) {
+            if (!importPath.startsWith(prefix)) continue;
+            String stem = importPath.substring(prefix.length());
+            if (stem.endsWith(".atto")) stem = stem.substring(0, stem.length() - ".atto".length());
+            return MOVED_TO_ALLOC.contains(stem) ? stem : null;
+        }
+        return null;
+    }
 
     private record Selector(Layer layer, String rest, boolean v1Root) { }
 
@@ -216,7 +223,8 @@ public final class CoreLibrarySources {
         if (MOVED_CORE_IMPORTS.contains(importPath)) {
             return new Selector(Layer.CORE, importPath.substring(CORE_IMPORT_PREFIX.length()), true);
         }
-        if (DB_POOL_IMPORTS.contains(importPath)) return new Selector(Layer.ALLOC, "db_pool", true);
+        String moved = movedToAlloc(importPath);
+        if (moved != null) return new Selector(Layer.ALLOC, moved, true);
         String[][] prefixes = {
                 // AttoLang names only: no other ores.* name selects a v1 unit.
                 {"atto.core/", "CORE", "1"}, {"core/", "CORE", "1"},
