@@ -2605,10 +2605,7 @@ public final class TypeChecker {
                         false,
                         "parameter '" + param.name() + "' of continuation-backed callable '" + module + "." + fn.name() + "'");
             }
-            env.define(
-                    param.name(),
-                    parameterType,
-                    param.mutable() ? Ast.BindingKind.LET : Ast.BindingKind.VAL);
+            env.defineParameter(param, parameterType);
             if (checkedI64Arithmetic) env.defineStrictSourceType(param.name(), param.type());
         }
         defineImplicitArguments(env, argumentTypes);
@@ -3686,9 +3683,7 @@ public final class TypeChecker {
                                 || paramName.equals("float") || paramName.equals("string"));
                 if (scalar) {
                     Type parameterType = resolveParam(param, classGenerics, self);
-                    fieldInitializerEnv.define(
-                            param.name(), parameterType,
-                            param.mutable() ? Ast.BindingKind.LET : Ast.BindingKind.VAL);
+                    fieldInitializerEnv.defineParameter(param, parameterType);
                 }
             }
         }
@@ -3785,10 +3780,7 @@ public final class TypeChecker {
             for (Ast.Param param : constructor.parameters()) {
                 Type parameterType = resolveParam(param, classGenerics, self);
                 constructorArgumentTypes.add(parameterType);
-                constructorEnv.define(
-                        param.name(),
-                        parameterType,
-                        param.mutable() ? Ast.BindingKind.LET : Ast.BindingKind.VAL);
+                constructorEnv.defineParameter(param, parameterType);
                 if (checkedI64Arithmetic) constructorEnv.defineStrictSourceType(param.name(), param.type());
             }
             defineImplicitArguments(constructorEnv, constructorArgumentTypes);
@@ -4012,7 +4004,7 @@ public final class TypeChecker {
                                 "mailbox payload of actor '" + klass.name() + ".receive'");
                     }
                 }
-                env.define(param.name(), parameterType, param.mutable() ? Ast.BindingKind.LET : Ast.BindingKind.VAL);
+                env.defineParameter(param, parameterType);
                 if (checkedI64Arithmetic) env.defineStrictSourceType(param.name(), param.type());
             }
             defineImplicitArguments(env, methodArgumentTypes);
@@ -10967,7 +10959,7 @@ public final class TypeChecker {
                     if (peer != null) type = peer;
                 }
                 parameters.add(type);
-                lambdaEnv.define(param.name(), type, param.mutable() ? Ast.BindingKind.LET : Ast.BindingKind.VAL);
+                lambdaEnv.defineParameter(param, type);
             }
             defineImplicitArguments(lambdaEnv, parameters);
             Ast.ClassDecl previousClassOwner = currentClassOwner;
@@ -12535,7 +12527,7 @@ public final class TypeChecker {
         requireAssignable(declared, expectedParameter, "mutex callback parameter " + param.name());
         boolean nonLexical = lambda.nonLexical() || parent.descendantsNonLexical();
         Env lambdaEnv = new Env(nonLexical ? null : parent, nonLexical, !nonLexical);
-        lambdaEnv.define(param.name(), declared, param.mutable() ? Ast.BindingKind.LET : Ast.BindingKind.VAL);
+        lambdaEnv.defineParameter(param, declared);
         defineImplicitArguments(lambdaEnv, List.of(declared));
         Ast.ClassDecl previousClassOwner = currentClassOwner;
         Ast.ClassDecl previousConstructorOwner = currentConstructorOwner;
@@ -12738,7 +12730,7 @@ public final class TypeChecker {
             lambdaArgumentTypes.add(declared);
             requireAssignable(expectedParam, declared, "lambda parameter " + param.name());
             requireAssignable(declared, expectedParam, "lambda parameter " + param.name());
-            lambdaEnv.define(param.name(), declared, param.mutable() ? Ast.BindingKind.LET : Ast.BindingKind.VAL);
+            lambdaEnv.defineParameter(param, declared);
             if (checkedI64Arithmetic && !param.type().name().equals("$infer$")) {
                 lambdaEnv.defineStrictSourceType(param.name(), param.type());
             }
@@ -20062,8 +20054,7 @@ public final class TypeChecker {
             Ast.Param parameter = lambda.parameters().get(i);
             Type type = resolveExpectedLambdaParameter(parameter, inputs.get(i), generics, self);
             declared.add(type);
-            body.define(parameter.name(), type,
-                    parameter.mutable() ? Ast.BindingKind.LET : Ast.BindingKind.VAL);
+            body.defineParameter(parameter, type);
             if (checkedI64Arithmetic && !parameter.type().name().equals("$infer$")) {
                 body.defineStrictSourceType(parameter.name(), parameter.type());
             }
@@ -22091,6 +22082,13 @@ public final class TypeChecker {
                     parent == null ? new HashSet<>() : parent.seenInferredNames;
         }
         private boolean descendantsNonLexical() { return descendantsNonLexical; }
+        private void defineParameter(Ast.Param param, Type declared) {
+            // A rebind mut parameter may start as an exclusive loan. Keep that
+            // signature at the call, but assign a replacement to the local slot.
+            Type local = param.receives() == Ast.Param.Receives.REBIND_MUT && declared instanceof Borrow loan
+                    ? loan.target() : declared;
+            define(param.name(), local, param.bindingKind());
+        }
         private void define(String name, Type type, Ast.BindingKind kind) {
             define(name, type, kind, Set.of());
         }
