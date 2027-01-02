@@ -363,6 +363,7 @@ public final class SealedOwnedState implements AutoCloseable {
         this.undo = undo;
         values.values().forEach(undo::adopt);
     }
+    public synchronized boolean stepChanged() { return committed != null; }
     public synchronized void commitStep() { committed = null; }
     public synchronized void rollbackStep() {
         if (committed != null) values.putAll(committed);
