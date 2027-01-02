@@ -85,6 +85,61 @@ final class CompiledActorProgramTest {
     }
 
     @Test
+    void scalarEntryPreservesTheFullReturnValueAndRefusesANestedBlockingHost() throws Exception {
+        long answer = CompiledActorGuest.runScalar(host -> new CompiledFrame() {
+            @Override protected Object turn(Object in) {
+                assertNotNull(OresScheduler.current());
+                assertThrows(IllegalStateException.class,
+                        () -> CompiledActorGuest.runScalar(unused -> CompiledFrame.of(() -> 0L)));
+                return 1L << 40;
+            }
+        });
+        assertEquals(1L << 40, answer);
+    }
+
+    @Test
+    void scalarEntryPropagatesTheOriginalChildFailure() {
+        var error = new IllegalArgumentException("child failed");
+        var failure = assertThrows(IllegalArgumentException.class,
+                () -> CompiledActorGuest.runScalar(host -> new CompiledFrame() {
+                    @Override protected Object turn(Object in) {
+                        return awaitTask(host.startTask(CompiledFrame.of(() -> { throw error; })));
+                    }
+                }));
+        assertSame(error, failure);
+    }
+
+    @Test
+    void interruptedHostDrainsTheScheduledChildBeforeClosingTheVm() {
+        var caller = Thread.currentThread();
+        var cleaned = new java.util.concurrent.atomic.AtomicBoolean();
+        var handle = new java.util.concurrent.atomic.AtomicReference<TaskHandle<Object>>();
+        assertThrows(InterruptedException.class, () -> CompiledActorGuest.runScalar(host -> new CompiledFrame() {
+            @Override protected Object turn(Object in) {
+                var root = OresScheduler.requireCurrent();
+                handle.set(host.startTask(new CompiledFrame() {
+                    @Override protected Object turn(Object ignored) {
+                        assertSame(root, OresScheduler.requireCurrent());
+                        if (pc++ == 0) {
+                            caller.interrupt();
+                            return suspend(host.sleep(60000));
+                        }
+                        cleaned.set(true);
+                        return null;
+                    }
+                    @Override protected Object failed(Throwable failure) {
+                        assertTrue(OresScheduler.cancellationCleanupTurn());
+                        return suspend(host.sleep(1));
+                    }
+                }));
+                return awaitTask(handle.get());
+            }
+        }));
+        assertTrue(cleaned.get());
+        assertTrue(handle.get().getDone().isDone());
+    }
+
+    @Test
     void cancelledCallerWaitsForItsChildAndLeavesASiblingRunning() throws Exception {
         var started = new OresFuture<Void>();
         var release = new OresFuture<Void>();
