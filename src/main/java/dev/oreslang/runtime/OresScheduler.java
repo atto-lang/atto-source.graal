@@ -58,6 +58,8 @@ public final class OresScheduler implements AutoCloseable {
         ExecutionContext executionContext;
         ActorSourceTaskFrame actorFrame;
         Boolean schedulerCarrier;
+        /** Set while a task's first turn is handed to this scheduler's executor. */
+        boolean startingTask;
         Boolean cancellationCleanup;
         ActorTurnWatchdog.Lease watchdogLease;
         long dispatchId;   // 0 outside a dispatch
@@ -72,6 +74,17 @@ public final class OresScheduler implements AutoCloseable {
     private static ThreadState peek() {
         ThreadState state = STATE.get();
         return state != null ? state : NO_STATE;
+    }
+
+    /**
+     * Whether the turn now being submitted is a task's first one. Nothing has
+     * asked to give up the carrier then, unlike a cooperate. Asking clears it.
+     */
+    static boolean takeStartingTask() {
+        ThreadState state = STATE.get();
+        if (state == null || !state.startingTask) return false;
+        state.startingTask = false;
+        return true;
     }
 
     /** For writes: creates this thread's holder on first use. */
@@ -1332,7 +1345,13 @@ public final class OresScheduler implements AutoCloseable {
                 releaseAcceptedDispatch();
                 throw new IllegalStateException("scheduler task was already started");
             }
-            enqueueTurn();
+            ThreadState state = state();
+            state.startingTask = true;
+            try {
+                enqueueTurn();
+            } finally {
+                state.startingTask = false;
+            }
         }
 
         /** An accepted queued wrapper is still a physical lease until it exits. */

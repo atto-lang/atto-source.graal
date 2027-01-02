@@ -5491,7 +5491,13 @@ public final class ActorRuntime implements AutoCloseable {
                     if (!published) receipt.close();
                 }
                 admitted = true;
-                if (currentActor.get() == cell) cell.sourceHandoffRequested = true;
+                // A task that starts here may take its first turn in this same
+                // batch: only a turn that yields has to leave the carrier. An
+                // untrusted actor's turns are metered one at a time.
+                boolean starting = OresScheduler.takeStartingTask();
+                if (currentActor.get() == cell && (!starting || cell.kind == ActorKind.UNTRUSTED)) {
+                    cell.sourceHandoffRequested = true;
+                }
             }
             cell.schedule();
             return true;
