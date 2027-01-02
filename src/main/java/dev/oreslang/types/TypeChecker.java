@@ -1922,6 +1922,7 @@ public final class TypeChecker {
             currentLexicalModule = module.name();
             try {
                 validateModuleValueNamespace(module);
+                requirePublicEnums(program, module);
                 checkModuleAdherence(module);
                 for (Ast.Decl decl : module.declarations()) {
                     if (decl instanceof Ast.FunctionDecl fn) checkFunction(module.name(), fn);
@@ -1995,6 +1996,20 @@ public final class TypeChecker {
                         if (visited.add(callee)) pending.addLast(callee);
                     }
                 }
+            }
+        }
+    }
+
+    /** Inside the module the name is one token, so only the other modules can write `paint.Color` this way. */
+    private static void requirePublicEnums(Ast.Program program, Ast.ModuleDecl module) {
+        if (module.name().equals(Parser.ROOT_MODULE)) return;
+        Set<String> hidden = dev.oreslang.compiler.ImportedMemberScan.privateEnums(module);
+        for (Ast.ModuleDecl other : hidden.isEmpty() ? List.<Ast.ModuleDecl>of() : program.modules()) {
+            if (other == module) continue;
+            String used = dev.oreslang.compiler.ImportedMemberScan.firstReference(other, module.name(), hidden);
+            if (used != null) {
+                throw new IllegalArgumentException("module '" + module.name() + "' does not export '" + used
+                        + "'; it is private to that module");
             }
         }
     }
@@ -4243,6 +4258,10 @@ public final class TypeChecker {
         return hasClassMarker(klass, "$Prelude");
     }
 
+    private static boolean isBuiltInPair(Ast.ClassDecl klass) {
+        return isPreludeClass(klass) && klass.fields().size() == 2 && klass.genericParameters().size() == 1;
+    }
+
     private void rejectUnimportedClassNamespace(Ast.ClassDecl target) {
         if (!insideActorLexicalBoundary() || lexicalClassOrigin == target
                 // A same-file sibling ACTOR may be spawned/messaged: spawning creates an
@@ -5155,6 +5174,11 @@ public final class TypeChecker {
                     sourceType = strictNominalResult(call, env);
                 if (sourceType == null) sourceType = inferredBorrowSource;
                 if (sourceType == null && closedAotNominals) sourceType = closedAotNominalSource(actual);
+                if (sourceType == null && binding.initializer() instanceof Ast.NewExpr made
+                        && findClass(made.type().name()) instanceof Ast.ClassDecl pair && isBuiltInPair(pair)) {
+                    Ast.TypeRef source = strictSourceRef(made, env);
+                    if (!source.inferArguments()) sourceType = source;
+                }
                 if (sourceType == null) {
                     String inferred = strictNumericSource(binding.initializer(), env);
                     if (inferred != null) sourceType = Ast.TypeRef.simple(inferred);
@@ -17033,7 +17057,14 @@ public final class TypeChecker {
             return declared;
         }
         if (expr instanceof Ast.CallExpr call) return strictNominalResult(call, env);
-        if (expr instanceof Ast.NewExpr object) return object.type();
+        if (expr instanceof Ast.NewExpr object) {
+            Ast.ClassDecl made = object.type().inferArguments() ? findClass(object.type().name()) : null;
+            if (made == null || !isBuiltInPair(made) || object.arguments().size() != 2) return object.type();
+            // `x := 42` has the width of its value.
+            String width = strictNumericSource(object.arguments().get(1), env);
+            return width == null ? object.type()
+                    : new Ast.TypeRef(object.type().name(), List.of(Ast.TypeRef.simple(width)), false);
+        }
         if (expr instanceof Ast.CastExpr cast) return cast.targetType();
         if (expr instanceof Ast.MemberExpr member) {
             String recordWidth = strictRecordFieldWidths(member.receiver(), env).get(member.member());
@@ -17079,6 +17110,8 @@ public final class TypeChecker {
             // Resolve only its declared field, with no method-return inference.
             Ast.ClassDecl klass = receiver == null ? exactNewClass(member.receiver(), env)
                     : findClass(receiver.name());
+            if (klass != null && isBuiltInPair(klass) && member.member().equals("value")
+                    && receiver != null && receiver.arguments().size() == 1) return receiver.arguments().getFirst();
             if (klass == null || !klass.genericParameters().isEmpty()) return null;
             for (Ast.FieldDecl field : klass.fields()) {
                 if (field.name().equals(member.member())) return field.type();
