@@ -4134,8 +4134,6 @@ public final class TypeChecker {
             String previousRequestMail = narrowedRequestMail;
             String previousEnvelope = replyEnvelope;
             Set<Ast.CallExpr> previousReplySites = checkedReplySites;
-            Type previousRequestReply = narrowedRequestReply;
-            String previousRequestMail = narrowedRequestMail;
             try {
                 checkedReplySites = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
                 if (actorReceiveHook && method.parameters().size() == 1 && containsReplyStage(method.body())) {
@@ -4194,8 +4192,6 @@ public final class TypeChecker {
                 narrowedRequestMail = previousRequestMail;
                 replyEnvelope = previousEnvelope;
                 checkedReplySites = previousReplySites;
-                narrowedRequestReply = previousRequestReply;
-                narrowedRequestMail = previousRequestMail;
                 strictCallableReturnSource = previousStrictReturnSource;
                 receiverReturningMethod = previousReceiverReturn;
                 currentActorKind = previousActorKind;

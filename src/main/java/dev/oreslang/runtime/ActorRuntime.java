@@ -11506,7 +11506,15 @@ public final class ActorRuntime implements AutoCloseable {
         admit(ref, message, routePermit, pipelineFrame, sourceReply, false);
     }
 
-    public record SendAck(long sequence) {}
+    /**
+     * The message has its place in the mailbox.
+     *
+     * @param sequence its number there, or {@link #NOT_NUMBERED} if an actor sent it and the step
+     *     that did so has not committed yet; the number is given when the message goes out
+     */
+    public record SendAck(long sequence) {
+        public static final long NOT_NUMBERED = -1;
+    }
     public record SendFailure(long code, String message) {}
     public record Admission(SendAck ack, SendFailure error) {}
     private static final class MailboxQuotaException extends IllegalStateException {
@@ -11676,7 +11684,7 @@ public final class ActorRuntime implements AutoCloseable {
                         sending.heldMail.add(held);
                         mailboxSlotTransferred = true;
                         admitted = true;
-                        return;
+                        return SendAck.NOT_NUMBERED;
                     }
                     long sequence = cell.nextUserMessageSequence;
                     long nextSequence;
@@ -14446,8 +14454,6 @@ public final class ActorRuntime implements AutoCloseable {
         private boolean mayRestart;
         /** A panic on its way out of this incarnation, before the restart or the end begins. */
         private Throwable unwindingPanic;
-        /** What {@link #restartable} is once the start is over. */
-        private boolean mayRestart;
         /** A failed incarnation that is being replaced. Guarded by lifecycleLock. */
         private PendingRestart restart;
         /** The program ends: this actor cancels its receives on its next turn. Guarded by lifecycleLock. */
