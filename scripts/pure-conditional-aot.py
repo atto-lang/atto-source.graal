@@ -35,15 +35,16 @@ def check(cmd, **kwargs):
 def qualify(root):
     classes = root / "classes"
     classes.mkdir()
-    # Compile the dependency closure of the two probes in classpath mode.
-    # The application module descriptor also requires unrelated runtime libraries.
-    source = root / "source"
-    source.mkdir()
-    (source / "dev").symlink_to((MAIN / "dev").resolve(strict=True), target_is_directory=True)
-    check(JAVAC + ["-proc:none", "-classpath", classes, "-sourcepath", source, "-d", classes,
+    # Only the compiler probes use the host dependency closure. The emitted
+    # programs below are compiled separately and run with java.base alone.
+    deps = root / "dependencies"
+    check(["mvn", "-B", "-ntp", "-Dmaven.test.skip=true", "compile",
+           "dependency:build-classpath", "-Dmdep.outputFile=" + str(deps)])
+    host = os.pathsep.join([str(classes), "target/classes", deps.read_text().strip()])
+    check(JAVAC + ["-proc:none", "-classpath", host, "-d", classes,
                    TEST/"PureConditionalProbe.java", TEST/"PureConditionalAotProbe.java"])
     for name in ("PureConditionalProbe", "PureConditionalAotProbe"):
-        check(["java", "-cp", classes, "dev.oreslang."+name, root])
+        check(["java", "-cp", host, "dev.oreslang."+name, root])
     java_files = []
     for i in range(16):
         d = root / str(i)
