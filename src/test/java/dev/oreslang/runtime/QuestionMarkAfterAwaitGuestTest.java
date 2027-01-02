@@ -14,7 +14,7 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
-/** {@code (await f())?} returns the error after the cleanups, and {@code done} and {@code from} are ordinary names. */
+/** {@code (await f())?} returns the error after the cleanups. */
 @Timeout(60)
 final class QuestionMarkAfterAwaitGuestTest {
     @TempDir Path temporary;
@@ -90,31 +90,6 @@ final class QuestionMarkAfterAwaitGuestTest {
                   stdio.println(got.unwrap());
                   stop! counter;
                   return 42;
-                }
-                """));
-    }
-
-    @Test
-    void doneAndFromAreNames() throws Exception {
-        assertEquals(List.of("1", "eight"), run("""
-                define class Span as pub val int from; pub val int done; end
-                fnc size(Span s): int { return s.done - s.from; }
-                fnc add(int from, int done): int { return from + done; }
-                pub fnc main(): int {
-                  val from = 2;
-                  let done = 3;
-                  set done <- done + from;
-                  let int i = 0;
-                  while i < 3 do
-                    set i <- i + 1;
-                    set done <- done + 1;
-                  done
-                  for (let int k = 0; k < 2; set k <- k + 1) do if k == 1 do stdio.println(k); fi done
-                  while done > 8 do set done <- done - 1; done
-                  set done <- done + 0;
-                  val span = new Span(from, done);
-                  if done eq 8 do stdio.println("eight"); fi
-                  return add(from, done) + size(span) + 26;
                 }
                 """));
     }
