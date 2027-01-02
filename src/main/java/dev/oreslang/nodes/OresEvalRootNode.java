@@ -1095,8 +1095,7 @@ public final class OresEvalRootNode extends RootNode {
                             : "|java.initInts=" + klass.actorMessageContract().initInts())
                     + (klass.actorConcurrency().serialReceive() ? "|java.serial" : "")
                     + (klass.actorConcurrency().unaryHttp() ? "|java.unaryHttp" : "")
-                    + (klass.fields().isEmpty() && klass.parents().isEmpty()
-                            && !klass.actorConcurrency().serialReceive() ? "|java.reentrant" : "")
+                    + (dev.oreslang.ast.SealedActorState.overlapsReceives(klass) ? "|java.reentrant" : "")
                     + (teardown != null ? "|java.tear_down" : "");
             String descriptor = canonicalStateDescriptor(actorTypeName, klass);
             return new ActorRuntime.SourceUpgradeIdentity(
@@ -20501,8 +20500,7 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         @Override public boolean reentrantSourceReceive() {
-            return !serialReceive() && object.klass.fields().isEmpty()
-                    && object.klass.parents().isEmpty();
+            return dev.oreslang.ast.SealedActorState.overlapsReceives(object.klass);
         }
 
         @Override public dev.oreslang.runtime.SealedScalarState sealedScalarState() { return object.sealed; }
