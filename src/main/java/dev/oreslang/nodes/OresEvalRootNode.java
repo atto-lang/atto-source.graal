@@ -10301,7 +10301,11 @@ public final class OresEvalRootNode extends RootNode {
                 return object.ownedState.execute(runtime, env::lookup, this::validOwnedStateValue,
                         value -> new OptionValue(true, value), new OptionValue(false, null));
             }
-            return object.sealed.execute(runtime, env::lookup);
+            return object.sealed.execute(runtime, name -> {
+                String mail = dev.oreslang.runtime.SealedScalarState.mailName(name);
+                return mail == null ? env.lookup(name)
+                        : eval(new Ast.MemberExpr(new Ast.NameExpr(mail), "value"), env);
+            });
         }
 
         private void emitPipeValue(SourceTask task, Ast.CallExpr call, Env env, SourceValueCont continuation) {
@@ -15669,6 +15673,10 @@ public final class OresEvalRootNode extends RootNode {
                     for (Ast.Expr operand : selection.operands()) values.add(eval(operand, env));
                     return spawnActorEvaluated(selection, values);
                 }
+                if (runtime.operation().equals(dev.oreslang.compiler.FileConstants.ENVIRONMENT)) {
+                    return NativeIo.environmentConstant(context,
+                            (String) ((Ast.LiteralExpr) runtime.arguments().getFirst()).value());
+                }
                 if (runtime.operation().equals("cooperate")) {
                     if (!runtime.arguments().isEmpty()) {
                         throw new IllegalArgumentException("rt cooperate takes no arguments");
@@ -19315,7 +19323,7 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     yield new ClassFacade(this, klass);
                 }
-                case ACTOR, INTERFACE, CONTRACT, TRAIT, TYPE, TYPES ->
+                case ACTOR, INTERFACE, CONTRACT, TRAIT, TYPE, TYPES, CONST ->
                         throw new IllegalArgumentException(
                                 "import " + kind.name().toLowerCase()
                                         + " is a type-only selector and cannot be evaluated as a runtime value");
