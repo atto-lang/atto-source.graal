@@ -98,6 +98,309 @@ final class CompiledActorProgramTest {
         assertEquals("", result.errors());
     }
 
+    /** The interpreter prints the same lines, here and in the next three tests. */
+    @Test
+    void functionsWaitInsideTry() throws Exception {
+        Result result = run("""
+                susp fnc fails(int n): int { await sleep(1ms); if n eq 1 { throw! new Error("late"); } return n; }
+                susp fnc around(int n): int {
+                  let int out = 0;
+                  try {
+                    stdio.println("before " + to_string(n));
+                    val int v = await fails(n);
+                    set out <- v + 10;
+                    if n eq 2 { throw! new Error("direct"); }
+                  } catch (e) {
+                    stdio.println("caught " + e.message);
+                    await sleep(1ms);
+                    set out <- out + 100;
+                  } finally {
+                    stdio.println("clean 1");
+                    await sleep(1ms);
+                    stdio.println("clean 2");
+                  }
+                  stdio.println("after " + to_string(out));
+                  return out;
+                }
+                susp fnc early(int n): int {
+                  for (let int i = 0; i < 5; set i <- i + 1) {
+                    try {
+                      try {
+                        await sleep(1ms);
+                        if i eq 1 { continue; }
+                        if i eq n { break; }
+                        if i eq 3 { return i * 100; }
+                        stdio.println("body " + to_string(i));
+                      } finally { await sleep(1ms); stdio.println("inner " + to_string(i)); }
+                    } finally { stdio.println("outer " + to_string(i)); }
+                  }
+                  return 0 - 1;
+                }
+                susp fnc through(): int {
+                  try { val int v = await fails(1); return v; }
+                  finally { stdio.println("through"); }
+                }
+                susp fnc rethrown(): int {
+                  try { val int v = await through(); return v; }
+                  catch (e) { stdio.println("outside " + e.message); throw! new Error("second"); }
+                  finally { await sleep(1ms); stdio.println("last"); }
+                }
+                susp fnc replaced(): int {
+                  try { val int v = await fails(1); return v; }
+                  finally { await sleep(1ms); throw! new Error("from cleanup"); }
+                }
+                pub susp fnc main(): int {
+                  val int a = await around(0);
+                  val int b = await around(1);
+                  val int c = await around(2);
+                  val int d = await early(2);
+                  val int e = await early(9);
+                  stdio.println(to_string(a) + " " + to_string(b) + " " + to_string(c) + " " + to_string(d) + " " + to_string(e));
+                  try { val int f = await rethrown(); stdio.println(to_string(f)); } catch (x) { stdio.println("main " + x.message); }
+                  return 3;
+                }
+                """);
+        assertEquals(List.of("before 0", "clean 1", "clean 2", "after 10", "before 1", "caught late", "clean 1", "clean 2",
+                "after 100", "before 2", "caught direct", "clean 1", "clean 2", "after 112", "body 0",
+                "inner 0", "outer 0", "inner 1", "outer 1", "inner 2", "outer 2", "body 0", "inner 0",
+                "outer 0", "inner 1", "outer 1", "body 2", "inner 2", "outer 2", "inner 3", "outer 3",
+                "10 100 112 -1 300", "through", "outside late", "last", "main second"), result.lines());
+        assertEquals(3, result.status());
+    }
+
+    /** Arms and loop bodies that wait, and leave early. */
+    @Test
+    void functionsWaitInsideMatchAndForOf() throws Exception {
+        Result result = run("""
+                susp fnc word(int n): String { await sleep(1ms); return "w" + to_string(n); }
+                susp fnc maybe(int n): Option<int> { await sleep(1ms); if n eq 2 { return None; } return Some(n); }
+                susp fnc pick(int n): int {
+                  do match first n over
+                    on 0 -> { await sleep(1ms); stdio.println("zero"); }
+                    on 1 -> { return 11; }
+                    on k when k > 5 -> { val String w = await word(k); stdio.println("big " + w); return k; }
+                    on _ -> { await sleep(1ms); stdio.println("other"); }
+                  end
+                  return 0 - 1;
+                }
+                susp fnc options(): int {
+                  let int sum = 0;
+                  for (let int i = 0; i < 5; set i <- i + 1) {
+                    do match await maybe(i) over
+                      on Some(v) -> { if v eq 1 { continue; } await sleep(1ms); set sum <- sum + v; }
+                      on None -> { stdio.println("none at " + to_string(i)); await sleep(1ms); }
+                    end
+                  }
+                  return sum;
+                }
+                susp fnc each(): int {
+                  const names = Array.of("a", "b", "c", "d");
+                  let int n = 0; const twos = Array.of(1, 2);
+                  for (const name of names) {
+                    if name eq "b" { continue; }
+                    await sleep(1ms);
+                    if name eq "d" { break; }
+                    for (const k of twos) { await sleep(1ms); stdio.println(name + to_string(k)); set n <- n + k; }
+                  }
+                  return n;
+                }
+                pub susp fnc main(): int {
+                  val int a = await pick(0);
+                  val int b = await pick(1);
+                  val int c = await pick(7);
+                  val int d = await pick(3);
+                  val int e = await options();
+                  val int f = await each();
+                  stdio.println(to_string(a) + " " + to_string(b) + " " + to_string(c) + " " + to_string(d) + " " + to_string(e) + " " + to_string(f));
+                  return 0;
+                }
+                """);
+        assertEquals(List.of("zero", "big w7", "other", "none at 2", "a1", "a2", "c1", "c2", "-1 11 7 -1 7 6"), result.lines());
+        assertEquals(0, result.status());
+    }
+
+    /** Objects that live across a wait. */
+    @Test
+    void ownedObjectsStayAcrossWaitsInsideTry() throws Exception {
+        Result result = run("""
+                define class Box as
+                  pub let int n;
+                  pub init(int n): void { set self.n <- n; return; }
+                end
+                susp fnc check(int n): int { await sleep(1ms); if n eq 3 { throw! new Error("no box"); } return n; }
+                susp fnc open(int n): int {
+                  let int sum = 0;
+                  try {
+                    const b = new Box(n);
+                    val int x = await check(n);
+                    set sum <- b.n;
+                    val int y = await check(3);
+                    const c = new Box(y);
+                    set sum <- sum + c.n;
+                  } catch (e) { set sum <- sum + 1000; }
+                  return sum;
+                }
+                susp fnc boxes(): int {
+                  let int sum = 0;
+                  const all = Array.of(new Box(1), new Box(2));
+                  for (const b of all) { await sleep(1ms); set sum <- sum + b.n; }
+                  return sum;
+                }
+                pub susp fnc main(): int {
+                  val int a = await open(5);
+                  val int b = await boxes();
+                  stdio.println(to_string(a) + " " + to_string(b));
+                  return 0;
+                }
+                """);
+        assertEquals(List.of("1005 3"), result.lines());
+        assertEquals(0, result.status());
+    }
+
+    /** The panic of message 3 runs no cleanup and undoes the step. */
+    @Test
+    void receivesWaitInsideTry() throws Exception {
+        Result result = run("""
+                define actor Work as
+                  state { let int done_count = 0; let int failed = 0; }
+                  private susp fnc risky(int n): int { await sleep(1ms); if n eq 2 { throw! new Error("no twos"); } if n eq 3 { panic! new Error("threes end it"); } return n; }
+                  susp receive(ActorMail<int> mail): void using state.read, state.write {
+                    val int n = mail.value;
+                    try {
+                      val int v = await self.risky(n);
+                      self.handle_state(critical-write |s| -> { set s.done_count <- s.done_count + v; });
+                    } catch (e) {
+                      stdio.println("caught " + e.message);
+                      self.handle_state(critical-write |s| -> { set s.failed <- s.failed + 1; });
+                    } finally {
+                      await sleep(1ms);
+                      val int good = self.handle_state(critical-read |s| -> s.done_count);
+                      val int bad = self.handle_state(critical-read |s| -> s.failed);
+                      stdio.println("cleaned " + to_string(n) + " " + to_string(good) + "/" + to_string(bad));
+                    }
+                  }
+                end
+                pub susp fnc main(): int {
+                  val w = spawn Work();
+                  for (let int i = 1; i < 6; set i <- i + 1) { w.send(i); await sleep(60ms); }
+                  return 0;
+                }
+                """);
+        assertEquals(List.of("cleaned 1 1/0", "caught no twos", "cleaned 2 1/1", "cleaned 4 5/1", "cleaned 5 10/1"), result.lines());
+        assertEquals(0, result.status());
+    }
+
+    /** Return, break and continue out of loops, matches and blocks inside one another. */
+    @Test
+    void exitsRunEveryFinallyOnTheWay() throws Exception {
+        Result result = run("""
+                susp fnc t(String s): int { stdio.println(s); await sleep(1ms); return 1; }
+                susp fnc bad(String s): int { await sleep(1ms); throw! new Error(s); }
+                susp fnc walk(int stop): int {
+                  const all = Array.of(1, 2, 3, 4);
+                  let int round = 0;
+                  while round < 3 {
+                    set round <- round + 1;
+                    try {
+                      for (const k of all) {
+                        try {
+                          do match first k over
+                            on 1 -> { await t("one"); continue; }
+                            on 2 when stop eq 2 -> { return round * 1000 + await t("two"); }
+                            on 3 when stop eq 3 -> { break; }
+                            on 4 when stop eq 4 -> { val int x = await bad("four"); stdio.println(to_string(x)); }
+                            on _ -> { await t("k" + to_string(k)); }
+                          end
+                          stdio.println("end of " + to_string(k));
+                        } finally {
+                          try { if k eq 3 { val int y = await bad("in cleanup"); stdio.println(to_string(y)); } }
+                          catch (e) { await t("cleanup caught " + e.message); }
+                          finally { stdio.println("f" + to_string(k)); }
+                        }
+                      }
+                      if round eq 2 { break; }
+                    } catch (e) {
+                      await t("caught " + e.message);
+                      if round eq 1 { continue; }
+                      return 0 - round;
+                    } finally { await t("round " + to_string(round)); }
+                    stdio.println("next");
+                  }
+                  return round;
+                }
+                susp fnc value(int n): int {
+                  try { if n eq 1 { return n * 10; } await t("value"); return match n over on 2 -> 20, on _ -> 30 end; }
+                  finally { await t("value end"); }
+                }
+                susp fnc nothing(bool early): void {
+                  try { if early { return; } await t("late"); } finally { await t("nothing"); }
+                  stdio.println("after");
+                }
+                pub susp fnc main(): int {
+                  val int a = await walk(2); val int b = await walk(3); val int c = await walk(4); val int d = await walk(0);
+                  val int e = await value(1); val int f = await value(2); val int g = await value(3);
+                  await nothing(true); await nothing(false);
+                  stdio.println(to_string(a) + " " + to_string(b) + " " + to_string(c) + " " + to_string(d) + " " + to_string(e + f + g));
+                  return 0;
+                }
+                """);
+        assertEquals(List.of("one", "f1", "two", "f2", "round 1", "one", "f1", "k2", "end of 2", "f2",
+                "cleanup caught in cleanup", "f3", "round 1", "next", "one", "f1", "k2", "end of 2", "f2",
+                "cleanup caught in cleanup", "f3", "round 2", "one", "f1", "k2", "end of 2", "f2", "k3",
+                "end of 3", "cleanup caught in cleanup", "f3", "f4", "caught four", "round 1", "one", "f1",
+                "k2", "end of 2", "f2", "k3", "end of 3", "cleanup caught in cleanup", "f3", "f4",
+                "caught four", "round 2", "one", "f1", "k2", "end of 2", "f2", "k3", "end of 3",
+                "cleanup caught in cleanup", "f3", "k4", "end of 4", "f4", "round 1", "next", "one", "f1", "k2",
+                "end of 2", "f2", "k3", "end of 3", "cleanup caught in cleanup", "f3", "k4", "end of 4", "f4",
+                "round 2", "value end", "value", "value end", "value", "value end", "nothing", "late",
+                "nothing", "after", "1001 2 -2 2 60"), result.lines());
+        assertEquals(0, result.status());
+    }
+
+    /** What stands left of a wait runs before it. */
+    @Test
+    void waitsInsideExpressionsKeepTheOrder() throws Exception {
+        Result result = run("""
+                define class Count as
+                  pub let int n;
+                  pub init(int n): void { set self.n <- n; return; }
+                  pub mtd next(): int { set self.n <- self.n + 1; return self.n; }
+                end
+                define actor Sum as
+                  state { let int total = 0; }
+                  private susp fnc twice(int n): int { await sleep(1ms); return n + n; }
+                  susp receive(ActorMail<int> mail): void using state.write {
+                    val int n = 100 + await self.twice(mail.value) * 2;
+                    val int now = self.handle_state(critical-write |s| -> { set s.total <- s.total + n; return s.total; });
+                    stdio.println("sum " + to_string(now + await self.twice(1)));
+                  }
+                end
+                susp fnc say(String s, int n): int { stdio.println("say " + s); await sleep(1ms); return n; }
+                susp fnc two(int a, int b): int { stdio.println("two " + to_string(a) + " " + to_string(b)); await sleep(1ms); return a - b; }
+                susp fnc small(int n): bool { await sleep(1ms); return n < 3; }
+                fnc add(int a, int b, int c): int { return a * 100 + b * 10 + c; }
+                fnc loud(int n): int { stdio.println("loud " + to_string(n)); return n; }
+                pub susp fnc main(): int {
+                  val c = new Count(0);
+                  val int a = add(loud(1), await say("b", 2), loud(3));
+                  val int b = c.next() * 10 + await say("x", c.next());
+                  let int i = 0;
+                  while await small(i) do set i <- i + 1; done
+                  set i <- i + await two(await say("l", 9), await say("r", 4)) - i;
+                  if !await small(i) { stdio.println("big " + to_string(i)); }
+                  if await small(1) && a eq 123 { stdio.println("and"); }
+                  stdio.println(to_string(await say("p", a)) + "/" + to_string(b) + "/" + to_string(c.next()));
+                  val s = spawn Sum();
+                  s.send(await say("sent", 5)); s.send(1);
+                  try { throw! new Error("e" + to_string(await say("t", 7))); } catch (e) { stdio.println(e.message); }
+                  return i + await say("end", 1);
+                }
+                """);
+        assertEquals(List.of("loud 1", "say b", "loud 3", "say x", "say l", "say r", "two 9 4", "big 5", "and", "say p",
+                "123/12/3", "say sent", "say t", "e7", "say end", "sum 122", "sum 226"), result.lines());
+        assertEquals(6, result.status());
+    }
+
     /** An actor starts again from its last state, so its cleanup must not run; a function has nobody who repairs it. */
     @Test
     void panicSkipsFinallyInsideAnActorOnly() throws Exception {
@@ -486,7 +789,8 @@ final class CompiledActorProgramTest {
                 "tear_down of A");
         refused("define actor A as\n  receive(ActorMail<int> mail): void { return; }\n  susp on_start(): void { await sleep(1ms); }\nend" + main,
                 "must be synchronous");
-        refused("susp fnc one(): int { return 1; }\npub susp fnc main(): int { return 1 + await one(); }\n", "waiting inside ReturnStmt");
+        refused("susp fnc yes(): bool { return true; }\npub susp fnc main(): int { val bool b = true && await yes(); return 0; }\n",
+                "waiting on the right of &&");
         refused("pub fnc main(): int { val a = spawn Missing(); return 0; }\n", "Missing");
     }
 }
