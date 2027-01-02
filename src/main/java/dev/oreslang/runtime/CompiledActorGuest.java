@@ -12,11 +12,16 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
-/** Runs a directly compiled program with ordinary actors. It has no parser, syntax tree or interpreter. */
+/**
+ * Runs a directly compiled program with ordinary actors. It has no parser, syntax tree or interpreter.
+ *
+ * <p>With {@code --actor-control-service=NAME} or {@code --actor-control-socket=PATH} the thread that started the
+ * program also serves {@code atto-deploy}, which can then change the code of each type of actor while it runs.</p>
+ */
 public final class CompiledActorGuest {
     @FunctionalInterface
     public interface Installer {
-        ActorRuntime.ActorCodeExecutor install(SharedCodeImageStore store, CompiledActorGuest host);
+        CompiledActorCode install(SharedCodeImageStore store, CompiledActorGuest host);
     }
     @FunctionalInterface
     public interface Main { CompiledFrame start(CompiledActorGuest host) throws Exception; }
@@ -29,7 +34,8 @@ public final class CompiledActorGuest {
         }
     }
 
-    private record Registration(ActorRuntime.ActorKind kind, ActorRuntime.ActorCodeExecutor code) { }
+    /** @param cohort null unless an operator can change the code of its actors */
+    private record Registration(ActorRuntime.ActorKind kind, CompiledActorCode code, CompiledActorCohortV1 cohort) { }
 
     /** A {@code panic!} of the program: no {@code try} catches it. */
     private static final class Panic extends RuntimeException implements UntrappableTaskFailure {
@@ -43,7 +49,7 @@ public final class CompiledActorGuest {
     private volatile boolean actorEnded, programEnded;
 
     private CompiledActorGuest(ActorRuntime runtime, OresTimers timers, SharedCodeImageStore images,
-                               List<ActorDescriptor> descriptors, PrintStream stdout, PrintStream stderr) {
+                               List<ActorDescriptor> descriptors, CompiledControl control, PrintStream stdout, PrintStream stderr) {
         this.runtime = runtime;
         this.timers = timers;
         this.stdout = stdout;
@@ -51,9 +57,13 @@ public final class CompiledActorGuest {
         for (ActorDescriptor descriptor : descriptors) {
             var code = Objects.requireNonNull(descriptor.installer().install(images, this));
             if (!code.codeImage().compiled()) throw new IllegalArgumentException("a compiled program needs compiled actors");
-            if (actors.putIfAbsent(descriptor.name(), new Registration(descriptor.kind(), code)) != null)
+            var cohort = control == null ? null : new CompiledActorCohortV1(runtime, images, this, descriptor.name(), descriptor.kind(),
+                    code, control.drain(), control.cancels());
+            if (actors.putIfAbsent(descriptor.name(), new Registration(descriptor.kind(), code, cohort)) != null)
                 throw new IllegalArgumentException("two actors with the name " + descriptor.name());
         }
+        // Every name is known now, which a stored version needs.
+        if (control != null) actors.forEach((name, actor) -> control.offer(name, name, actor.cohort()));
     }
 
     public static int run(String[] arguments, List<ActorDescriptor> actors, Main main) throws Exception {
@@ -66,29 +76,34 @@ public final class CompiledActorGuest {
 
     static int run(String[] arguments, List<ActorDescriptor> descriptors, Main main,
                    PrintStream stdout, PrintStream stderr) throws Exception {
-        if (arguments.length != 0) throw new IllegalArgumentException("unknown option " + arguments[0]);
+        for (String argument : arguments)
+            if (!CompiledControl.isOption(argument)) throw new IllegalArgumentException("unknown option " + argument);
         // Printing and starting its own actors is all that such a program can do.
         IsolatePolicy policy = new IsolatePolicy(
                 Set.of(IsolatePolicy.Capability.STDOUT, IsolatePolicy.Capability.ACTOR_SPAWN,
                         IsolatePolicy.Capability.SHARED_MEMORY),
                 512L * 1024 * 1024, 8192, Duration.ofMinutes(10), false);
         try (SharedCodeImageStore images = new SharedCodeImageStore(); OresVM vm = OresVM.create(Runnable::run);
-             OresTimers timers = new OresTimers(vm.nioReadiness())) {
+             OresTimers timers = new OresTimers(vm.nioReadiness());
+             CompiledControl control = CompiledControl.open(List.of(arguments), main.getClass())) {
             ActorRuntime runtime = vm.createActorRuntime(policy, ActorRuntime.DispatcherConfig.defaults(),
                     ActorRuntime.TurnExecutor.direct());
-            CompiledActorGuest host = new CompiledActorGuest(runtime, timers, images, descriptors, stdout, stderr);
+            CompiledActorGuest host = new CompiledActorGuest(runtime, timers, images, descriptors, control, stdout, stderr);
             long status;
             try {
-                Object result = vm.rootScheduler().start(new CompiledFrame.Driver(runtime, main.start(host))).get();
-                status = result == null ? 0 : (long) result;
+                var result = vm.rootScheduler().start(new CompiledFrame.Driver(runtime, main.start(host)));
+                while (control != null && !result.isDone()) control.poll(20);
+                status = result.get() == null ? 0 : (long) result.get();
             } catch (java.util.concurrent.ExecutionException failure) {
                 host.programEnded = true;
                 stderr.println("main failed: " + text(OresFuture.unwrap(failure)));
                 return 1;
             }
-            // Messages that were sent before main returned are still handled.
+            // The actors go on until nothing is left to do, for as long as it takes.
+            runtime.awaitProgramQuiet(control == null ? null : () -> control.poll(0));
             runtime.drainLinkedExit();
             host.programEnded = true;
+            if (control != null && status == 0 && !host.actorEnded) control.confirm();
             if (stdout.checkError()) return 1;
             // As in native programs: an actor that could not be restarted makes the program fail.
             return host.actorEnded && status == 0 ? 2 : Math.toIntExact(status);
@@ -101,7 +116,18 @@ public final class CompiledActorGuest {
     public ActorRuntime.ActorRef<Object> spawn(String name, Object... arguments) {
         Registration actor = actors.get(name);
         if (actor == null) throw new IllegalArgumentException("unknown compiled actor " + name);
+        if (actor.cohort() != null) return actor.cohort().spawn(List.of(arguments));
         return runtime.spawnProgramActor(actor.kind(), actor.code(), name, List.of(arguments), Map.of());
+    }
+
+    /** Refuses code that names an actor which this program does not have, or has with other values. */
+    void requireActors(CompiledActorCode code) {
+        code.uses().forEach((name, signature) -> {
+            Registration actor = actors.get(name);
+            if (actor == null) throw new IllegalArgumentException("it uses actor " + name + ", which this program does not have");
+            if (!actor.code().signature().equals(signature))
+                throw new IllegalArgumentException("it uses actor " + name + " as " + signature + ", and this program has " + actor.code().signature());
+        });
     }
 
     /** Runs a receive that can wait. Until it ends, a serial actor takes no other message. */

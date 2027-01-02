@@ -56,12 +56,58 @@ public final class ActorProgramAotCompiler {
         return generated;
     }
 
-    private Generated generate(String unit) {
+    /**
+     * Compiles one actor of a source file, which needs no {@code main}. It can
+     * replace the actor of that name in a running program that has the other
+     * actors it uses. Null if the actor is not an ordinary one.
+     */
+    static Generated compileActor(Path entry, String actor, Map<String, String> environment, Path output) throws IOException {
+        var graph = LinkedProgramRunner.validateCheckedSourceGraph(entry, environment);
+        String unit = entry.toAbsolutePath().normalize().toString().replace('\\', '/');
+        var compiler = new ActorProgramAotCompiler(graph);
+        Module owner = null;
+        Ast.ClassDecl found = null;
+        for (Ast.ModuleDecl module : compiler.entry(unit)) {
+            for (Ast.Decl declaration : module.declarations()) {
+                if (!(declaration instanceof Ast.ClassDecl c) || !c.name().equals(actor) || c.actorKind() == Ast.ActorKind.NONE) continue;
+                if (found != null) throw unsupported("more than one actor " + actor);
+                found = c;
+                owner = new Module(unit, module);
+            }
+        }
+        if (found == null) throw unsupported("unknown actor " + actor);
+        if (found.actorConcurrency().transport() != Ast.ActorTransport.GENERIC || found.actorConcurrency().unaryHttp()
+                || claimsRequests(found.methods())) return null;
+        compiler.demand(owner, actor);
+        Emitted emitted = compiler.emit(compiler.actors.get(actor));
+        Map<String, String> sources = Map.of(emitted.binaryName, emitted.javaSource);
+        StaticJavaAotSupport.compile(sources, output);
+        return new Generated(emitted.binaryName, sources, List.of(actor));
+    }
+
+    /** Whether {@code http.claim} occurs in it. */
+    private static boolean claimsRequests(Object code) {
+        if (code instanceof List<?> list) return list.stream().anyMatch(ActorProgramAotCompiler::claimsRequests);
+        if (code instanceof Ast.MemberExpr member && member.member().equals("claim")
+                && member.receiver() instanceof Ast.NameExpr name && name.name().equals("http")) return true;
+        if (code == null || !code.getClass().isRecord() || code.getClass().getEnclosingClass() != Ast.class) return false;
+        for (var part : code.getClass().getRecordComponents()) {
+            try { if (claimsRequests(part.getAccessor().invoke(code))) return true; }
+            catch (ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+        }
+        return false;
+    }
+
+    private List<Ast.ModuleDecl> entry(String unit) {
         var checked = graph.build().units().get(unit);
         if (checked == null) throw unsupported("missing checked entry unit");
+        return checked.program().modules();
+    }
+
+    private Generated generate(String unit) {
         Ast.FunctionDecl main = null;
         Ast.ModuleDecl owner = null;
-        for (Ast.ModuleDecl module : checked.program().modules()) {
+        for (Ast.ModuleDecl module : entry(unit)) {
             for (Ast.Decl declaration : module.declarations()) {
                 if (!(declaration instanceof Ast.FunctionDecl f) || !f.name().equals("main")
                         || f.visibility() != Ast.Visibility.PUBLIC) continue;
@@ -189,7 +235,12 @@ public final class ActorProgramAotCompiler {
     private Emitted emit(Actor actor) {
         Ast.ClassDecl source = actor.source;
         boolean stateful = !source.sealedStateFields().isEmpty(), serial = source.actorConcurrency().serialReceive();
-        var link = new StaticNominalAotCompiler.ActorLink(graph, actor.module, source, this::demand);
+        Map<String, String> uses = new java.util.TreeMap<>();
+        var link = new StaticNominalAotCompiler.ActorLink(graph, actor.module, source, (caller, name) -> {
+            Spawned used = demand(caller, name);
+            uses.put(used.key(), signature(used));
+            return used;
+        });
         String message = boxed(actor.spawned.message());
         String receive = link.call(receive(source), "mail");
         if (receive(source).suspends()) receive = "host.receive(" + receive + ")";
@@ -210,17 +261,20 @@ public final class ActorProgramAotCompiler {
                 import java.util.List;
                 import java.util.Objects;
                 import dev.oreslang.runtime.*;
-                public final class %s implements ActorRuntime.ActorCodeExecutor {
+                public final class %s implements CompiledActorCode {
                     private final SharedCodeImageStore.CodeImage image;
                     private final CompiledActorGuest host;
                     private %s(SharedCodeImageStore.CodeImage image, CompiledActorGuest host) {
                         this.image = Objects.requireNonNull(image);
                         this.host = Objects.requireNonNull(host);
                     }
-                    public static ActorRuntime.ActorCodeExecutor install(SharedCodeImageStore store, CompiledActorGuest host) {
+                    public static CompiledActorCode install(SharedCodeImageStore store, CompiledActorGuest host) {
                         return new %s(store.publishCompiled(%s.class.getName(), "%s"), host);
                     }
                     @Override public SharedCodeImageStore.CodeImage codeImage() { return image; }
+                    @Override public String arguments() { return %s; }
+                    @Override public String signature() { return %s; }
+                    @Override public java.util.Map<String, String> uses() { return java.util.Map.ofEntries(%s); }
                     private record State(ActorRuntime.ActorId ownerActorId%s) implements ActorRuntime.ActorOwnedGuestState {
                         @Override public boolean serialReceive() { return %s; }
                         @Override public boolean reentrantSourceReceive() { return %s; }
@@ -272,7 +326,15 @@ public final class ActorProgramAotCompiler {
                 """;
         String members = link.members(), typeName = quote(source.name());
         String hooks = HttpReceiveAotCompiler.upgradeHooks(source, name(actor.spawned.message()), "void");
-        List<Object> parts = new ArrayList<>(List.of(stateful ? ", CompiledScalarState state" : "", serial, !serial,
+        List<String> names = new ArrayList<>();
+        for (int i = 0; i < actor.spawned.arguments().size(); i++) {
+            Type type = actor.spawned.arguments().get(i);
+            names.add(init.parameters().get(i).name() + ":" + (type == INT || type == TEXT ? name(type) : "other"));
+        }
+        List<String> entries = new ArrayList<>();
+        uses.forEach((used, signature) -> entries.add("java.util.Map.entry(" + quote(used) + ", " + quote(signature) + ")"));
+        List<Object> parts = new ArrayList<>(List.of(quote(names.isEmpty() ? "none" : String.join(",", names)), quote(signature(actor.spawned)),
+                String.join(", ", entries), stateful ? ", CompiledScalarState state" : "", serial, !serial,
                 stateful ? "state.trackSteps(); " : "", stateful ? """
 
                         @Override public CompiledScalarState compiledScalarState() { return state; }
@@ -290,7 +352,14 @@ public final class ActorProgramAotCompiler {
         return new Emitted(PACKAGE + "." + name, template.formatted(parts.toArray()));
     }
 
-    private static String name(Type type) { return type == TEXT ? "String" : type == INT ? "int" : "bool"; }
+    private static String name(Type type) {
+        return type.kind() == Kind.ACTOR ? "ActorRef<" + name(type.element()) + ">" : type == TEXT ? "String" : type == INT ? "int" : "bool";
+    }
+
+    /** {@code (String, int) int}: its start values and then its messages. */
+    private static String signature(Spawned actor) {
+        return "(" + String.join(", ", actor.arguments().stream().map(ActorProgramAotCompiler::name).toList()) + ") " + name(actor.message());
+    }
 
     private static String boxed(Type type) {
         if (type == INT) return "Long";

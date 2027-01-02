@@ -1,0 +1,296 @@
+package dev.oreslang.runtime;
+
+import dev.oreslang.compiler.ActorImageCli;
+import dev.oreslang.compiler.ActorProgramAotCompiler;
+import dev.oreslang.runtime.deploy.AttoDeployRouteV1;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/** {@code atto-deploy} and ordinary actors of a directly compiled program, which runs in its own process. */
+@Timeout(120)
+@DisabledOnOs(OS.WINDOWS)
+final class CompiledActorDeployTest {
+    /** Each cart counts its messages, so a lost message or a lost state shows as a gap. */
+    private static final String PROGRAM = """
+            define actor Log as
+              receive(ActorMail<String> mail): void { stdio.println(mail.value); }
+            end
+            define actor Cart as
+              state { let int total = 0; let String name = ""; }
+              init(String customer, int number): void using state.write {
+                val String both = customer + "-" + to_string(number);
+                self.handle_state(critical-write |s| -> { set s.name <- both; });
+              }
+              susp receive(ActorMail<int> mail): void using state.read, state.write {
+                val int total = self.handle_state(critical-write |s| -> { set s.total <- s.total + 1; return s.total; });
+                val String name = self.handle_state(critical-read |s| -> s.name);
+                stdio.println(name + " v1 " + to_string(total));
+                await sleep(1ms);
+                return;
+              }
+            end
+            pub susp fnc main(): int {
+              val a1 = spawn Cart("ann", 1); val a2 = spawn Cart("ann", 2); val b1 = spawn Cart("bob", 1); val b2 = spawn Cart("bob", 2);
+              val c1 = spawn Cart("cid", 1); val c2 = spawn Cart("cid", 2); val d1 = spawn Cart("dee", 1); val d2 = spawn Cart("dee", 2);
+              for (let int i = 0; i < ROUNDS; set i <- i + 1) {
+                a1.send(i); a2.send(i); b1.send(i); b2.send(i); c1.send(i); c2.send(i); d1.send(i); d2.send(i);
+                await sleep(5ms);
+              }
+              return 0;
+            }
+            """;
+    private static final List<String> CUSTOMERS = List.of("ann", "bob", "cid", "dee");
+
+    private Path root;
+    private final List<Running> processes = new ArrayList<>();
+
+    @BeforeEach void makeDirectory() throws IOException {
+        // Short, because a socket path may have about 100 bytes, and private to this user.
+        root = Files.createTempDirectory(Path.of("/tmp"), "atto-act-",
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+    }
+
+    @AfterEach void removeDirectory() throws Exception {
+        for (Running running : processes) running.process.destroyForcibly().waitFor();
+        try (var files = Files.walk(root)) {
+            for (Path file : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(file);
+        }
+    }
+
+    private static final class Running {
+        Process process;
+        Path socket;
+        final List<String> lines = new ArrayList<>();
+
+        synchronized List<String> lines() { return List.copyOf(lines); }
+        AttoDeployOperator operator(String actor) { return new AttoDeployOperator(socket, actor); }
+
+        /** The version in the latest line of each cart. */
+        Map<String, String> versions() {
+            Map<String, String> versions = new HashMap<>();
+            for (String line : lines()) {
+                String[] words = line.split(" ");
+                if (words.length == 3) versions.put(words[0], words[1]);
+            }
+            return versions;
+        }
+
+        /** Each cart counted 1, 2, 3 and so on. */
+        void countWithoutGaps() {
+            Map<String, Integer> totals = new HashMap<>();
+            for (String line : lines()) {
+                String[] words = line.split(" ");
+                assertEquals(3, words.length, line);
+                assertEquals(totals.merge(words[0], 1, Integer::sum), Integer.parseInt(words[2]), line);
+            }
+            assertEquals(8, totals.size());
+        }
+    }
+
+    private static void await(BooleanSupplier condition) throws InterruptedException {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (!condition.getAsBoolean()) {
+            assertTrue(System.nanoTime() < end, "nothing happened for 30 seconds");
+            Thread.sleep(10);
+        }
+    }
+
+    private Path source(String text) throws IOException {
+        return Files.writeString(root.resolve("s" + System.nanoTime() + ".atto"), text);
+    }
+
+    private Running start(String program, String... options) throws Exception {
+        int number = processes.size();
+        Path classes = root.resolve("classes" + number);
+        String main = ActorProgramAotCompiler.compile(source(program), Map.of(), classes).binaryName();
+        Running running = new Running();
+        running.socket = root.resolve("ctl" + number);
+        List<String> command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "--enable-native-access=ALL-UNNAMED", "-Djava.library.path=" + Path.of("target", "native").toAbsolutePath(),
+                "-cp", classes + java.io.File.pathSeparator + System.getProperty("java.class.path"), main,
+                "--actor-control-socket=" + running.socket));
+        command.addAll(List.of(options));
+        running.process = new ProcessBuilder(command).redirectError(root.resolve("err" + number).toFile()).start();
+        processes.add(running);
+        var output = new BufferedReader(new InputStreamReader(running.process.getInputStream(), StandardCharsets.UTF_8));
+        Thread.ofPlatform().daemon().start(() -> output.lines().forEach(line -> {
+            synchronized (running) { running.lines.add(line); }
+        }));
+        await(() -> !running.lines().isEmpty());
+        return running;
+    }
+
+    private record Image(Path file, String sha256) { }
+
+    private Image image(String program, String actor) throws Exception {
+        Path file = root.resolve("i" + System.nanoTime() + ".image");
+        return new Image(file, ActorImageCli.build(source(program.replace("ROUNDS", "1")), actor, Map.of(), file));
+    }
+
+    private static String[] stage(Image image, String... options) {
+        List<String> all = new ArrayList<>(List.of("--image", image.file().toString(), "--sha256", image.sha256()));
+        all.addAll(List.of(options));
+        return all.toArray(String[]::new);
+    }
+
+    @Test void aCanaryReplacesActorsThatGoOnCounting() throws Exception {
+        Running running = start(PROGRAM.replace("ROUNDS", "400"));
+        var operator = running.operator("Cart");
+        assertEquals("customer:String,number:int", operator.own("arguments"));
+        assertEquals("8", operator.own("members"));
+        Image next = image(PROGRAM.replace(" v1 ", " v2 "), "Cart");
+        operator.operate(0, "stage", stage(next));
+        operator.operate(0, "canary", "--steps", "50,100", "--samples", "20", "--step-timeout", "30");
+        assertEquals(next.sha256(), operator.own("stable"));
+        await(() -> running.versions().values().stream().allMatch("v2"::equals));
+        assertEquals("0", operator.own("stable_unhealthy"));
+        assertTrue(running.process.waitFor(60, TimeUnit.SECONDS));
+        assertEquals(0, running.process.exitValue(), Files.readString(root.resolve("err0")));
+        await(() -> running.lines().size() == 8 * 400);
+        running.countWithoutGaps();
+        assertFalse(Files.exists(running.socket));
+    }
+
+    @Test void aShareCanMeanCustomers() throws Exception {
+        Running running = start(PROGRAM.replace("ROUNDS", "20000"));
+        var operator = running.operator("Cart");
+        Image next = image(PROGRAM.replace(" v1 ", " v2 "), "Cart");
+        operator.operate(0, "stage", stage(next, "--key-argument", "customer"));
+        assertEquals("argument:1", operator.own("key"));
+        operator.operate(0, "traffic", "--percent", "50");
+        long salt = Long.parseUnsignedLong(next.sha256().substring(0, 16), 16);
+        Map<String, String> expected = new HashMap<>();
+        for (String customer : CUSTOMERS) for (int number = 1; number <= 2; number++)
+            expected.put(customer + "-" + number, AttoDeployRouteV1.bucket(salt, AttoDeployRouteV1.textKey(customer)) < 5000 ? "v2" : "v1");
+        await(() -> running.versions().equals(expected));
+        assertEquals("" + expected.values().stream().filter("v2"::equals).count(), operator.own("on_candidate"));
+        operator.operate(0, "rollback");
+        await(() -> running.versions().values().stream().allMatch("v1"::equals));
+        operator.operate(0, "abort");
+        assertEquals("none", operator.own("candidate"));
+        running.countWithoutGaps();
+    }
+
+    @Test void aVersionThatFailsIsTakenBack() throws Exception {
+        Running running = start(PROGRAM.replace("ROUNDS", "20000"));
+        var operator = running.operator("Cart");
+        // It waits first, so its message fails in a later step of the receive.
+        Image broken = image(PROGRAM.replace("return;\n  }", "if total > 3 do throw! new Error(\"too many\"); fi\n    return;\n  }")
+                .replace(" v1 ", " v2 "), "Cart");
+        operator.operate(0, "stage", stage(broken));
+        operator.operate(1, "canary", "--steps", "50,100", "--samples", "1000000", "--step-timeout", "30");
+        assertEquals("rolled-back", operator.own("canary"));
+        assertEquals("host", operator.own("stable"));
+        int then = running.lines().size();
+        await(() -> running.lines().size() > then + 80);
+        assertTrue(running.lines().stream().skip(then).allMatch(line -> line.contains(" v1 ")));
+        running.countWithoutGaps();
+    }
+
+    /** One actor whose first message takes a minute. */
+    private static final String SLOW = """
+            define serial actor Slow as
+              state { let int seen = 0; }
+              susp receive(ActorMail<int> mail): void using state.write {
+                val int seen = self.handle_state(critical-write |s| -> { set s.seen <- s.seen + 1; return s.seen; });
+                stdio.println("v1 " + to_string(seen));
+                if mail.value eq 0 do await sleep(60000); fi
+                return;
+              }
+            end
+            pub susp fnc main(): int {
+              val slow = spawn Slow();
+              for (let int i = 0; i < 20000; set i <- i + 1) { if i < 3 do slow.send(i); fi await sleep(5ms); }
+              return 0;
+            }
+            """;
+
+    @Test void theDrainPolicySaysWhatHappensToOldWork() throws Exception {
+        Running running = start(SLOW, "--actor-drain-ms=300");
+        var operator = running.operator("Slow");
+        Image next = image(SLOW.replace("\"v1 ", "\"v2 "), "Slow");
+        operator.operate(0, "stage", stage(next));
+        operator.operate(0, "traffic", "--percent", "100");
+        assertEquals("1", operator.own("draining"));
+        Thread.sleep(700);
+        // The message is not cancelled, and the actor is tried again.
+        assertEquals(List.of("v1 1"), running.lines());
+        assertEquals("0", operator.own("receives_cancelled"));
+        operator.operate(1, "promote");
+        operator.operate(0, "rollback");
+        operator.operate(0, "abort");
+        operator.operate(0, "stage", stage(next, "--drain-policy", "cancel"));
+        assertEquals("cancel", operator.own("drain"));
+        operator.operate(0, "traffic", "--percent", "100");
+        await(() -> running.lines().equals(List.of("v1 1", "v2 2", "v2 3")));
+        await(() -> operator.own("draining").equals("0"));
+        assertEquals("1", operator.own("receives_cancelled"));
+        assertEquals("0", operator.own("messages_lost"));
+        operator.operate(0, "promote");
+        assertEquals(next.sha256(), operator.own("stable"));
+    }
+
+    @Test void whatDoesNotFitIsRefusedBeforeAnActorChanges() throws Exception {
+        Running running = start(PROGRAM.replace("ROUNDS", "20000"));
+        var operator = running.operator("Cart");
+        Image next = image(PROGRAM.replace(" v1 ", " v2 "), "Cart");
+        Map<Image, String> refusals = new java.util.LinkedHashMap<>();
+        refusals.put(image(PROGRAM, "Cart"), "runs already");
+        refusals.put(image(PROGRAM.replace("String customer, int number", "String customer, int number, bool big")
+                .replaceAll("(spawn Cart\\(\"\\w+\", \\d)", "$1, true"), "Cart"), "it has other start values: customer:String,number:int,big:other");
+        refusals.put(image(PROGRAM, "Log"), "the image is for actor Log");
+        refusals.put(image("define actor More as\n  receive(ActorMail<int> mail): void { return; }\nend\n"
+                + PROGRAM.replace("await sleep(1ms);", "val more = spawn More(); more.send(1); await sleep(1ms);"), "Cart"),
+                "it uses actor More, which this program does not have");
+        for (var refusal : refusals.entrySet()) {
+            String answer = operator.operate(1, "stage", stage(refusal.getKey()));
+            assertTrue(answer.contains(refusal.getValue()), refusal.getValue() + "\n" + answer);
+        }
+        String answer = operator.raw("stage", List.of(next.sha256(), next.file().toString(), "argument:3"));
+        assertTrue(answer.contains("actor Cart has no int or String as start argument 3"), answer);
+        for (String option : List.of("argument:0", "argument:x", "drain:later", "what")) {
+            answer = operator.raw("stage", List.of(next.sha256(), next.file().toString(), option));
+            assertTrue(answer.contains("malformed request"), option + "\n" + answer);
+        }
+        assertEquals("none", operator.own("candidate"));
+        assertTrue(running.versions().values().stream().allMatch("v1"::equals));
+    }
+
+    @Test void aRestartedProgramRunsWhatWasPromoted() throws Exception {
+        Path store = Files.createDirectory(root.resolve("store"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        Image next = image(PROGRAM.replace(" v1 ", " v2 "), "Cart");
+        Running first = start(PROGRAM.replace("ROUNDS", "20000"), "--actor-control-store=" + store);
+        var operator = first.operator("Cart");
+        operator.operate(0, "stage", stage(next));
+        operator.operate(0, "traffic", "--percent", "100");
+        await(() -> first.versions().values().stream().allMatch("v2"::equals));
+        operator.operate(0, "promote");
+        assertEquals(next.sha256(), operator.own("after_restart"));
+        first.process.destroyForcibly().waitFor();
+        Running second = start(PROGRAM.replace("ROUNDS", "20000"), "--actor-control-store=" + store);
+        await(() -> second.lines().size() > 20);
+        assertTrue(second.lines().stream().allMatch(line -> line.contains(" v2 ")), () -> second.lines().toString());
+        assertEquals(next.sha256(), second.operator("Cart").own("stable"));
+    }
+}

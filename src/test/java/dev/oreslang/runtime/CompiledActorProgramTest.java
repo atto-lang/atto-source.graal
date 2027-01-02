@@ -404,6 +404,31 @@ final class CompiledActorProgramTest {
         assertEquals("main failed: late\n", result.errors());
     }
 
+    /** There is no time limit, and an actor can still start others then. */
+    @Test
+    void actorsFinishTheirWorkAfterMain() throws Exception {
+        Result result = run("""
+                define actor Last as
+                  receive(ActorMail<int> mail): void { stdio.println("last " + to_string(mail.value)); }
+                end
+                define actor Slow as
+                  susp receive(ActorMail<int> mail): void {
+                    await sleep(5500ms);
+                    val last = spawn Last();
+                    last.send(mail.value);
+                  }
+                end
+                pub fnc main(): int {
+                  val slow = spawn Slow();
+                  slow.send(4);
+                  return 3;
+                }
+                """);
+        assertEquals(List.of("last 4"), result.lines());
+        assertEquals("", result.errors());
+        assertEquals(3, result.status());
+    }
+
     @Test
     void unchangedActorKeepsItsIdentityWhenTheProgramChanges() throws Exception {
         Path first = Files.writeString(root.resolve("first.atto"), COUNTER.formatted(""));
