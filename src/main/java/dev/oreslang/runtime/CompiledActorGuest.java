@@ -37,11 +37,6 @@ public final class CompiledActorGuest {
     /** @param cohort null unless an operator can change the code of its actors */
     private record Registration(ActorRuntime.ActorKind kind, CompiledActorCode code, CompiledActorCohortV1 cohort) { }
 
-    /** A {@code panic!} of the program: no {@code try} catches it. */
-    private static final class Panic extends RuntimeException implements UntrappableTaskFailure {
-        private Panic(String message) { super(message, null, true, false); }
-    }
-
     private final ActorRuntime runtime;
     private final OresTimers timers;
     private final PrintStream stdout, stderr;
@@ -170,7 +165,7 @@ public final class CompiledActorGuest {
     /** {@code throw!} */
     public static RuntimeException thrown(GuestErrorValue error) { return GuestOrdinaryThrow.sourceRethrow(error); }
     /** {@code panic!} */
-    public static RuntimeException panic(GuestErrorValue error) { return new Panic(error.message()); }
+    public static RuntimeException panic(GuestErrorValue error) { return new CompiledPanic(error.message()); }
     /** Makes a statement of an expression without a result. */
     public static void done(Object nothing) { }
 }

@@ -98,6 +98,42 @@ final class CompiledActorProgramTest {
         assertEquals("", result.errors());
     }
 
+    /** An actor starts again from its last state, so its cleanup must not run; a function has nobody who repairs it. */
+    @Test
+    void panicSkipsFinallyInsideAnActorOnly() throws Exception {
+        Result result = run("""
+                define actor Work as
+                  private fnc risky(int n): int {
+                    if n eq 2 { panic! new Error("two"); }
+                    if n eq 3 { throw! new Error("three"); }
+                    return n;
+                  }
+                  receive(ActorMail<int> mail): void {
+                    try { stdio.println("got " + to_string(self.risky(mail.value))); }
+                    catch (e) { stdio.println("caught " + e.message); }
+                    finally { stdio.println("cleaned " + to_string(mail.value)); }
+                  }
+                end
+                pub fnc main(): int {
+                  val w = spawn Work();
+                  for (let int i = 1; i < 5; set i <- i + 1) { w.send(i); }
+                  return 0;
+                }
+                """);
+        assertEquals(List.of("got 1", "cleaned 1", "caught three", "cleaned 3", "got 4", "cleaned 4"), result.lines());
+        result = run("""
+                fnc fails(): int {
+                  try { panic! new Error("outside"); }
+                  catch (e) { stdio.println("caught"); }
+                  finally { stdio.println("cleaned"); }
+                  return 5;
+                }
+                pub fnc main(): int { return fails(); }
+                """);
+        assertEquals(List.of("cleaned"), result.lines());
+        assertEquals(1, result.status());
+    }
+
     @Test
     void failedMessageIsUndoneAndTheActorGoesOn() throws Exception {
         for (String failure : List.of("throw!", "panic!")) {
