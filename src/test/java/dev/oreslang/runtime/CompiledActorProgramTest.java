@@ -50,6 +50,26 @@ final class CompiledActorProgramTest {
     }
 
     @Test
+    void implicitReceiverKeepsItsLexicalTargetBesideAnAwaitedTask() throws Exception {
+        Result result = run("""
+                susp fnc finish(int n): int { await process.sleep_async(1); return n + 1; }
+                fnc launch(int n): Future<int> { return task { return finish(n); }; }
+                fnc offset(int n): int { return 999; }
+                define class Meter as
+                  offset(int n): int { return n + 2; }
+                  pub read_offset(int n): int { return offset(n); }
+                end
+                pub susp fnc main(): int {
+                  val meter = new Meter();
+                  val int n = meter.read_offset(39);
+                  val int answer = await launch(n);
+                  return answer;
+                }
+                """);
+        assertEquals(42, result.status(), result::errors);
+    }
+
+    @Test
     void aSerialReceiveCanWaitForItsOwnScheduledChild() throws Exception {
         Files.writeString(root.resolve("math.atto"), """
                 define pub module math as
