@@ -12018,6 +12018,14 @@ public final class OwnershipChecker {
                         : lentByInterface(param))
                 .toList();
         recordUnresolvedRuntimeParkingCall(scope, "unresolved interface dispatch " + method.name());
+        if (method.suspends()) {
+            checkExplicitSuspension(scope, "suspends call " + method.name());
+            // The same rule as for a method of a class: a loan that changes the object cannot cross a wait.
+            if (exclusive) {
+                throw error(E_LOAN_SUSPEND, "interface method " + method.name()
+                        + " cannot suspend while an ordinary receiver borrow is live: it changes its object");
+            }
+        }
 
         VarState receiver = null;
         if (member.receiver() instanceof Ast.NameExpr name) receiver = scope.lookup(name.name());
@@ -12026,11 +12034,11 @@ public final class OwnershipChecker {
         }
         VarState root = receiver == null ? null : ownershipRoot(receiver);
         if (root == null || !exclusive && receiverReadReservations.containsKey(root)) {
-            checkArguments(call.arguments(), parameters, scope, label, false);
+            checkArguments(call.arguments(), parameters, scope, label, method.suspends());
         } else {
             beginPersistentBorrow(receiver, exclusive);
             try {
-                checkArguments(call.arguments(), parameters, scope, label, false);
+                checkArguments(call.arguments(), parameters, scope, label, method.suspends());
             } finally {
                 if (exclusive) root.mutableBorrowed = false;
                 else root.immutableBorrows--;
