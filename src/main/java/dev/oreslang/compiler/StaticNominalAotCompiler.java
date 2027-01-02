@@ -910,10 +910,14 @@ public final class StaticNominalAotCompiler {
         methods.append("    private static final class ").append(code.name).append(" extends CompiledFrame {\n")
                 .append("        private final CompiledActorGuest host;\n");
         for (String field : frame.fields) methods.append("        private ").append(field).append(";\n");
+        boolean guards = !frame.regions.isEmpty();
         methods.append("        ").append(code.name).append('(').append(formals).append(") {\n").append(sets).append("        }\n")
-                .append("        @Override protected Object turn(Object in) throws Exception {\n            while (true) switch (pc) {\n            case 0:\n")
+                .append("        @Override protected Object turn(Object in) throws Exception {\n            while (true) ")
+                .append(guards ? "try { " : "").append("switch (pc) {\n            case 0:\n")
                 .append(frame.java)
-                .append("            default: throw new IllegalStateException(\"a finished function was resumed\");\n            }\n        }\n    }\n");
+                .append("            default: throw new IllegalStateException(\"a finished function was resumed\");\n            }")
+                .append(guards ? " } catch (RuntimeException | Error failure) { caught(failure); }" : "").append("\n        }\n")
+                .append(guards ? frame.handlers() : "").append("    }\n");
         return code;
     }
 
@@ -1004,6 +1008,12 @@ public final class StaticNominalAotCompiler {
         /** Whether a binding now makes such a field. Bindings inside a block that never waits stay Java locals. */
         boolean kept;
         int labels = 1;
+        /** The same for the names in a pattern. */
+        boolean namesAreFields;
+        /** The `try` around the code that is lowered now, and where each place to go on belongs. */
+        Region region;
+        final List<Region> regions = new ArrayList<>();
+        final Map<Integer, Region> places = new LinkedHashMap<>();
         Frame(Callable callable, Code function) { this.callable = callable; this.function = function; }
         void cover(int site) { line("$cover(" + site + ");"); }
         void line(String text) { java.append("            ").append(text).append('\n'); }
@@ -1167,7 +1177,7 @@ public final class StaticNominalAotCompiler {
             if (depth > MAX_DEPTH) throw unsupported("block nesting budget");
             for (Ast.Stmt stmt : body) {
                 if (++statements > MAX_STATEMENTS) throw unsupported("statement budget");
-                if (!waits(stmt, false)) {
+                if (!waits(stmt, false, cleanup(null) != null)) {
                     kept = stmt instanceof Ast.BindingStmt;
                     if (!kept) line("{");
                     boolean goesOn = block(List.of(stmt), depth);
@@ -1185,7 +1195,44 @@ public final class StaticNominalAotCompiler {
             return completes;
         }
         private void jump(int label) { line("pc = " + label + "; continue;"); }
-        private void label(int label) { line("case " + label + ":"); }
+        private void label(int label) {
+            line("case " + label + ":");
+            if (region != null) places.put(label, region);
+        }
+        /** Starts code that belongs to {@code inside}. */
+        private void enter(Region inside) {
+            region = inside;
+            int start = labels++;
+            line("pc = " + start + ";");
+            label(start);
+        }
+        /** The innermost `try` with a `finally` between here and {@code outside}. */
+        private Region cleanup(Region outside) {
+            for (Region each = region; each != outside; each = each.outer) if (each.kind == Region.Kind.FINALLY) return each;
+            return null;
+        }
+        /** Goes to {@code label}, or returns if it is {@link Region#RETURN}, after every `finally` on the way. */
+        private void leave(int label, Region outside) {
+            Region cleanup = cleanup(outside);
+            if (cleanup == null) {
+                if (label == Region.RETURN) line("return result;"); else jump(label);
+                return;
+            }
+            cleanup.exits.putIfAbsent(label, outside);
+            line(cleanup.name("after") + " = " + label + ";");
+            jump(cleanup.handler);
+        }
+        /** The value of {@code expr}, which may be one `await`. */
+        private Value operand(Ast.Expr expr, int depth) {
+            if (!(expr instanceof Ast.AwaitExpr await)) return expression(expr, false, depth);
+            Type type = await(await, depth);
+            return new Value(type, resumed(type), mode(type));
+        }
+        private String field(String java) {
+            String name = "v" + nextLocal++;
+            fields.add(java + " " + name);
+            return name;
+        }
 
         private boolean waitingStatement(Ast.Stmt stmt, Jumps jumps, int depth) {
             switch (stmt) {
@@ -1222,17 +1269,27 @@ public final class StaticNominalAotCompiler {
                     label(next);
                     return true;
                 }
-                case Ast.ReturnStmt ret when ret.value() instanceof Ast.AwaitExpr await -> {
-                    Type type = await(await, depth);
-                    require(function.result, type);
-                    line("return " + (type == VOID ? "null" : "in") + ";");
+                case Ast.ReturnStmt ret -> {
+                    String value;
+                    if (ret.value() == null) { require(VOID, function.result); value = "null"; }
+                    else if (ret.value() instanceof Ast.AwaitExpr await) {
+                        Type type = await(await, depth);
+                        require(function.result, type);
+                        value = type == VOID ? "null" : "in";
+                    } else value = result(ret.value(), depth).code;
+                    if (cleanup(null) == null) line("return " + value + ";");
+                    else {
+                        if (!fields.contains("Object result")) fields.add("Object result");
+                        line("result = " + value + ";");
+                        leave(Region.RETURN, null);
+                    }
                     return false;
                 }
                 case Ast.IfStmt conditional -> {
                     int end = labels++;
                     boolean completes = conditional.elseBody().isEmpty();
                     for (Ast.IfBranch branch : conditional.branches()) {
-                        Value test = expression(branch.condition(), false, depth); require(BOOL, test.type);
+                        Value test = operand(branch.condition(), depth); require(BOOL, test.type);
                         int otherwise = labels++;
                         line("if (!(" + test.code + ")) { pc = " + otherwise + "; continue; }");
                         if (waitingBlock(branch.body(), jumps, depth)) { completes = true; jump(end); }
@@ -1258,15 +1315,18 @@ public final class StaticNominalAotCompiler {
                     return completes;
                 }
                 case Ast.BlockStmt nested when !nested.localStreamTerminal() -> { return waitingBlock(nested.body(), jumps, depth); }
+                case Ast.ForOfStmt loop -> { return waitingForOf(loop, depth); }
+                case Ast.MatchStmt matched -> { return waitingMatch(matched, jumps, depth); }
+                case Ast.TryStmt attempt -> { return waitingTry(attempt, jumps, depth); }
                 case Ast.BreakStmt leave -> {
                     if (jumps == null) throw unsupported("control exit outside loop");
                     jumps.left = true;
-                    jump(jumps.leave);
+                    leave(jumps.leave, jumps.region);
                     return false;
                 }
                 case Ast.ContinueStmt again -> {
                     if (jumps == null) throw unsupported("control exit outside loop");
-                    jump(jumps.next);
+                    leave(jumps.next, jumps.region);
                     return false;
                 }
                 default -> throw unsupported("waiting inside " + stmt.getClass().getSimpleName());
@@ -1280,10 +1340,10 @@ public final class StaticNominalAotCompiler {
         }
         private boolean waitingLoop(Ast.Expr condition, Ast.Expr update, List<Ast.Stmt> body, int depth) {
             int test = labels++;
-            Jumps jumps = new Jumps(update == null ? test : labels++, labels++);
+            Jumps jumps = new Jumps(update == null ? test : labels++, labels++, region);
             label(test);
             if (condition != null && !(condition instanceof Ast.LiteralExpr literal && Boolean.TRUE.equals(literal.value()))) {
-                Value holds = expression(condition, false, depth); require(BOOL, holds.type);
+                Value holds = operand(condition, depth); require(BOOL, holds.type);
                 line("if (!(" + holds.code + ")) { pc = " + jumps.leave + "; continue; }");
                 jumps.left = true;
             }
@@ -1298,6 +1358,153 @@ public final class StaticNominalAotCompiler {
             if (!jumps.left) return false;
             label(jumps.leave);
             return true;
+        }
+        private boolean waitingForOf(Ast.ForOfStmt loop, int depth) {
+            if (loop.asyncIteration() || loop.bindingKind() != Ast.BindingKind.CONST || loop.mutableReferent()
+                    || locals.containsKey(loop.bindingName())) throw unsupported("only readonly array iteration");
+            Value collection = operand(loop.iterable(), depth);
+            if (collection.type.kind != Kind.ARRAY) throw unsupported("only array iteration");
+            Type element = collection.type.element;
+            String rest = field("java.util.Iterator<" + boxedType(element) + ">"), each = field(javaType(element));
+            line(rest + " = " + collection.code + ".iterator();");
+            Jumps jumps = new Jumps(labels++, labels++, region);
+            label(jumps.next);
+            line("if (!" + rest + ".hasNext()) { pc = " + jumps.leave + "; continue; }");
+            line(each + " = " + rest + ".next();");
+            locals.put(loop.bindingName(), new Local(element, each, false, false, false));
+            if (waitingBlock(loop.body(), jumps, depth)) jump(jumps.next);
+            locals.remove(loop.bindingName());
+            label(jumps.leave);
+            return true;
+        }
+        private boolean waitingMatch(Ast.MatchStmt matched, Jumps jumps, int depth) {
+            List<Arm> arms = new ArrayList<>();
+            for (Ast.MatchArm arm : matched.arms()) arms.add(new Arm(arm.pattern(), arm.guard(), arm.body(), null, null));
+            if (!matched.ordered()) arms.sort(Comparator.comparing(Arm::fallback));
+            Value subject = operand(matched.subject(), depth);
+            if (subject.type == VOID) throw unsupported("match on a void value");
+            String value = field(javaType(subject.type));
+            line(value + " = " + subject.code + ";");
+            int end = labels++;
+            boolean completes = false, covered = false;
+            for (Arm arm : arms) {
+                if (covered) throw unsupported("match arm after one that always matches");
+                if (arm.guard != null && waits(arm.guard, false, false)) throw unsupported("waiting in the guard of a match arm");
+                Set<String> prior = Set.copyOf(locals.keySet());
+                List<String> tests = new ArrayList<>(), names = new ArrayList<>();
+                namesAreFields = true;
+                pattern(arm.pattern, new Value(subject.type, value, subject.mode), arm.guard != null, tests, names);
+                namesAreFields = false;
+                int otherwise = labels++;
+                if (!tests.isEmpty()) line("if (!(" + String.join(" && ", tests) + ")) { pc = " + otherwise + "; continue; }");
+                names.forEach(this::line);
+                if (arm.guard != null) {
+                    Value guard = expression(arm.guard, false, depth); require(BOOL, guard.type);
+                    line("if (!(" + guard.code + ")) { pc = " + otherwise + "; continue; }");
+                }
+                covered = tests.isEmpty() && arm.guard == null;
+                if (waitingBlock(arm.body, jumps, depth)) { completes = true; jump(end); }
+                locals.keySet().retainAll(prior);
+                if (!covered) label(otherwise);
+            }
+            // The checker has proved that one arm matches.
+            if (!covered) line("throw new IllegalStateException(\"no match arm accepts the value\");");
+            if (completes) label(end);
+            return completes;
+        }
+        /**
+         * A `try` with a wait in it. A failure finds its way by the place where it
+         * happened, see {@link #handlers}, so the code in the `try` costs nothing more.
+         */
+        private boolean waitingTry(Ast.TryStmt attempt, Jumps jumps, int depth) {
+            Region outer = region, cleans = attempt.finallyBody().isEmpty() ? null : region(Region.Kind.FINALLY, outer);
+            int end = labels++;
+            guarded++;
+            if (cleans != null) {
+                fields.add("Throwable " + cleans.name("pending"));
+                fields.add("int " + cleans.name("after"));
+                line(cleans.name("pending") + " = null;");
+                enter(cleans);
+            }
+            boolean completes;
+            if (attempt.hasCatch()) {
+                if (locals.containsKey(attempt.errorName())) throw unsupported("catch binder hides a local");
+                Region catches = region(Region.Kind.CATCH, region);
+                fields.add("dev.oreslang.runtime.GuestOrdinaryThrow " + catches.name("caught"));
+                enter(catches);
+                completes = waitingBlock(attempt.body(), jumps, depth);
+                if (completes) leave(end, outer);
+                region = catches.outer;
+                label(catches.handler);
+                locals.put(attempt.errorName(), new Local(ERROR, catches.name("caught") + ".error()", false, false, false));
+                boolean handled = waitingBlock(attempt.catchBody(), jumps, depth);
+                if (handled) leave(end, outer);
+                completes |= handled;
+                locals.remove(attempt.errorName());
+            } else {
+                completes = waitingBlock(attempt.body(), jumps, depth);
+                if (completes) leave(end, outer);
+            }
+            if (cleans != null) {
+                int cleaned = labels++;
+                region = outer;
+                label(cleans.handler);
+                line("if (" + CLEANUP + "skipped(" + cleans.name("pending") + ")) { pc = " + cleaned + "; continue; }");
+                Region cleaning = region(Region.Kind.CLEANING, outer);
+                cleaning.cleans = cleans;
+                enter(cleaning);
+                // Cleanup cannot leave through a loop around it.
+                if (!waitingBlock(attempt.finallyBody(), null, depth)) throw unsupported("finally never ends");
+                jump(cleaned);
+                region = outer;
+                label(cleaned);
+                line("if (" + cleans.name("pending") + " != null) throw raise(" + cleans.name("pending") + ");");
+                for (var exit : cleans.exits.entrySet()) {
+                    line("if (" + cleans.name("after") + " == " + exit.getKey() + ") {");
+                    leave(exit.getKey(), exit.getValue());
+                    line("}");
+                }
+                line("throw new IllegalStateException(\"a finally block ended without a place to go\");");
+            }
+            guarded--;
+            region = outer;
+            if (completes) label(end);
+            return completes;
+        }
+        private Region region(Region.Kind kind, Region outer) {
+            Region added = new Region(regions.size() + 1, kind, outer, kind == Region.Kind.CLEANING ? 0 : labels++);
+            regions.add(added);
+            return added;
+        }
+        /** Finds the `catch` or `finally` for a failure, from the innermost `try` outwards. */
+        String handlers() {
+            StringBuilder out = new StringBuilder("""
+                            @Override protected Object failed(Throwable failure) throws Exception {
+                                caught(failure);
+                                return turn(null);
+                            }
+                            private void caught(Throwable failure) throws Exception {
+                                int region = switch (pc) {
+                    """);
+            for (Region each : regions) {
+                String at = String.join(", ", places.entrySet().stream().filter(place -> place.getValue() == each)
+                        .map(place -> place.getKey().toString()).toList());
+                if (!at.isEmpty()) out.append("                case ").append(at).append(" -> ").append(each.number).append(";\n");
+            }
+            out.append("                default -> 0;\n            };\n            while (true) switch (region) {\n");
+            for (Region each : regions) {
+                out.append("                case ").append(each.number).append(" -> {\n                    ");
+                switch (each.kind) {
+                    case CATCH -> out.append("if (failure instanceof dev.oreslang.runtime.GuestOrdinaryThrow thrown && ").append(CLEANUP)
+                            .append("catches(thrown)) { ").append(each.name("caught")).append(" = thrown; pc = ").append(each.handler).append("; return; }");
+                    case FINALLY -> out.append(each.name("pending")).append(" = failure; pc = ").append(each.handler).append("; return;");
+                    case CLEANING -> out.append("failure = combined(").append(each.cleans.name("pending")).append(", failure);");
+                }
+                out.append('\n');
+                if (each.kind != Region.Kind.FINALLY) out.append("                    region = ").append(each.outer == null ? 0 : each.outer.number).append(";\n");
+                out.append("                }\n");
+            }
+            return out.append("                default -> throw raise(failure);\n            }\n        }\n").toString();
         }
         /** Waits for the operand, which then is in {@code in}. */
         private Type await(Ast.AwaitExpr await, int depth) {
@@ -1327,6 +1534,9 @@ public final class StaticNominalAotCompiler {
                 return;
             }
             if (fields == null && emitSelfTail(result, depth)) return;
+            line("return " + result(result, depth).code + ";");
+        }
+        private Value result(Ast.Expr result, int depth) {
             // `return x` hands an owned x over, like `return take! x`.
             Value value = function.resultMode == ValueMode.OWNER && ownedName(result)
                     ? stored(result, depth, function.result)
@@ -1334,7 +1544,7 @@ public final class StaticNominalAotCompiler {
             require(function.result, value.type);
             if (value.type.reference() && value.mode != function.resultMode)
                 throw unsupported("returned reference has the wrong ownership mode");
-            line("return " + value.code + ";");
+            return value;
         }
         /** @return whether execution can go on after the statement. */
         private boolean attempt(Ast.TryStmt attempt, int depth) {
@@ -1438,8 +1648,9 @@ public final class StaticNominalAotCompiler {
                     // A match on a value of its own gives the arm the object; a match on a local lends it.
                     boolean slot = value.mode == ValueMode.OWNER;
                     if (slot && guarded) throw unsupported("guard on an owned object");
-                    String java = javaType(value.type);
-                    names.add((slot ? "Slot<" + java + ">" : java) + " " + name + " = "
+                    String java = slot ? "Slot<" + javaType(value.type) + ">" : javaType(value.type);
+                    if (namesAreFields) fields.add(java + " " + name);
+                    names.add((namesAreFields ? "" : java + " ") + name + " = "
                             + (slot ? "new Slot<>(" + value.code + ")" : value.code) + ";");
                     locals.put(binding.name(), new Local(value.type, name, slot, false, false));
                 }
@@ -2218,27 +2429,48 @@ public final class StaticNominalAotCompiler {
     /** Where `break` and `continue` of a loop go that waits. */
     private static final class Jumps {
         final int next, leave;
+        final Region region;
         boolean left;
-        Jumps(int next, int leave) { this.next = next; this.leave = leave; }
+        Jumps(int next, int leave, Region region) { this.next = next; this.leave = leave; this.region = region; }
+    }
+
+    /** The code of a `try`, or of its `finally`, in a function that can wait. */
+    private static final class Region {
+        enum Kind { CATCH, FINALLY, CLEANING }
+        static final int RETURN = -1;
+        final int number, handler;
+        final Kind kind;
+        final Region outer;
+        /** Of a `finally`: where its code goes on afterwards, and in which `try` that is. */
+        final Map<Integer, Region> exits = new LinkedHashMap<>();
+        Region cleans;
+        Region(int number, Kind kind, Region outer, int handler) {
+            this.number = number;
+            this.kind = kind;
+            this.outer = outer;
+            this.handler = handler;
+        }
+        String name(String field) { return field + number; }
     }
 
     private static boolean cooperates(Ast.Expr expr) {
         return expr instanceof Ast.RuntimeCallExpr op && op.operation().equals("cooperate") && op.arguments().isEmpty();
     }
 
-    /** Whether the code waits, or leaves a loop around it. Functions inside it run on their own. */
-    private static boolean waits(Object code, boolean inLoop) {
+    /** Whether the code waits, or leaves a loop around it, or returns and {@code returns} is set. Functions inside it run on their own. */
+    private static boolean waits(Object code, boolean inLoop, boolean returns) {
         if (code instanceof List<?> list) {
-            for (Object each : list) if (waits(each, inLoop)) return true;
+            for (Object each : list) if (waits(each, inLoop, returns)) return true;
             return false;
         }
         if (code instanceof Ast.AwaitExpr || code instanceof Ast.Expr expr && cooperates(expr)) return true;
+        if (returns && code instanceof Ast.ReturnStmt) return true;
         if (code instanceof Ast.BreakStmt || code instanceof Ast.ContinueStmt) return !inLoop;
         if (code == null || code instanceof Ast.LambdaExpr || code instanceof Ast.TaskExpr || !code.getClass().isRecord()
                 || code.getClass().getEnclosingClass() != Ast.class) return false;
         boolean loop = inLoop || code instanceof Ast.LoopStmt || code instanceof Ast.ForStmt || code instanceof Ast.ForOfStmt;
         for (var part : code.getClass().getRecordComponents()) {
-            try { if (waits(part.getAccessor().invoke(code), loop)) return true; }
+            try { if (waits(part.getAccessor().invoke(code), loop, returns)) return true; }
             catch (ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
         }
         return false;
