@@ -860,17 +860,27 @@ public final class Parser {
         return parseStrictAtto(source, false, false).program();
     }
 
+    /** As {@link #parseStrictAtto(String)}, and keeps {@code trap!} for an offline lowerer that checks each one. */
+    public static Ast.Program parseStrictAttoForStaticAot(String source) {
+        return parseStrictAtto(source, false, false, true).program();
+    }
+
     private final List<Ast.Expr> strictValues = new ArrayList<>();
     private boolean pureConditionals;
 
     private static VerifiedConditionals parseStrictAtto(String source, boolean pureConditionals, boolean listProfile) {
+        return parseStrictAtto(source, pureConditionals, listProfile, false);
+    }
+
+    private static VerifiedConditionals parseStrictAtto(String source, boolean pureConditionals, boolean listProfile,
+                                                        boolean staticAot) {
         List<Token> scanned = pureConditionals || listProfile ? new Lexer(source).scan()
                 : ReactiveSignalLowering.scan(source);
         for (int i = 0; i < scanned.size(); i++) {
             Token token = scanned.get(i);
             // Admit only the exact terminal overflow catch mismatch rethrow.
             // The type checker independently validates the resulting catch AST.
-            if (token.type() == TRAP || token.type() == THROW && !isBoundedCaughtRethrow(scanned, i)) {
+            if (token.type() == TRAP && !staticAot || token.type() == THROW && !isBoundedCaughtRethrow(scanned, i)) {
                 throw new IllegalArgumentException("ATTO_STRICT_TYPED_TRAP_UNSUPPORTED at "
                         + token.line() + ":" + token.column()
                         + ": source trap/throw requires checked Error identity and ordinary throw lowering");
@@ -1579,8 +1589,19 @@ public final class Parser {
             }
         }
         modules = modules.stream().map(Parser::completeForwardActors).toList();
+        if (originClientAlias != null && !usesHttpLibrary()) imports.removeIf(imported -> originClientAlias.equals(imported.namespace()));
         return StaticProxySynthesis.expand(
                 FunctionalLocalStreamLowering.lower(LocalStdinFlowLowering.lower(new Ast.Program(namespace, imports, modules, exports))), staticProxyTargets, staticProxyInterceptors);
+    }
+
+    /** Whether the alias names anything of std.http besides the host operations. */
+    private boolean usesHttpLibrary() {
+        for (int i = 1; i + 2 < tokens.size(); i++) {
+            if (tokens.get(i).type() != IDENT || !tokens.get(i).lexeme().equals(originClientAlias)
+                    || tokens.get(i - 1).type() == AS && tokens.get(i + 1).type() == FROM) continue;
+            if (tokens.get(i + 1).type() != DOT || !ORIGIN_CLIENT_MEMBERS.contains(tokens.get(i + 2).lexeme())) return true;
+        }
+        return false;
     }
 
     /** `export pub Foo;` and `export pub[pkg] class Bar;` are file-level declarations. */
@@ -2119,6 +2140,15 @@ public final class Parser {
     }
 
     /**
+     * Host operations that `import namespace http as client from std.http` adds to
+     * the library module. They have a receiver that no source name can spell.
+     */
+    public static final String ORIGIN_CLIENT = "$http_client";
+    private static final java.util.Set<String> ORIGIN_CLIENT_MEMBERS =
+            java.util.Set.of("configure_pool", "request", "forward");
+    private String originClientAlias;
+
+    /**
      * Reads a library name after {@code from}, as in {@code std.fs} or {@code "std.fs"}.
      * Returns null and consumes nothing when the source is a file or a package.
      */
@@ -2133,6 +2163,7 @@ public final class Parser {
         if (name == null) return null;
         String path = libraryPath(name);
         String unit = path.substring(path.lastIndexOf('/') + 1);
+        if (name.equals("std.http") && !alias.equals(unit)) originClientAlias = alias;
         if (!selected.equals(unit))
             throw error(previous(), "library '" + name + "' has no namespace '" + selected + "'");
         consume(SEMICOLON, "expected ';' after library import");
@@ -3742,12 +3773,17 @@ public final class Parser {
         }
     }
 
-    private void validateInterfaceCallableModifiers(Modifiers modifiers) {
-        if (modifiers.visibilitySeen || modifiers.async || modifiers.suspends || modifiers.generator || modifiers.nonLexical || modifiers.trapped
+    private void validateInterfaceCallableModifiers(Modifiers modifiers, boolean mayWait) {
+        if (modifiers.visibilitySeen || !mayWait && waits(modifiers) || modifiers.generator || modifiers.nonLexical || modifiers.trapped
                 || modifiers.isStatic || modifiers.isAbstract || modifiers.shared || modifiers.untrusted) {
             throw error(previous(),
-                    "interface callable signatures currently accept only the structural callable modifier");
+                    mayWait ? "interface callable signatures accept only the modifiers susp and structural"
+                            : "module contract signatures accept only the structural callable modifier");
         }
+    }
+
+    private static boolean waits(Modifiers modifiers) {
+        return modifiers.async || modifiers.suspends;
     }
 
     private void validateNoModifiers(Modifiers modifiers, String context) {
@@ -4561,34 +4597,17 @@ public final class Parser {
             // silently treated as ordinary actor methods before runtime
             // teardown dispatch and typed exceptional-effect lowering exist.
             if (check(IDENT) && peek().lexeme().equals("tear_down")) {
-                int lifecycleStartToken = current;
                 Ast.MethodDecl teardown = parseMethod(annotations, mods);
-                // Fail closed at admission, not after state has already been
-                // mutated during shutdown. Nested lambda/defer awaits are also
-                // disallowed in this first synchronous lifecycle slice.
-                for (int i = lifecycleStartToken; i < current; i++) {
-                    Token token = tokens.get(i);
-                    if (token.type() == AWAIT
-                            || (token.type() == RT
-                                    && i + 1 < current
-                                    && tokens.get(i + 1).lexeme().equals("cooperate"))) {
-                        throw error(token,
-                                "actor tear_down cannot await or cooperate until "
-                                        + "scheduler-owned async teardown lowering exists");
-                    }
-                }
                 // tear_down is a runtime-only lifecycle entry point, not an
-                // ordinary user-invokable actor method. The first executable
-                // slice is synchronous; suspend/async awaits require a pinned
-                // teardown continuation and are rejected until implemented.
-                if (teardown.isStatic() || teardown.async() || teardown.suspends()
+                // ordinary user-invokable actor method. One that waits is a susp method.
+                if (teardown.isStatic() || teardown.async()
                         || teardown.arity() != 0
                         || !teardown.genericParameters().isEmpty()
                         || !teardown.returnType().name().equals("void")
                         || !teardown.returnType().arguments().isEmpty()) {
                     throw error(previous(),
-                            "actor tear_down must be a synchronous, nonstatic, "
-                                    + "zero-argument, nongeneric void lifecycle method");
+                            "actor tear_down must be a nonstatic, zero-argument, "
+                                    + "nongeneric void lifecycle method");
                 }
                 if (methods.stream().anyMatch(m -> m.name().equals("tear_down"))) {
                     throw error(previous(), "actor tear_down may be declared only once");
@@ -5032,7 +5051,7 @@ public final class Parser {
                                         : looksLikeNominalInterfaceCallableHead(current))
                         && !bareInterfaceMemberHasBody())) {
                 memberModifiers = mergeModifiers(memberModifiers, parseModifiers());
-                validateInterfaceCallableModifiers(memberModifiers);
+                validateInterfaceCallableModifiers(memberModifiers, !moduleContract);
                 CallableStructural callableStructural = normalizeCallableStructural(memberAnnotations, memberModifiers.structural);
                 if (!callableStructural.annotations().isEmpty()) {
                     throw error(previous(),
@@ -5061,7 +5080,7 @@ public final class Parser {
                     consumeMemberTerminator(terminator, "interface function signature should end with ';'");
                 }
                 members.add(new Ast.InterfaceFunctionDecl(memberName, callableStructural.enabled(), memberGenerics, params, returns, effects,
-                        mutableReceiver));
+                        mutableReceiver, waits(memberModifiers)));
                 continue;
             }
 
@@ -5082,7 +5101,7 @@ public final class Parser {
                         method.genericParameters(), method.parameters(), method.returnType(),
                         method.effects(), OwnershipChecker.declaresWritableReceiver(method)
                                 || OwnershipChecker.infersReceiver(method)
-                                        && OwnershipChecker.assignsSelfField(method.body())));
+                                        && OwnershipChecker.assignsSelfField(method.body()), method.async() || method.suspends()));
                 if (!method.isAbstract()) {
                     traitDefaults.computeIfAbsent(name, ignored -> new ArrayList<>()).add(method);
                 }
@@ -8269,6 +8288,19 @@ public final class Parser {
                             : "yield statement should end with ';'");
             return new Ast.YieldStmt(value, delegated);
         }
+        if (check(SUSPENDS) && checkNext(DEFER)) {
+            // The block may wait. It runs in place, as a part of this function.
+            advance();
+            advance();
+            if (match(PIPE)) {
+                consume(PIPE, "a deferred cleanup takes no parameters");
+                consume(ARROW, "expected '->' after '||'");
+            }
+            if (!check(LBRACE)) throw error(peek(), "susp defer takes a block, such as susp defer { await close(); };");
+            List<Ast.Stmt> cleanup = parseDeferNullaryBlock().blockBody();
+            consumeStatementTerminator("defer statement should end with ';'");
+            return new Ast.DeferStmt(new Ast.LambdaExpr(List.of(), null, cleanup, false, null, true));
+        }
         if (match(DEFER)) {
             Ast.Expr expression;
             boolean savedRegistration = deferRegistrationExpression;
@@ -9206,7 +9238,7 @@ public final class Parser {
         if (checkNext(IDENT) || checkNext(BANG)) return true;
         // `set self.field ...`: a field write always names its receiver.
         if (checkNext(SELF) && current + 2 < tokens.size()
-                && tokens.get(current + 2).type() == DOT) return true;
+                && (tokens.get(current + 2).type() == DOT || tokens.get(current + 2).type() == LT)) return true;
         if (current + 2 >= tokens.size()) return false;
         Token first = tokens.get(current + 1);
         Token second = tokens.get(current + 2);
@@ -9245,6 +9277,7 @@ public final class Parser {
             value = takesItself ? new Ast.RuntimeCallExpr("$binding_transfer", List.of(rhs)) : arrowValue(rhs);
         } else {
             consume(EQUAL, "expected '=' or explicit update operator");
+            if (!bang && target instanceof Ast.NameExpr local) throw error(previous(), oldLocalWrite(local.name()));
             value = parseExpression();
         }
         if (wrapped) consume(RPAREN, "expected ')' after explicit update");
@@ -9318,7 +9351,7 @@ public final class Parser {
         Ast.Expr place;
         if (match(SELF)) {
             if (!check(DOT)) {
-                throw error(previous(), "explicit update requires a place; write `set self.field <- value`");
+                throw error(previous(), "E_IMMUTABLE_REBIND: 'self' always names the receiver; explicit update requires a place; write `set self.field <- value`");
             }
             place = new Ast.NameExpr("self");
         } else {
@@ -9372,6 +9405,12 @@ public final class Parser {
                 ? "E_ARROW_NEEDS_SET: an element is replaced with '=', as in 'items[0] = value'"
                 : "E_ARROW_NEEDS_SET: write 'set' before the name, as in 'set a <- value', "
                         + "or 'let' to declare a new name");
+    }
+
+    /** A variable is written only with the arrow, in statements and in loop steps alike. */
+    private static String oldLocalWrite(String name) {
+        return "E_ASSIGN_NEEDS_ARROW: a variable is written with 'set' and an arrow, as in 'set "
+                + name + " <- value'";
     }
 
     private Ast.Expr parseForUpdate() {
@@ -12317,6 +12356,7 @@ public final class Parser {
             if (!(expr instanceof Ast.NameExpr) && !(expr instanceof Ast.MemberExpr) && !(expr instanceof Ast.IndexExpr)) {
                 throw error(previous(), "assignment target must be a local, field, or index");
             }
+            if (expr instanceof Ast.NameExpr local) throw error(previous(), oldLocalWrite(local.name()));
             return new Ast.AssignExpr(expr, parseAssignment());
         }
         if (compoundAssignmentAhead()) {
@@ -14278,6 +14318,9 @@ public final class Parser {
                     } else {
                         expr = new Ast.MemberExpr(expr, member);
                     }
+                } else if (expr instanceof Ast.NameExpr client && client.name().equals(originClientAlias)
+                        && ORIGIN_CLIENT_MEMBERS.contains(member)) {
+                    expr = new Ast.MemberExpr(new Ast.NameExpr(ORIGIN_CLIENT), member);
                 } else {
                     expr = new Ast.MemberExpr(expr, member);
                 }

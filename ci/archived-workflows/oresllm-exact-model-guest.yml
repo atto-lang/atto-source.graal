@@ -32,7 +32,7 @@ jobs:
           [[ "$EXPECTED_HEAD" =~ ^[a-f0-9]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           test -z "$(git status --porcelain --untracked-files=all)"
-          test "$(git hash-object src/test/resources/oresllm-private-mirror/src/llm_models.ores)" = '02398b2d75f904d53a7104ebc95fe807d00d1306'
+          test "$(git hash-object src/test/resources/oresllm-private-mirror/src/llm_models.ores)" = '3f96dc96cfdef9331d1fad34b14f76995aad065a'
           test "$(git hash-object src/test/resources/oresllm-private-mirror/tests/native-contract-smoke.ores)" = 'afadf8226523aec89b39f94bd643dbed2e176c16'
           echo "COMPILER_HEAD=$EXPECTED_HEAD"
           echo "COMPILER_TREE=$(git rev-parse 'HEAD^{tree}')"
