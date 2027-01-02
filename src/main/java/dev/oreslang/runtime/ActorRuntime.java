@@ -10348,7 +10348,8 @@ public final class ActorRuntime implements AutoCloseable {
                     synchronized (parent.lifecycleLock) {
                         if (parent.stopped.get()
                                 // A linked-exit drain retires the children of draining actors too.
-                                || (parent.sealing && !linkedExitSealed)
+                                // So does the stop that follows a `stop!`, once the accepted mail is handled.
+                                || (parent.sealing && !parent.draining && !linkedExitSealed)
                                 || parent.finalized
                                 || parent.forceKillFenced) {
                             throw new CancellationException(
@@ -11422,6 +11423,7 @@ public final class ActorRuntime implements AutoCloseable {
         synchronized (cell.lifecycleLock) {
             if (cell.stopped.get() || cell.finalized || cell.sealing) return ref.done();
             cell.sealLocked();
+            cell.draining = true;
             // Fence pending/unborn producers before taking the drain target.
             // They were never admitted and are not part of that watermark.
             failRejectedAsyncSends = cell.sealAsyncSendAdmission(sealedFailure);
@@ -13583,6 +13585,7 @@ public final class ActorRuntime implements AutoCloseable {
         for (ActorCell<?> cell : snapshot) {
             synchronized (cell.lifecycleLock) {
                 if (!cell.finalized) cell.sealLocked();
+                cell.draining = false;
             }
         }
         long deadline = System.nanoTime() + CLOSE_WAIT_NANOS;
@@ -13611,6 +13614,7 @@ public final class ActorRuntime implements AutoCloseable {
         for (ActorCell<?> cell : snapshot) {
             synchronized (cell.lifecycleLock) {
                 if (!cell.finalized) cell.sealLocked();
+                cell.draining = false;
             }
         }
     }
@@ -14561,6 +14565,9 @@ public final class ActorRuntime implements AutoCloseable {
         private final AtomicBoolean stopped = new AtomicBoolean();
         /** Set under lifecycleLock by gracefulStop; no further user admissions. */
         private boolean sealing;
+        // After `stop!`, while the mail that was accepted before it is handled. Such a
+        // receive may still start actors. Guarded by lifecycleLock, like sealing.
+        private boolean draining;
         // Lifetime-affine structured owner: never transferred before physical
         // finalization, even if the original group closes during cancellation.
         private final AtomicReference<ActorGroupId> managedByGroup = new AtomicReference<>();
@@ -18474,6 +18481,7 @@ public final class ActorRuntime implements AutoCloseable {
                 synchronized (child.lifecycleLock) {
                     if (!child.finalized) {
                         child.sealLocked();
+                        child.draining = false;
                         toSeal.addAll(child.children);
                     }
                 }
@@ -18583,6 +18591,7 @@ public final class ActorRuntime implements AutoCloseable {
                 hook = new WaitingHook(false, cause, ending, null);
                 if (boundary != null) boundary.shut();
                 sealing = true;
+                draining = false;
             }
             schedule();
             return true;
