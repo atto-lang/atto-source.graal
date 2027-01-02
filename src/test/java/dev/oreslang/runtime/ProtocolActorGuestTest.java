@@ -19,8 +19,7 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Actors that implement a protocol. The programs are the same as on the other compilers. Left out is one whose
- * {@code try} has two typed catch clauses, which this compiler does not read yet.
+ * Actors that implement a protocol. The programs are the same as on the other compilers.
  */
 @Timeout(120)
 final class ProtocolActorGuestTest {
@@ -54,7 +53,7 @@ final class ProtocolActorGuestTest {
 
     @TestFactory
     Stream<DynamicTest> conversationsRun() throws IOException {
-        return programs("pass", 6).stream().map(program -> DynamicTest.dynamicTest(program.getFileName().toString(), () ->
+        return programs("pass", 7).stream().map(program -> DynamicTest.dynamicTest(program.getFileName().toString(), () ->
                 assertEquals(new Run(42, List.of(header(program, "order").split(" \\| "))), run(program))));
     }
 
@@ -130,6 +129,33 @@ final class ProtocolActorGuestTest {
         assertEquals(42, run(door(PUSH_AND_SHUT, DOOR, MESSAGES, OPENING)).status());
         assertEquals(42, run(door(PUSH_AND_SHUT, MESSAGES, DOOR, OPENING)).status());
     }
+
+    @Test
+    void anErrorNoInnerClauseTakesReachesTheOuterCatch() throws Exception {
+        assertEquals(42, run(door("""
+                  val closed = await spawn Door();
+                  try {
+                    try { throw! new Stuck("a", 1); } catch (Jammed e) { stdio.println("jammed"); }
+                  } catch (Error e) { stdio.println("outer"); }
+                  closed.abort_protocol();
+                  return Ok(42);
+            """, OPENING, MESSAGES, DOOR, ERRORS)).status());
+    }
+
+    @Test
+    void aCaughtErrorMayNotHideAHandle() throws Exception {
+        assertRefused("E_PROTOCOL_HANDLE", door("""
+                  val closed = await spawn Door();
+                  try { stdio.println("t"); } catch (Jammed closed) { stdio.println("jammed"); } catch (Error e) { stdio.println("e"); }
+                  closed.abort_protocol();
+                  return Ok(42);
+            """, OPENING, MESSAGES, DOOR, ERRORS));
+    }
+
+    private static final String ERRORS = """
+            define class Jammed extends Error as pub val int code; end
+            define class Stuck extends Error as pub val int code; end
+            """;
 
     @Test
     void aMethodMayTakeAndGiveHandles() throws Exception {

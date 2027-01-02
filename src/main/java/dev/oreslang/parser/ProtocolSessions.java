@@ -445,6 +445,12 @@ final class ProtocolSessions {
         return binding;
     }
 
+    /** A name inside a condition has no scope here, so it must not hide a handle. */
+    private void namesNoConversation(String name) {
+        if (name != null && lookup(name) instanceof Binding hidden && hidden.value.open())
+            throw error("HANDLE", "`" + name + "` is already the name of a conversation");
+    }
+
     private Binding lookup(String name) {
         for (Map<String, Binding> scope : scopes) {
             Binding found = scope.get(name);
@@ -729,7 +735,9 @@ final class ProtocolSessions {
         }
         Value value = expr(effect.expression());
         if (value.open()) throw new IllegalArgumentException(value.missing());
-        if (effect.expression() instanceof Ast.RuntimeCallExpr runtime) leaves(runtime.operation());
+        // The place that threw the error has answered for its conversations.
+        if (isPassOn(effect)) reachable = false;
+        else if (effect.expression() instanceof Ast.RuntimeCallExpr runtime) leaves(runtime.operation());
     }
 
     /**
@@ -812,11 +820,27 @@ final class ProtocolSessions {
         reachable = entered && (endsByItself || ended.afterBreaks != null);
     }
 
+    /** What the parser adds after the typed clauses of a `try`: throws the error again. */
+    private static boolean isPassOn(Ast.Stmt statement) {
+        return statement instanceof Ast.ExprStmt effect && effect.expression() instanceof Ast.RuntimeCallExpr runtime
+                && runtime.operation().equals("throw") && runtime.arguments().equals(List.of(new Ast.NameExpr("$caught")));
+    }
+
+    /** Whether some error reaches no clause. Clauses are a chain of `if $caught is T name … else …`, and every error is an Error. */
+    private static boolean passesOn(List<Ast.Stmt> clauses) {
+        return clauses.size() == 1 && (isPassOn(clauses.getFirst()) || clauses.getFirst() instanceof Ast.IfStmt chain
+                && chain.branches().size() == 1 && chain.branches().getFirst().condition() instanceof Ast.TypeTestExpr test
+                && test.value().equals(new Ast.NameExpr("$caught")) && !test.targetType().equals(Ast.TypeRef.simple("Error"))
+                && passesOn(chain.elseBody()));
+    }
+
     private void attempt(Ast.TryStmt attempted) {
         Set<Binding> outerCaught = caught, usedBefore = used;
         int exitsBefore = exits;
         Branches ways = new Branches();
-        if (attempted.hasCatch()) caught = copy(open);
+        boolean passesOn = attempted.hasCatch() && passesOn(attempted.catchBody());
+        // An error that no clause takes goes to the `try` around this one.
+        if (attempted.hasCatch() && !passesOn) caught = copy(open);
         used = identitySet();
         ways.run(() -> block(attempted.body()));
         Set<Binding> gone = used;
@@ -928,6 +952,18 @@ final class ProtocolSessions {
                 if (held(name) instanceof Binding binding)
                     throw error(binding.value.kind == Kind.HANDLE || binding.value.kind == Kind.WRAPPED ? "HANDLE" : "REPLY_REQUIRED",
                             "`" + binding.name + "` can only be used or moved with `take!`, and not kept or lent");
+                return Value.NONE;
+            }
+            case Ast.TypeTestExpr test -> {
+                stays(expr(test.value()));
+                namesNoConversation(test.binding());
+                return Value.NONE;
+            }
+            case Ast.PatternTestExpr test -> {
+                stays(expr(test.value()));
+                scopes.push(new HashMap<>());
+                patternNames(test.pattern());
+                scopes.pop().keySet().forEach(this::namesNoConversation);
                 return Value.NONE;
             }
             case Ast.AwaitExpr awaited -> { return await(awaited); }

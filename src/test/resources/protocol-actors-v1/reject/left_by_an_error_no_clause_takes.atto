@@ -1,4 +1,4 @@
-// expect: typed catch currently requires Error
+// expect: E_PROTOCOL_TERMINAL_INCOMPLETE
 define protocol Counting as
   initial Idle
   state Idle as
