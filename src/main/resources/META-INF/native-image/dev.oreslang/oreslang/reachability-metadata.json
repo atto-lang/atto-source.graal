@@ -92,6 +92,22 @@
         "options": {
           "captureCallState": true
         }
+      },
+      {
+        "returnType": "int",
+        "parameterTypes": [
+          "void*",
+          "long long",
+          "int"
+        ]
+      },
+      {
+        "returnType": "int",
+        "parameterTypes": [
+          "void*",
+          "int",
+          "int"
+        ]
       }
     ]
   },
@@ -140,6 +156,22 @@
     }
   ],
   "resources": [
+    {
+      "module": "dev.oreslang",
+      "glob": "dev/oreslang/shared/lock.json"
+    },
+    {
+      "module": "dev.oreslang",
+      "glob": "dev/oreslang/shared/core/reactive.atto"
+    },
+    {
+      "module": "dev.oreslang",
+      "glob": "dev/oreslang/shared/alloc/reactive.atto"
+    },
+    {
+      "module": "dev.oreslang",
+      "glob": "dev/oreslang/shared/std/reactive.atto"
+    },
     {
       "module": "dev.oreslang",
       "glob": "dev/oreslang/lib/core/utf8_width_v1.atto"
