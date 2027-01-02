@@ -21854,8 +21854,13 @@ public final class OresEvalRootNode extends RootNode {
         if (text.isEmpty()) return null;
         long started = dev.oreslang.runtime.CorePerf.start();
         try {
-            context.output().print(text);
-            context.output().flush();
+            // One step, so that a record never leaves on the thread of another
+            // task that happened to flush in between.
+            var output = context.output();
+            synchronized (output) {
+                output.print(text);
+                output.flush();
+            }
         } finally {
             dev.oreslang.runtime.CorePerf.end(dev.oreslang.runtime.CorePerf.STDIO_WRITE, started);
         }
