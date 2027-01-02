@@ -4011,7 +4011,7 @@ public final class TypeChecker {
                             for (Type option : cases) checkedUnaryRequestActorReply(actorRef, option);
                         } else if (klass.actorMessageContract().emits() != null) {
                             verifyPipeActor(klass);
-                        } else validateActorCallableBoundaryType(received, klass.actorKind(), false,
+                        } else validateMailPayload(received, klass,
                                 "mailbox payload of actor '" + klass.name() + ".receive'");
                     }
                 }
@@ -8566,10 +8566,7 @@ public final class TypeChecker {
                                 expectedPayload = actorMailboxPayloadType(actorRef);
                                 if (assignable(payload, expectedPayload)) payload = expectedPayload;
                             }
-                            validateActorCallableBoundaryType(
-                                    payload,
-                                    actorClass.actorKind(),
-                                    false,
+                            validateMailPayload(payload, actorClass,
                                     "ActorRef." + member.member() + " mailbox value");
                             if (expectedPayload == null) expectedPayload = actorMailboxPayloadType(actorRef);
                             requireAssignable(
@@ -9979,7 +9976,7 @@ public final class TypeChecker {
             Ast.ClassDecl made = findClass(created.type().name());
             List<Ast.Expr> spreadOut = made == null ? null : spreadOut(created.arguments(), env, generics, self);
             if (spreadOut != null) {
-                Ast.NewExpr whole = new Ast.NewExpr(created.type(), spreadOut);
+                Ast.NewExpr whole = created.with(spreadOut);
                 extensionCalls.put(created, whole);
                 return typeOf(whole, env, generics, self);
             }
@@ -9987,7 +9984,7 @@ public final class TypeChecker {
                 List<Ast.Expr> complete = completeArguments(created.arguments(),
                         List.of(made.constructor().parameters()), "constructor for " + made.name(), env, generics, self);
                 if (complete != null) {
-                    Ast.NewExpr whole = new Ast.NewExpr(created.type(), complete);
+                    Ast.NewExpr whole = created.with(complete);
                     extensionCalls.put(created, whole);
                     return typeOf(whole, env, generics, self);
                 }
@@ -13985,6 +13982,24 @@ public final class TypeChecker {
         }
     }
 
+    /** The classes of the message that is being checked, or null where an object may not cross. */
+    private Set<Type> mailedClasses;
+
+    /**
+     * A message may also be an object, or hold one: it moves to the receiver, so at no
+     * time can two actors reach it. A message to an untrusted or saved actor stays data.
+     */
+    private void validateMailPayload(Type type, Ast.ClassDecl receiver, String where) {
+        Set<Type> outer = mailedClasses;
+        mailedClasses = receiver.actorKind() == Ast.ActorKind.UNTRUSTED || isDurable(receiver)
+                ? null : new java.util.HashSet<>();
+        try {
+            validateActorCallableBoundaryType(type, receiver.actorKind(), false, where);
+        } finally {
+            mailedClasses = outer;
+        }
+    }
+
     private void validateActorCallableBoundaryType(
             Type type,
             Ast.ActorKind actorKind,
@@ -14182,15 +14197,21 @@ public final class TypeChecker {
                     where + " cannot transport an actor instance by value; pass an actor capability/reference");
         }
 
-        /*
-         * Ordinary class instances are mutable identity-bearing objects. The
-         * runtime transport deliberately rejects OresObject/unknown host
-         * objects instead of sharing their identity or inventing an implicit
-         * deep copy. Keep the compiler aligned with that fail-closed runtime
-         * rule. A future explicit serializer/copy trait may opt a class in;
-         * until then actor mail/output must use data-only records/tuples/lists,
-         * scalars or explicit capabilities.
-         */
+        // A request waits for its answer, so it is sent with request(...) only.
+        if (mailedClasses != null && !klass.isAbstract() && unaryRequestReply(named) == null) {
+            // A class that holds itself, as in a list, is checked once.
+            if (!mailedClasses.add(named)) return;
+            for (ResolvedField field : effectiveFieldTargets(klass, named, new LinkedHashSet<>())) {
+                validateActorCallableBoundaryType(
+                        substituteGenerics(classFieldType(field.owner(), field.field()),
+                                classGenericBindings(field.owner(), field.ownerType())),
+                        actorKind, false, where + " field '" + klass.name() + "." + field.field().name() + "'",
+                        depth + 1, budget);
+            }
+            return;
+        }
+
+        // Anywhere else an object would be shared or silently copied.
         throw new IllegalArgumentException(
                 where + " cannot transport class instance '" + klass.name()
                         + "' by value; actor boundaries require data-only values "
@@ -18585,10 +18606,10 @@ public final class TypeChecker {
 
     /** Marks a class whose arrays keep one column per field (atto-spec chapter 27). */
     public static final String INVERTED = "$Inverted";
-    /** Marks an actor whose state and messages the runtime stores (atto-spec chapter 22). */
-    public static final String DURABLE = "$Durable";
     /** Marks a struct that is checked and run as a class with only fields. */
     public static final String STRUCT = "$Struct";
+    /** Marks an actor whose state and messages the runtime stores (atto-spec chapter 22). */
+    public static final String DURABLE = "$Durable";
     /** On a file's root module: an imported class it uses with InvertedArray. */
     public static final String INVERTED_ELEMENT = "$InvertedElement";
 
@@ -18597,10 +18618,6 @@ public final class TypeChecker {
 
     public static boolean isInverted(Ast.ClassDecl klass) {
         return !klass.annotations().isEmpty() && hasClassMarker(klass, INVERTED);
-    }
-
-    public static boolean isDurable(Ast.ClassDecl klass) {
-        return !klass.annotations().isEmpty() && hasClassMarker(klass, DURABLE);
     }
 
     public static boolean isStruct(Ast.ClassDecl klass) {
@@ -18630,6 +18647,10 @@ public final class TypeChecker {
             throw new IllegalArgumentException("E_STRUCT: field " + missing.keySet().iterator().next() + " of "
                     + klass.name() + " has no value");
         }
+    }
+
+    public static boolean isDurable(Ast.ClassDecl klass) {
+        return !klass.annotations().isEmpty() && hasClassMarker(klass, DURABLE);
     }
 
     private boolean isInverted(Type type) {

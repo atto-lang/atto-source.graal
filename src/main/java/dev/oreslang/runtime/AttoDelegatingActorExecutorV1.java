@@ -114,4 +114,25 @@ abstract class AttoDelegatingActorExecutorV1 implements ActorRuntime.ActorCodeEx
             ActorRuntime.ActorContext<Object> context) throws Exception {
         return delegate.downgradeActorState(type, toStateDescriptor, snapshot, context);
     }
+
+    @Override public Object committedState(String type, ActorRuntime.ActorOwnedGuestState state) {
+        return delegate.committedState(type, state);
+    }
+
+    @Override public ActorRuntime.ActorOwnedGuestState restartActor(
+            String type, Object committed, ActorRuntime.ActorContext<Object> context) throws Exception {
+        return delegate.restartActor(type, committed, context);
+    }
+
+    @Override public void reportFailure(String type, Throwable failure, boolean restarts) {
+        delegate.reportFailure(type, failure, restarts);
+    }
+
+    @Override public void reportCleanupFailure(String type, Throwable failure) {
+        delegate.reportCleanupFailure(type, failure);
+    }
+
+    @Override public boolean isPanic(Throwable failure) {
+        return delegate.isPanic(failure);
+    }
 }
