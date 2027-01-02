@@ -216,6 +216,10 @@ public final class StaticNominalAotCompiler {
 
     private final LinkedProgramRunner.StaticSourceGraph graph;
     private SpawnDemand spawns;
+    /** What the compiled code sends to actors. */
+    private final Set<Type> sent = new java.util.LinkedHashSet<>();
+    /** The actors that the compiled code spawns, not those that it only has references to. */
+    private final Set<String> started = new java.util.TreeSet<>();
     private final ActorDemand actorDemand;
     private final Ast.FunctionDecl rootEntry;
     private final Map<ClassId, Layout> classes = new LinkedHashMap<>();
@@ -309,6 +313,9 @@ public final class StaticNominalAotCompiler {
                         static <T, E> Outcome<T, E> ok(T value) {
                             return new Outcome<>(true, Objects.requireNonNull(value), null);
                         }
+                        static Outcome<Object, dev.oreslang.runtime.GuestErrorValue> settled(dev.oreslang.runtime.GuestErrorValue refused) {
+                            return refused == null ? ok(Boolean.TRUE) : err(refused);
+                        }
                         static <T, E> Outcome<T, E> err(E error) {
                             return new Outcome<>(false, null, Objects.requireNonNull(error));
                         }
@@ -345,6 +352,12 @@ public final class StaticNominalAotCompiler {
             this.module = module;
             this.actor = actor == null ? null : new ClassId(module, actor);
         }
+
+        /** The types of all messages that the code compiled so far can send. */
+        Set<Type> sent() { return compiler.sent; }
+
+        /** The actors that the code compiled so far can start. */
+        Set<String> started() { return compiler.started; }
 
         Type type(Ast.TypeRef ref) { return compiler.type(module, ref); }
 
@@ -828,7 +841,7 @@ public final class StaticNominalAotCompiler {
         };
     }
     private String boxedType(Type type) {
-        return type == INT ? "Long" : type == BOOL ? "Boolean" : javaType(type);
+        return type == INT ? "Long" : type == BOOL ? "Boolean" : type == VOID ? "Object" : javaType(type);
     }
 
     private Code lower(Callable callable) {
@@ -1012,6 +1025,8 @@ public final class StaticNominalAotCompiler {
     private Type parameterType(Module module, Ast.Param parameter) {
         Ast.TypeRef ref = parameter.type();
         Type type = type(module, ref.isBorrow() ? ref.borrowedTarget() : ref);
+        // Text is immutable, so a read-only loan of it is the text itself.
+        if (ref.isBorrow() && type == TEXT && !ref.mutableBorrow() && !parameter.consuming()) return type;
         if (ref.isBorrow() && ((!type.reference() && type.kind != Kind.SHARED) || parameter.consuming()
                 || type.kind == Kind.SHARED && ref.mutableBorrow()))
             throw unsupported("unsupported borrowed formal");
@@ -2316,7 +2331,23 @@ public final class StaticNominalAotCompiler {
                         List<Value> args = exactArguments(call, depth, TEXT, INT, INT, INT, INT);
                         return new Value(SERVER, "host.listen(" + join(args) + ")", ValueMode.OWNER);
                     }
+                    if (member.member().equals("listen_proxy")) {
+                        List<Value> args = exactArguments(call, depth, TEXT, INT, INT, INT, INT);
+                        return new Value(SERVER, "host.listenProxy(" + join(args) + ")", ValueMode.OWNER);
+                    }
                     throw unsupported("unsupported hosted HTTP builtin " + member.member());
+                }
+                if (actorDemand != null && name.name().equals(dev.oreslang.parser.Parser.ORIGIN_CLIENT)) {
+                    if (!member.member().equals("configure_pool") || callable.function != rootEntry)
+                        throw unsupported("the root configures origin pools only");
+                    return copy(StaticNominalAotCompiler.result(VOID, ERROR), "Outcome.settled(host.configurePool("
+                            + join(exactArguments(call, depth, TEXT, INT, INT, INT, INT, INT)) + "))");
+                }
+                if (actorDemand != null && name.name().equals("stdio") && member.member().equals("log")
+                        && call.arguments().size() == 1) {
+                    Value value = expression(call.arguments().getFirst(), false, depth + 1);
+                    if (!scalar(value.type)) throw unsupported("root log requires scalar");
+                    return copy(VOID, "CompiledHttpGuest.log(String.valueOf(" + value.code + "))");
                 }
                 if (actorDemand != null && name.name().equals("stdio") && member.member().equals("println")
                         && callable.function == rootEntry && call.arguments().size() == 1) {
@@ -2479,6 +2510,7 @@ public final class StaticNominalAotCompiler {
                 var selection = dev.oreslang.runtime.ActorStartupProfile.selection(op);
                 if (selection.init() != null) throw unsupported("named startup fields");
                 Spawned actor = spawns.register(callable.module, selection.target().type().name());
+                started.add(actor.key());
                 List<Ast.Expr> given = selection.target().arguments();
                 if (given.size() != actor.arguments.size()) throw unsupported("spawn arity mismatch");
                 List<Value> values = new ArrayList<>();
@@ -2526,6 +2558,7 @@ public final class StaticNominalAotCompiler {
             return copy(type, type == VOID ? "CompiledActorGuest.done" + code : code.toString());
         }
         private Value actorCall(Value actor, String name, Ast.CallExpr call, int depth) {
+            if (name.equals("send") || name.equals("try_send")) sent.add(actor.type.element);
             return switch (name) {
                 case "send" -> copy(VOID, actor.code + ".send(" + exactArguments(call, depth, actor.type.element).getFirst().code + ")");
                 case "try_send" -> copy(BOOL, actor.code + ".trySend(" + exactArguments(call, depth, actor.type.element).getFirst().code + ")");
