@@ -63,5 +63,16 @@ compiled static host compares every Java result with the corresponding
 checked Wasm result. It also tests oversized indices, growth, byte limits,
 invalid host arguments, cleanup between calls and unchanged result slots
 on failure. The same JAR runs with `-Xint` and normal JVM settings, limited
-to `java.base`. These are JVM class execution tests. Native Image and
-process-wide zero-GC behavior require separate qualification.
+to `java.base`. These are JVM class execution tests. To run Native Image on Linux x64 as well, use the CI wrapper.
+
+```sh
+bash array-aot/native-test.sh ../atto-source.rs ../atto-tensor ../atto-autograd
+```
+
+The wrapper verifies a pinned GraalVM Community archive and passes its
+compiler to the same test script. Set `ATTO_DENSE_NATIVE_IMAGE` to a local
+native-image executable when invoking test.sh directly to use your own
+installation instead. The tests verify the JAR digest before compiling
+the native image with fallback disabled. The native executable must
+match the checked JVM outputs. Process-wide zero-GC behavior requires
+separate qualification.
