@@ -377,13 +377,27 @@ final class ScalarNodes {
         private final String operator;
         final boolean negation;
         final boolean not;
+        /** For the check of a sized result: the type's smallest and largest value. */
+        final boolean sized;
+        final long low;
+        final long high;
 
         Unary(Semantics semantics, String operator) {
             this.semantics = semantics;
             this.operator = operator;
             this.negation = operator.equals("-");
             this.not = operator.equals("!");
+            String type = dev.oreslang.types.IntegerWidths.resultType(operator);
+            this.sized = type != null;
+            boolean signed = sized && type.startsWith("i");
+            int bits = sized ? Integer.parseInt(type.substring(1)) - 1 : 0;
+            long half = bits == 63 ? Long.MAX_VALUE : (1L << bits) - 1;
+            this.low = signed ? -half - 1 : 0;
+            this.high = signed || bits == 63 ? half : 2 * half + 1;
         }
+
+        @Specialization(guards = {"sized", "value >= low", "value <= high"})
+        long inRange(long value) { return value; }
 
         @Specialization(guards = {"negation", "value != MIN"})
         long negate(long value) { return -value; }
@@ -394,7 +408,7 @@ final class ScalarNodes {
         @Specialization(guards = "not")
         boolean invert(boolean value) { return !value; }
 
-        @Specialization(replaces = {"negate", "invert"})
+        @Specialization(replaces = {"inRange", "negate", "invert"})
         Object any(Object value) { return semantics.unary(operator, value); }
 
         static final long MIN = Long.MIN_VALUE;

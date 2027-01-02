@@ -256,6 +256,10 @@ final class ScalarLoopCompiler {
                     return new ScalarNodes.Conditional(semantics, expression(choice.condition()),
                             expression(choice.whenTrue()), expression(choice.whenFalse()));
                 }
+                case Ast.UnaryExpr unary when dev.oreslang.types.IntegerWidths.resultType(unary.operator()) != null -> {
+                    return ScalarNodesFactory.UnaryNodeGen.create(
+                            semantics, unary.operator(), expression(unary.operand()));
+                }
                 case Ast.UnaryExpr unary -> {
                     return switch (unary.operator()) {
                         case "-", "!", "~", "+" -> ScalarNodesFactory.UnaryNodeGen.create(
