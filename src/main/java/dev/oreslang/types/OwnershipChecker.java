@@ -10040,7 +10040,10 @@ public final class OwnershipChecker {
                 if (!deferredCleanup && ownershipRoot(source).keptBy != null) {
                     throw error(E_BORROW, "a lambda inside cannot set '" + capture.name + "': " + ownershipRoot(source).keptBy);
                 }
-                if (!deferredCleanup) move(source, capture.name);
+                if (!deferredCleanup) {
+                    move(source, capture.name);
+                    ownershipRoot(source).setByLambda = true;
+                }
                 VarState kept = capturedState(source, source.mutable, source.rebindable, source.kind);
                 if (!runsOnce) kept.keptBy = KEPT_BY_LAMBDA;
                 closure.define(capture.name, kept);
@@ -12499,8 +12502,9 @@ public final class OwnershipChecker {
 
     private void rejectLoopMoves(Map<VarState,Boolean> before) {
         for (Map.Entry<VarState,Boolean> entry : before.entrySet()) {
-            // A copyable variable moves too: into a lambda that sets it.
-            if (!entry.getValue() && (entry.getKey().moved && !entry.getKey().arrowEnded || entry.getKey().taskResultTaken)) {
+            // A copyable variable moves too, but only into a lambda that sets it.
+            if (!entry.getValue() && (entry.getKey().moved && !entry.getKey().arrowEnded || entry.getKey().taskResultTaken)
+                    && (entry.getKey().kind != ValueKind.COPY || entry.getKey().setByLambda)) {
                 throw error(E_MOVED, "cannot move outer value '" + entry.getKey().debugName + "' from a repeating loop; borrow it or move it before entering the loop");
             }
         }
@@ -14243,6 +14247,8 @@ public final class OwnershipChecker {
         private List<VarState> arrowLenders = List.of();
         /** The loan ended because nothing reads this binding before it is set again; {@code moved} is set too. */
         private boolean arrowEnded;
+        /** A lambda that sets this variable took it. */
+        private boolean setByLambda;
         private ArrowFlow arrowFlow;
         /** Holds the result of an operator, so a value even when {@code type} is unknown. */
         private boolean operatorValue;
