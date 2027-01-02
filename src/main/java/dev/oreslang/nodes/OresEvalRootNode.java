@@ -3456,6 +3456,8 @@ public final class OresEvalRootNode extends RootNode {
             }
 
             private static SourceFlow throwing(Throwable failure) {
+                // A checked ? can return from the middle of a resumed expression.
+                if (failure instanceof ReturnSignal returned) return returning(returned.value);
                 return new SourceFlow(
                         SourceFlowKind.THROW,
                         null,
