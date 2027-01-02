@@ -38,7 +38,8 @@ import java.util.function.Consumer;
  * a saved state or a waiting message, or from which the actors could not come
  * back. <b>Traffic</b> moves shards once their running messages are saved, and
  * takes them back without waiting: what the new version was running runs again
- * on the old one. <b>Promote</b> needs every shard on the new version.</p>
+ * on the old one. <b>Promote</b> needs every shard on the new version.
+ * Then the keys that had stopped on the old one are tried again.</p>
  *
  * <p><b>Afterwards</b> the nodes of the version that lost leave the table and
  * are closed. If actors saved by it can only go on through its {@code downgrade
@@ -309,6 +310,8 @@ public final class AttoDurableDeployTargetV1 implements AttoRestartDeployTargetV
             return Outcome.refused(AttoDeployRouteV1.BUSY, "some shards are still busy with messages of the old version");
         int status = routing.promote(routing.routingEpoch());
         if (status != AttoDeployRouteV1.OK) return Outcome.of(status);
+        // Not earlier: a message that no version can run would end a canary that is not at fault.
+        for (Node node : stable().joined) table.retryStopped(node.name());
         leave(stable());
         promoted = candidate;
         candidate = null;

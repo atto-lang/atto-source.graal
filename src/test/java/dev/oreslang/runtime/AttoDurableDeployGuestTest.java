@@ -711,6 +711,37 @@ final class AttoDurableDeployGuestTest {
         until("unloaded", () -> field(ask("inspect"), "images").equals("0"));
     }
 
+    /** Such a message may have the cure for its failure in the new version. */
+    @Test void actorsThatStoppedOnTheOldVersionGoOnAfterAPromote() throws Exception {
+        h.store.failBeforeCommit = true;
+        h.tell("k", "m1", 1L);
+        h.awaitStopped("k");
+        stage(0, "v2");
+        operate(0, "traffic", "--percent", "100");
+        until("moved", () -> onNew() == SHARDS);
+        h.tell("other", "m1", 1L);
+        h.awaitOut("other", "m1/0=1010");
+        assertEquals(KeyState.STOPPED, h.status("k").state(), "not while the new version is tried");
+        operate(0, "promote");
+        h.awaitOut("k", "m1/0=1010");
+        h.awaitOut("other", "m1/0=1010");
+        assertEquals("0", field(ask("inspect"), "stable_unhealthy"));
+    }
+
+    @Test void actorsThatStoppedOnTheOldVersionGoOnAfterACanary() throws Exception {
+        h.store.failBeforeCommit = true;
+        h.tell("k", "m1", 1L);
+        h.awaitStopped("k");
+        stage(0, "v2");
+        String[] id = issue();
+        assertEquals(0, status(ask("canary-start", "counters", id[0], id[1], field(ask("inspect"), "epoch"), "10000", "1,60000,0")));
+        until("moved", () -> onNew() == SHARDS);
+        assertEquals(KeyState.STOPPED, h.status("k").state(), "not while the new version is tried");
+        h.tell("other", "m1", 1L);
+        until("promoted", () -> field(ask("inspect"), "canary").equals("promoted"));
+        h.awaitOut("k", "m1/0=1010");
+    }
+
     @Test void aRollbackDoesNotWaitForAMessageThatNeverEnds() throws Exception {
         stop = true;
         control.join();                         // this thread polls now
