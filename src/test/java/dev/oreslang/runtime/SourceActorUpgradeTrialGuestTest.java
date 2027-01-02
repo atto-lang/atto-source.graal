@@ -11,6 +11,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -44,8 +45,10 @@ final class SourceActorUpgradeTrialGuestTest {
     /** What the runtime tells about the trial. */
     private final List<String> told = new CopyOnWriteArrayList<>();
     private volatile boolean failed;
+    /** The next incarnation waits for this. */
+    private volatile CountDownLatch mayRestart = new CountDownLatch(0);
 
-    private final class Code extends AttoDelegatingActorExecutorV1 {
+    private class Code extends AttoDelegatingActorExecutorV1 {
         private final String name;
 
         Code(String name, ActorRuntime.ActorCodeExecutor code) {
@@ -61,7 +64,11 @@ final class SourceActorUpgradeTrialGuestTest {
         @Override public void keepsNoState(String type) { told.add(name + " has no memory for it"); }
         @Override public void lostMail(String type, long messages) { told.add(name + " lost mail " + messages); }
         @Override public void reportFailure(String type, Throwable failure, boolean restarts) {
-            if (restarts) failed = true;
+            if (restarts) {
+                failed = true;
+                try { assertTrue(mayRestart.await(10, TimeUnit.SECONDS)); }
+                catch (InterruptedException stopped) { throw new AssertionError(stopped); }
+            }
             else told.add(name + " ended");
         }
     }
@@ -201,6 +208,57 @@ final class SourceActorUpgradeTrialGuestTest {
         assertEquals(ActorUpgrade.Outcome.COMMITTED, result.outcome());
         assertEquals(3, result.lostChanges());
         assertEquals(6, answer(1L));
+    }
+
+    /** The count is 7 with one change that v1 cannot take back, v2 fails for good, and v3 waits: it reads only text. */
+    private OresFuture<ActorUpgrade.Result> v3Waits(String third, boolean migrates) throws Exception {
+        start(V1, V2_MORE);
+        assertEquals(5, answer(5L));
+        toV2();
+        assertEquals(1007, answer(2L));
+        mayRestart = new CountDownLatch(1);
+        fail(3L);
+        ref.send(1L); // no version reads this any more
+        context.eval(Source.newBuilder(OresLanguage.ID, third.replace("ActorMail<int>", "ActorMail<String>")
+                .replace("mail.value == 3", "mail.value == \"3\"").replace("s.count + mail.value", "s.count + 1"), "v3.atto").buildLiteral());
+        context.enter();
+        ActorRuntime.ActorCodeExecutor v3;
+        try { v3 = OresContext.get(null).sourceActorExecutor("v3.atto"); }
+        finally { context.leave(); }
+        var result = ref.upgrade(ActorUpgrade.source_checkpoint(migrates ? new Code("v3", v3) : new Code("v3", v3) {
+            @Override public ActorRuntime.ActorOwnedGuestState restoreActorState(String type, byte[] bytes, ActorRuntime.ActorContext<Object> actor) {
+                throw new IllegalStateException("no way");
+            }
+        }));
+        mayRestart.countDown();
+        return result;
+    }
+
+    @Test void aVersionThatWaitsComesBeforeTheEarlierOne() throws Exception {
+        var result = v3Waits(V2_MORE, true).get(10, TimeUnit.SECONDS);
+        assertEquals(new ActorUpgrade.Result(ActorUpgrade.Outcome.COMMITTED, 3, 1, false, ""), result);
+        assertEquals(1008, answer("a"), "v3 has what v2 had done");
+        assertEquals(List.of("v2 keeps v1", "v3 keeps v1"), told);
+        fail("3"); // its restart count began at 0, and the trial goes on
+        awaitTold("v3 back to v1, lost 2");
+        assertEquals(6, answer(1L));
+    }
+
+    @Test void ifTheStateDoesNotGetThereTheActorGoesBack() throws Exception {
+        var result = v3Waits(V2_MORE, false).get(10, TimeUnit.SECONDS);
+        assertEquals(ActorUpgrade.Outcome.ROLLED_BACK_MIGRATION_FAILED, result.outcome());
+        assertEquals(0, result.rejectedMail());
+        var answer = ref.outputs().next().get(10, TimeUnit.SECONDS);
+        assertEquals(6L, answer.value().value(), "v1 has read the mail that v3 could not");
+        assertEquals(List.of("v2 keeps v1", "v1 keeps nothing", "v2 back to v1, lost 1"), told);
+    }
+
+    @Test void ifItsStartFailsTheActorGoesBackFromThere() throws Exception {
+        String hook = "receive(ActorMail<int>";
+        v3Waits(V2_MORE.replace(hook, "on_start(): void { throw! new Error(\"start\"); }\n\n  " + hook), true).get(10, TimeUnit.SECONDS);
+        awaitTold("v3 lost mail 1"); // what only v2 could read
+        assertEquals(6, answer(1L));
+        assertEquals(List.of("v2 keeps v1", "v3 keeps v1", "v1 keeps nothing", "v3 back to v1, lost 1", "v3 lost mail 1"), told);
     }
 
     @Test void anotherUpgradeKeepsTheOldestState() throws Exception {

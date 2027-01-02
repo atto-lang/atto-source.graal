@@ -14798,6 +14798,49 @@ public final class ActorRuntime implements AutoCloseable {
             return underCodeOf(code, context, on -> code.restartActor(codeActorType, start, on));
         }
 
+        /**
+         * A version that was published while the code failed for good comes first (rule 24): the next incarnation
+         * starts on it, with the last committed state, and the trial goes on. Gives what it starts from, or null if
+         * there is no such version or the state does not get there. Then the actor goes back.
+         */
+        private Object startWaiting(PendingRestart pending, UpgradeTrial onTrial, ActorContext<Object> context) {
+            PendingUpgrade<M> next;
+            synchronized (lifecycleLock) {
+                next = pendingUpgrade;
+                if (next == null || next.plan.handOff || next.plan.sourceCandidate == null
+                        || returnsToKept(next.plan.sourceCandidate)) return null;
+                pendingUpgrade = null;
+                runningUpgrade = next;
+            }
+            ActorCodeExecutor failed = codeExecutor, code = next.plan.sourceCandidate;
+            Object start;
+            try {
+                requireCompatibleSourceCandidate(failed, code);
+                ActorOwnedGuestState restored = restoredState(code, carriedTo(code, failed, pending.present, context), context);
+                try {
+                    start = Objects.requireNonNull(code.committedState(codeActorType, restored), "migrated actor state");
+                    // If its start fails, the actor goes back from here.
+                    pending.present = underCodeOf(code, context, on -> checkpointOf(code, restored, on));
+                } finally {
+                    closeSourceStateQuietly(restored);
+                }
+            } catch (VirtualMachineError | ThreadDeath fatal) {
+                throw fatal;
+            } catch (Throwable noWay) {
+                synchronized (lifecycleLock) { runningUpgrade = null; }
+                next.settle(ActorUpgrade.Outcome.ROLLED_BACK_MIGRATION_FAILED, codeGeneration, false, noWay.getClass().getName());
+                return null;
+            }
+            // Mail for the failed code only has nobody left to read it. It is counted, as after a cancel.
+            install(failed, code, next.plan.admits_queued, next);
+            pending.back = false;
+            if (trial == onTrial) {
+                restartTrial(onTrial);
+                code.trialKeeps(codeActorType, onTrial.code);
+            }
+            return start;
+        }
+
         /** What {@code code} starts an incarnation from, given such a state. */
         private Object startValues(ActorCodeExecutor code, CarriedState state, ActorContext<Object> context) throws Exception {
             ActorOwnedGuestState restored = restoredState(code, state, context);
@@ -14805,35 +14848,42 @@ public final class ActorRuntime implements AutoCloseable {
             finally { closeSourceStateQuietly(restored); }
         }
 
-        /** Puts the earlier code in place of the one that failed, and looks which waiting mail it can read. */
+        /** Puts the earlier code in place of the one that failed. */
         @SuppressWarnings("unchecked")
         private void installEarlier(ActorCodeExecutor failed, UpgradeTrial onTrial) {
             ActorCodeExecutor code = onTrial.code;
             PendingUpgrade<M> back = new PendingUpgrade<>((ActorUpgrade<M>) ActorUpgrade.source_checkpoint(code)
                     .admits_queued(onTrial.reads == null ? mail -> true : onTrial.reads));
-            back.sameMessages = sameMessages(failed, code);
             back.result.whenCompleteRuntime((result, ignored) -> {
                 if (result != null && result.rejectedMail() != 0) failed.lostMail(codeActorType, result.rejectedMail());
             });
+            install(failed, code, (Predicate<? super M>) (Predicate<?>) onTrial.reads, back);
+        }
+
+        /** Puts {@code code} in place of the one that failed, and looks which waiting mail it can read. */
+        private void install(ActorCodeExecutor failed, ActorCodeExecutor code, Predicate<? super M> reads, PendingUpgrade<M> change) {
+            change.sameMessages = sameMessages(failed, code);
             synchronized (lifecycleLock) {
                 codeExecutor = code;
                 codeImage = code.codeImage();
                 codeGeneration++;
                 turnFence++;
                 if (directorSourceSlot != null) directorSourceSlot.commit(ref.generation(), code);
-                installedReads = (Predicate<? super M>) (Predicate<?>) onTrial.reads;
+                installedReads = reads;
+                if (runningUpgrade == change) runningUpgrade = null;
                 PendingUpgrade<M> filtering = filteringUpgrade;
                 if (filtering != null) ActorUpgrade.TIMERS.execute(filtering::settleCommitted);
-                back.generation = codeGeneration;
-                upgradeFilterRemaining = back.leftMail = mailbox.lastQueued(mail -> !readByNext(back, mail));
-                filteringUpgrade = back.leftMail == 0 ? null : back;
+                change.generation = codeGeneration;
+                upgradeFilterRemaining = change.leftMail = mailbox.lastQueued(mail -> !readByNext(change, mail));
+                filteringUpgrade = change.leftMail == 0 ? null : change;
                 PendingUpgrade<M> next = pendingUpgrade;
                 if (next != null && !next.plan.handOff) {
                     // It was asked for while the other code was installed.
                     next.sameMessages = sameMessages(code, next.plan.sourceCandidate);
-                    next.oldMail = Math.max(back.leftMail, mailbox.lastQueued(mail -> !readByNext(next, mail)));
+                    next.oldMail = Math.max(change.leftMail, mailbox.lastQueued(mail -> !readByNext(next, mail)));
                 }
             }
+            if (change.leftMail == 0) change.settleCommitted();
         }
 
         private boolean sameMessages(ActorCodeExecutor one, ActorCodeExecutor other) {
@@ -15209,8 +15259,14 @@ public final class ActorRuntime implements AutoCloseable {
             ActorOwnedGuestState created;
             try {
                 heap = newHeap();
+                if (pending.back && !pending.keptOnly && pending.present != null) {
+                    Object start = startWaiting(pending, onTrial, sourceContext);
+                    if (start != null) committed = start;
+                }
+                ActorCodeExecutor code = codeExecutor;
+                Object start = committed;
                 created = Objects.requireNonNull(pending.back ? startEarlier(pending, onTrial, sourceContext)
-                        : codeExecutor.restartActor(codeActorType, committed, sourceContext), "restarted source actor state");
+                        : underCodeOf(code, sourceContext, on -> code.restartActor(codeActorType, start, on)), "restarted source actor state");
                 if (!created.ownerActorId().equals(ref.id()) || !created.trackSteps()
                         || created.serialReceive() != receiveAdmission.isSerialReceive())
                     throw new SecurityException("restarted source actor state differs from the state it replaces");
