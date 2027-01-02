@@ -1187,7 +1187,11 @@ public final class ActorRuntime implements AutoCloseable {
         private final ActorKind actorKind;
 
         private ActorTerminatedException(ActorId actorId, ActorKind actorKind, Throwable cause) {
-            super("actor " + actorId + " (" + actorKind + ") is terminated", cause);
+            this(actorId, actorKind, "actor " + actorId + " (" + actorKind + ") is terminated", cause);
+        }
+
+        private ActorTerminatedException(ActorId actorId, ActorKind actorKind, String message, Throwable cause) {
+            super(message, cause);
             this.actorId = actorId;
             this.actorKind = actorKind;
         }
@@ -6253,6 +6257,23 @@ public final class ActorRuntime implements AutoCloseable {
             return done();
         }
 
+        /** get_done() and get_ready() in a program. A cancelled actor is an error there, which trap! can catch:
+         * the one who waits was not cancelled. The host sees the cancellation itself. */
+        public OresFuture<Void> getDoneForProgram() { return forProgram(getDone()); }
+        public OresFuture<Void> getReadyForProgram() { return forProgram(getReady()); }
+
+        private OresFuture<Void> forProgram(OresFuture<Void> observed) {
+            if (initialSourceType == null || observed.isDone() && !observed.isCompletedExceptionally()) return observed;
+            var seen = new OresFuture<Void>(() -> false, () -> { });
+            observed.whenCompleteRuntime((ignored, failure) -> {
+                if (failure == null) seen.completeFromRuntime(null);
+                else seen.failFromRuntime(OresFuture.unwrap(failure) instanceof ActorCancelledException
+                        ? new ActorTerminatedException(id, kind, "actor " + initialSourceType + " was cancelled", null)
+                        : OresFuture.unwrap(failure));
+            });
+            return seen;
+        }
+
         /** Read-only outputs emitted by actor-local self.send(...). */
         public ActorOutputStream<Object> outputs() {
             ActorOutputStream<Object> stream = outputStream;
@@ -10016,8 +10037,8 @@ public final class ActorRuntime implements AutoCloseable {
         requireCallerRuntimeAffinity("spawn under workers");
         IsolatePolicy policy = mailboxPolicy(kind, mailboxCapacity);
         StartupArguments packet = captureStartupArguments(arguments);
-        return spawnCodeActor(kind, policy, executor, actorTypeName, null, false, false,
-                new StartupArguments(packet.values(), packet.bytes(), true, startupSnapshot(kind, named), true));
+        return started(spawnCodeActor(kind, policy, executor, actorTypeName, null, false, false,
+                new StartupArguments(packet.values(), packet.bytes(), true, startupSnapshot(kind, named), true)));
     }
 
     private IsolatePolicy mailboxPolicy(ActorKind kind, Integer mailboxCapacity) {
@@ -10048,8 +10069,14 @@ public final class ActorRuntime implements AutoCloseable {
             throw new IllegalArgumentException("E_INIT_SCHEMA: positional and named startup data");
         IsolatePolicy policy = mailboxPolicy(kind, capacity);
         StartupArguments packet = captureStartupArguments(arguments);
-        return spawnCodeActor(kind, policy, executor, actorTypeName, null, false, false,
-                new StartupArguments(packet.values(), packet.bytes(), false, startupSnapshot(kind, named), true));
+        return started(spawnCodeActor(kind, policy, executor, actorTypeName, null, false, false,
+                new StartupArguments(packet.values(), packet.bytes(), false, startupSnapshot(kind, named), true)));
+    }
+
+    /** An actor of a program runs its on_start also when nothing is sent to it or waits for it. */
+    private ActorRef<Object> started(ActorRef<Object> ref) {
+        ref.ready();
+        return ref;
     }
 
     /** {@code bytes} charges the positional values; the cell charges the named fields itself. */
@@ -11431,7 +11458,7 @@ public final class ActorRuntime implements AutoCloseable {
         }
         failRejectedAsyncSends.run();
         barrier.whenCompleteRuntime((ignored, failure) -> {
-            if (failure == null) cell.stop();
+            if (failure == null) cell.stopWhenStarted();
         });
         cell.schedule();
         return ref.done();
@@ -14561,6 +14588,8 @@ public final class ActorRuntime implements AutoCloseable {
         private final AtomicBoolean stopped = new AtomicBoolean();
         /** Set under lifecycleLock by gracefulStop; no further user admissions. */
         private boolean sealing;
+        /** Guarded by lifecycleLock: a graceful stop came while the actor was starting. */
+        private boolean stopsWhenStarted;
         // Lifetime-affine structured owner: never transferred before physical
         // finalization, even if the original group closes during cancellation.
         private final AtomicReference<ActorGroupId> managedByGroup = new AtomicReference<>();
@@ -15791,6 +15820,7 @@ public final class ActorRuntime implements AutoCloseable {
                 commitStep();
                 // Never under lifecycleLock, as for a start that does not wait.
                 if (ready && !ref.readyFuture.isDone()) ref.readyFuture.completeFromRuntime(null);
+                stopIfAsked();
                 return;
             }
             if (failure == null) commitStep();
@@ -16500,6 +16530,12 @@ public final class ActorRuntime implements AutoCloseable {
             return observerSnapshot;
         }
 
+        /** What get_ready() and await spawn report if nothing failed, but the actor never got ready. */
+        private ActorTerminatedException stoppedBeforeReady() {
+            return codeActorType == null ? new ActorTerminatedException(ref.id(), kind, null)
+                    : new ActorTerminatedException(ref.id(), kind, "actor " + codeActorType + " stopped before it was ready", null);
+        }
+
         /** What a program reads about the failure of one of its actors; null for an actor of the host. */
         private String sourceFailureText(Throwable terminal, ActorFailureNotice notice) {
             if (codeActorType == null) return null;
@@ -17048,7 +17084,7 @@ public final class ActorRuntime implements AutoCloseable {
             if (!ref.readyFuture.isDone()) {
                 ref.readyFuture.failFromRuntime(
                         terminal == null
-                                ? new ActorTerminatedException(ref.id(), kind, null)
+                                ? stoppedBeforeReady()
                                 : observerFailure);
             }
             if (terminal == null) ref.doneFuture.completeFromRuntime(null);
@@ -17740,9 +17776,10 @@ public final class ActorRuntime implements AutoCloseable {
                     if (startWaits && !startupCancelled) {
                         // Ready when its on_start is done, see runHook.
                     } else if (startupCancelled) {
-                        ref.readyFuture.failFromRuntime(terminated(ref));
+                        ref.readyFuture.failFromRuntime(stoppedBeforeReady());
                     } else {
                         ref.readyFuture.completeFromRuntime(null);
+                        stopIfAsked();
                     }
                 }
 
@@ -18451,6 +18488,26 @@ public final class ActorRuntime implements AutoCloseable {
 
         private void stop() {
             terminateTree(null, Ending.OWN);
+        }
+
+        /** A graceful stop: an actor of a program that is still starting first gets to the end of its on_start. */
+        private void stopWhenStarted() {
+            synchronized (lifecycleLock) {
+                stopsWhenStarted = programActor && codeExecutor != null && !stopped.get() && !forceKillFenced
+                        && !ref.readyFuture.isDone();
+                if (stopsWhenStarted) return;
+            }
+            stop();
+        }
+
+        /** After the actor got ready. A stop that came before has waited for that. */
+        private void stopIfAsked() {
+            boolean asked;
+            synchronized (lifecycleLock) {
+                asked = stopsWhenStarted;
+                stopsWhenStarted = false;
+            }
+            if (asked) stop();
         }
 
         private void cancel(ActorCancelledException cancellation) {
