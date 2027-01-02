@@ -8,6 +8,9 @@ on:
       - "src/main/java/dev/oreslang/compiler/StaticNominalAotCompiler.java"
       - "tools/SignalImportCheck.java"
       - "library/*/reactive.atto"
+      - "vendor/atto-stdlib/upstream/stdlib/*/reactive.atto"
+      - "vendor/atto-stdlib/lock.json"
+      - "pom.xml"
       - ".github/workflows/signal-frontend.yml"
 permissions:
   contents: read
@@ -28,9 +31,9 @@ jobs:
         run: |
           set -euo pipefail
           git init -q cases
-          git -C cases -c fetch.fsckObjects=true fetch -q --depth=1 --no-tags https://github.com/atto-lang/atto-platform-conformance.git aa986375c739b5857d56edee0750ee19c7273177
+          git -C cases -c fetch.fsckObjects=true fetch -q --depth=1 --no-tags https://github.com/atto-lang/atto-platform-conformance.git 50f020daf4d07d238225588e89d33c4f31848371
           git -C cases checkout -q --detach FETCH_HEAD
-          test "$(git -C cases rev-parse HEAD)" = aa986375c739b5857d56edee0750ee19c7273177
+          test "$(git -C cases rev-parse HEAD)" = 50f020daf4d07d238225588e89d33c4f31848371
           git -C cases rev-parse HEAD^{tree}
           git -C cases diff --exit-code HEAD
           git init -q spec
@@ -40,11 +43,13 @@ jobs:
           git -C spec rev-parse HEAD^{tree}
           git -C spec diff --exit-code HEAD
           mvn -B -ntp -Dmaven.test.skip=true compile dependency:build-classpath -Dmdep.outputFile=target/shared-stdlib-classpath
+          cmp vendor/atto-stdlib/lock.json target/classes/dev/oreslang/shared/lock.json
           for layer in core alloc std; do
+            cmp "library/$layer/reactive.atto" "target/classes/dev/oreslang/shared/$layer/reactive.atto"
             cmp "library/$layer/reactive.atto" "target/classes/dev/oreslang/lib/$layer/reactive.atto"
           done
       - name: Check direct JAR and Native Image outcomes
-        run: python3 cases/tools/reactive_jvm.py direct spec --native-image
+        run: node cases/tools/reactive_jvm.mjs direct spec --native-image
       - name: Check direct library import boundaries
         run: |
           set -euo pipefail
