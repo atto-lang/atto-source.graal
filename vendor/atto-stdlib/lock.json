@@ -1,8 +1,8 @@
 {
   "version": 1,
   "upstream": {
-    "commit": "08944878aae73494c9464f62ad14d3efd80bd914",
-    "tree": "c86134c19663d5aec7b5de5ab4dc2dc33001ad28"
+    "commit": "c31395cfe91cda86377dc25465ecd7ca7f06914a",
+    "tree": "dc9c90c0ce3e0085d4ee2ebe80a5b671a901926a"
   },
   "units": [
     {
@@ -54,6 +54,12 @@
       "extension": "vendor/atto-stdlib/extensions/alloc/arena.atto.inc",
       "extension_sha256": "31ba3f91d23c32cd496d3294a2fb1982a274d11c0b29815a7c0fdc1679d978d9",
       "output_sha256": "23f20de04745a5afee1ebdf6fef0d99bcb2ab1f73a6597e43ac3f1f5e56b4e69"
+    },
+    {
+      "source": "stdlib/alloc/bigint.atto",
+      "output": "stdlib/alloc/bigint.atto",
+      "source_sha256": "fd4086300293bccf709c741f15065cea65b76d5e4fae1b17ddb26172423ed5be",
+      "output_sha256": "fd4086300293bccf709c741f15065cea65b76d5e4fae1b17ddb26172423ed5be"
     },
     {
       "source": "stdlib/alloc/bitset.atto",
@@ -443,6 +449,12 @@
       "output": "library/core/deploy_upgrade.atto",
       "source_sha256": "87c2c70b1356606a228fdd536e4954402936538009bb8f96f19cfb4c72c20a25",
       "output_sha256": "87c2c70b1356606a228fdd536e4954402936538009bb8f96f19cfb4c72c20a25"
+    },
+    {
+      "source": "stdlib/core/distributed/delivery.atto",
+      "output": "stdlib/core/distributed/delivery.atto",
+      "source_sha256": "55ea068691fb017a0323bd35f507d3fec72f6f1e510a76ceee472f260ec1eaaf",
+      "output_sha256": "55ea068691fb017a0323bd35f507d3fec72f6f1e510a76ceee472f260ec1eaaf"
     },
     {
       "source": "stdlib/core/error.atto",
