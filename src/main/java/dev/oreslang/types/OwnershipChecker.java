@@ -260,6 +260,18 @@ public final class OwnershipChecker {
                         && checker.pendingTaskCaptures.get(task).isEmpty());
     }
 
+    /** What the linked compiler checked on this thread. */
+    static final class LinkedReport {
+        /** The callables of each file in checking order. */
+        final Map<Ast.Program, List<String>> order = new IdentityHashMap<>();
+        /** Those of the last file. If its check did not finish, the last one owns the error. */
+        List<String> last = List.of();
+        boolean finished = true;
+    }
+
+    /** Set only while {@link BorrowReportV1#reportLinked} runs the linked compiler. */
+    static final ThreadLocal<LinkedReport> LINKED_REPORT = new ThreadLocal<>();
+
     /** Called only after TypeChecker has proved which short forms create aliases. */
     public static Ast.Program check(
             Ast.Program program, Map<Ast.BindingStmt, String> validatedShortAliases) {
@@ -478,7 +490,16 @@ public final class OwnershipChecker {
                 if (linkedReads.contains(param)) checker.importedReadLoans.add(param);
             }
         }
+        LinkedReport report = LINKED_REPORT.get();
+        if (report != null) {
+            report.finished = false;
+            checker.borrowReportOrder = new ArrayList<>();
+            report.order.put(program, checker.borrowReportOrder);
+            report.last = checker.borrowReportOrder;
+            checker.borrowReportMethods = new LinkedHashMap<>();
+        }
         checker.validate(program);
+        if (report != null) report.finished = true;
         if (candidate != null && checker.visitedTypedParkingSites.size() != checker.typedParkingSites.size()) {
             throw error(E_LOAN_SUSPEND, "unvisited typed stdout runtime-parking site; linked ownership proof incomplete");
         }
@@ -995,9 +1016,20 @@ public final class OwnershipChecker {
             currentInstanceMethodOwner = method.isStatic() ? null : klass;
             Object previousParkingCallable = currentParkingCallable;
             currentParkingCallable = method;
+            Ast.ClassDecl previousInitializingClass = initializingClass;
+            Set<String> previousFixedWrites = constructorFixedFieldWrites;
             try {
-                checkBlock(receivedObject(klass, method, scope), scope, method.returnType());
+                boolean actorInit = ConstructorValInitialization.checksActorInit(klass, method);
+                if (actorInit) {
+                    initializingClass = klass;
+                    constructorFixedFieldWrites = new HashSet<>();
+                }
+                List<Ast.Stmt> body = receivedObject(klass, method, scope);
+                checkBlock(body, scope, method.returnType());
+                if (actorInit) ConstructorValInitialization.checkActorInit(klass, body);
             } finally {
+                initializingClass = previousInitializingClass;
+                constructorFixedFieldWrites = previousFixedWrites;
                 currentInstanceMethodOwner = previousInstanceOwner;
                 currentParkingCallable = previousParkingCallable;
                 scope.close();
@@ -9164,23 +9196,26 @@ public final class OwnershipChecker {
                 Ast.FieldDecl field = findField(klass, member.member(), new LinkedHashSet<>());
                 if (field == null) throw error(E_UNKNOWN, "unknown field '" + member.member() + "' on " + klass.name());
                 if (field.bindingKind() != Ast.BindingKind.LET) {
+                    String sourceField = dev.oreslang.ast.SealedActorState.sourceName(field.name());
                     boolean initializingFixedSlot =
                             field.initializer() == null
                             && klass == initializingClass
+                            && (klass.actorKind() == Ast.ActorKind.NONE
+                                    || dev.oreslang.ast.SealedActorState.isHidden(field.name()))
                             && member.receiver() instanceof Ast.NameExpr name
                             && name.name().equals("self");
                     if (!initializingFixedSlot) {
-                        throw error(E_MUTABILITY, "field '" + klass.name() + "." + member.member()
+                        throw error(E_MUTABILITY, "field '" + klass.name() + "." + sourceField
                                 + "' is immutable; declare the field with let to permit mutation");
                     }
                     // The syntactic ledger cannot establish single execution at a backedge.
                     if (loopDepth > 0 || repeatedConstructorExpressionDepth > 0) {
-                        throw error(E_MUTABILITY, "field '" + klass.name() + "." + member.member()
+                        throw error(E_MUTABILITY, "field '" + klass.name() + "." + sourceField
                                 + "' is immutable; constructor initialization in a loop body requires a single-execution proof");
                     }
                     if (constructorFixedFieldWrites == null
                             || !constructorFixedFieldWrites.add(member.member())) {
-                        throw error(E_MUTABILITY, "field '" + klass.name() + "." + member.member()
+                        throw error(E_MUTABILITY, "field '" + klass.name() + "." + sourceField
                                 + "' is immutable; constructor must initialize it at most once");
                     }
                 }
