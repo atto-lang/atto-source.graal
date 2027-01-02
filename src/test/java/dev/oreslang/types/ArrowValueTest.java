@@ -60,4 +60,48 @@ class ArrowValueTest {
                         + " set a <- n > 2 ? x : new Box(3); return a.value;")).getMessage();
         assertTrue(message.contains("E_COPY_GRAPH_UNPROVEN"), message);
     }
+
+    /** Inside a guard the arrow is read like any other value, for a local and for a state field. */
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "let int x = 0; set x <- s.count; set s.count <- x + 1;",
+            "let int x = 41; set s.count <- x; set s.count <- s.count + 1;",
+            "val int x = 42; set s.count <- x;",
+            "set s.count <- s.spare;",
+            "let int x = 0; if s.count > 0 then set x <- s.spare; set s.count <- x; fi",
+    })
+    void aGuardReadsAPlainPlaceAfterTheArrow(String body) {
+        assertEquals("42", actor("critical-write", body));
+    }
+
+    @Test
+    void aReadOnlyGuardStillCannotSetState() {
+        assertTrue(assertThrows(PolyglotException.class, () -> actor("critical-read", "set s.count <- s.spare;"))
+                .getMessage().contains("critical-read cannot assign state field 'count'"));
+    }
+
+    private static String actor(String guard, String body) {
+        var out = new java.io.ByteArrayOutputStream();
+        try (Context context = Context.newBuilder(OresLanguage.ID).allowAllAccess(false).out(out).build()) {
+            context.eval(OresLanguage.ID, """
+                    define serial actor Worker as
+                      state { let int count = 41; let int spare = 42; }
+                      receive(ActorMail<int> mail): void {
+                        self.handle_state(GUARD |s| -> { BODY });
+                        val n = self.handle_state(critical-read |s| -> s.count);
+                        self.send(n);
+                        self.end();
+                      }
+                    end
+                    pub async routine main(): void {
+                      val worker = spawn Worker();
+                      await worker.get_ready();
+                      worker.send(1);
+                      stdio.stdout.write((await worker.outputs.next()).value.unwrap().value);
+                      await worker.get_done();
+                    }
+                    """.replace("GUARD", guard).replace("BODY", body));
+        }
+        return out.toString(java.nio.charset.StandardCharsets.UTF_8);
+    }
 }
