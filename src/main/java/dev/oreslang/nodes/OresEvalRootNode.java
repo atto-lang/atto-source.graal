@@ -76,6 +76,8 @@ public final class OresEvalRootNode extends RootNode {
     public static final String INIT_ONLY_COMMAND = "__ores_internal_init_only__";
     public static final String MAIN_ONLY_COMMAND = "__ores_internal_main_only__";
     public static final String LINKED_EXIT_COMMAND = "__atto_internal_linked_exit__";
+    /** The same after a main that failed or was told to stop. */
+    public static final String FAILED_EXIT_COMMAND = "__atto_internal_failed_exit__";
     public static final String INVOKE_ROOT_PUBLIC_COMMAND = "__atto_internal_invoke_root_public__";
     public static final String INVOKE_PUBLIC_COMMAND = "__ores_internal_invoke_public__";
     public static final String REGISTER_IMPORT_COMMAND = "__ores_internal_register_import__";
@@ -222,6 +224,10 @@ public final class OresEvalRootNode extends RootNode {
 
         if (isControl(arguments, LINKED_EXIT_COMMAND)) {
             return context.drainLinkedExit(this);
+        }
+        if (isControl(arguments, FAILED_EXIT_COMMAND)) {
+            context.endFailedProgram(this);
+            return false;
         }
         Evaluator current = evaluator(context);
         if (isControl(arguments, LINK_ONLY_COMMAND)) {
@@ -2499,8 +2505,11 @@ public final class OresEvalRootNode extends RootNode {
             // MAIN_ONLY is already executing inside OresVM's ROOT_TASK.
             // Never park the CONTROL carrier on an async result here; the
             // enclosing root Task owns the wait and fresh-resume transition.
+            rootMain = main;
             return callFunction(main, List.of(arguments));
         }
+
+        private Ast.FunctionDecl rootMain;
 
         private Object invokePublic(String name, Object[] arguments) {
             Ast.FunctionDecl fn = findFunction(name, arguments.length);
@@ -5104,7 +5113,7 @@ public final class OresEvalRootNode extends RootNode {
                         expr.expression(), seen);
             }
             if (stmt instanceof Ast.DeferStmt defer) {
-                return expressionContainsPotentialSuspension(
+                return defer.waits() || expressionContainsPotentialSuspension(
                         defer.expression(), seen);
             }
             if (stmt instanceof Ast.BlockStmt block) {
@@ -5888,6 +5897,15 @@ public final class OresEvalRootNode extends RootNode {
                 return;
             }
             Ast.Expr defer = registration.delayed();
+            if (defer instanceof Ast.LambdaExpr waiting && waiting.suspends()) {
+                // `susp defer { … }`: a block of this function. A return ends only the cleanup.
+                runBlock(task, waiting.blockBody(), env, (owner, finished) -> runOneDefer(
+                        owner, env, defers,
+                        finished.kind() == SourceFlowKind.THROW
+                                ? mergeCleanupFailure(currentFlow, finished.failure()) : currentFlow,
+                        continuation));
+                return;
+            }
             evalSuspendableExpr(
                     task,
                     defer instanceof Ast.LambdaExpr
@@ -11727,6 +11745,14 @@ public final class OresEvalRootNode extends RootNode {
                     lexical.retired = true;
                     if (lexical.scope == null) done.accept(owner, flow);
                     else finishStructuredTaskScope(owner, lexical.scope, flow, false, true, done);
+                };
+            }
+            // Before its tasks are retired: their cleanup has a limit from now on.
+            if (function != null && function == rootMain) {
+                SourceFlowCont ended = continuation;
+                continuation = (owner, flow) -> {
+                    if (flow.kind() == SourceFlowKind.THROW) context.mainFailed(flow.failure());
+                    ended.accept(owner, flow);
                 };
             }
             if (function == null || !registersRecover(body)) {
