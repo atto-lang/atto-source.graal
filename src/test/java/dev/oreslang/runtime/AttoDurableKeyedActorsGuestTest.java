@@ -42,7 +42,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * so a message that was lost, repeated or reordered shows in what they compute.
  */
 @Timeout(180)
-final class AttoDurableKeyedActorsGuestTest {
+class AttoDurableKeyedActorsGuestTest {
     /** Adds the message and sends the total. 0 crashes after changing the state; a negative number is slow. */
     static final String COUNTER = """
             define actor Counter as
@@ -75,6 +75,12 @@ final class AttoDurableKeyedActorsGuestTest {
             """);
 
     @TempDir Path folder;
+
+    /** Where the store is; see {@link AttoTestStores}. */
+    String where(String name) { return folder.resolve(name).toString(); }
+    /** Another connection to the same tables. */
+    java.sql.Connection connect() throws Exception { return java.sql.DriverManager.getConnection("jdbc:sqlite:" + folder.resolve("actors.db")); }
+
     final List<AutoCloseable> open = new ArrayList<>();
 
     @AfterEach void closeAll() throws Exception {
@@ -149,7 +155,7 @@ final class AttoDurableKeyedActorsGuestTest {
     /** One host process's worth of owners: two nodes, a connection of its own and a table. */
     final class Host implements AutoCloseable {
         final List<Context> contexts = new ArrayList<>();
-        final SqliteDurableActorStore sqlite;
+        final SharedDurableActorStore real;
         final Faults store;
         final ExecutorService storage = Executors.newFixedThreadPool(4, task -> new Thread(task, "storage"));
         final Map<String, List<String>> outputs = new ConcurrentHashMap<>();
@@ -164,8 +170,8 @@ final class AttoDurableKeyedActorsGuestTest {
         Host(String source, int shards, String newer) throws Exception { this(source, source, shards, newer); }
 
         Host(String source, String sourceOfB, int shards, String newer) throws Exception {
-            sqlite = SqliteDurableActorStore.open(folder.resolve("actors.db"));
-            store = new Faults(sqlite);
+            real = AttoTestStores.open(where("actors.db"));
+            store = new Faults(real);
             nodes = List.of(link(contexts, "a", source), link(contexts, "b", sourceOfB));
             table = new AttoDurableKeyedActorsV1(store, storage, "tenant", "test", "Counter",
                     ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), shards,
@@ -179,7 +185,7 @@ final class AttoDurableKeyedActorsGuestTest {
         /** The store without the faults, which are not for several processes. */
         Host shared(String process, java.time.Duration lease) throws Exception {
             table.close();
-            table = new AttoDurableKeyedActorsV1(sqlite, storage, "tenant", "test", "Counter", ActorRuntime.ActorKind.SHARED,
+            table = new AttoDurableKeyedActorsV1(real, storage, "tenant", "test", "Counter", ActorRuntime.ActorKind.SHARED,
                     IsolatePolicy.developer(), table.shardCount(), nodes, (key, id, value) ->
                     outputs.computeIfAbsent(key, k -> Collections.synchronizedList(new ArrayList<>())).add(id + "=" + value))
                     .share(process, lease);
@@ -211,7 +217,7 @@ final class AttoDurableKeyedActorsGuestTest {
             table.close();
             storage.shutdown();
             assertTrue(storage.awaitTermination(30, TimeUnit.SECONDS));
-            sqlite.close();
+            AttoTestStores.close(real);
             for (Context context : contexts) context.close(true);
         }
     }
@@ -257,7 +263,7 @@ final class AttoDurableKeyedActorsGuestTest {
             h.tell("z", "m" + i, 1L);
         }
         // Telling y would also deliver the output that waits. So this looks at the file.
-        assertFalse(h.sqlite.enqueue(new DurableActorStore.Address("tenant", "test", "Counter", "y"),
+        assertFalse(h.real.enqueue(new DurableActorStore.Address("tenant", "test", "Counter", "y"),
                 new DurableActorStore.Inbound("m2", AttoDurableKeyedActorsV1.encode(2L))), "its output waits");
         assertEquals(Status.OK, h.tell("y", "m3", 3L));
         h.awaitOut("y", "m2/0=3", "m3/0=6");
@@ -793,8 +799,8 @@ final class AttoDurableKeyedActorsGuestTest {
         open.clear();
     }
 
-    private String storedState() throws Exception {
-        try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + folder.resolve("actors.db"));
+    String storedState() throws Exception {
+        try (var db = connect();
                 var row = db.createStatement().executeQuery(
                         "SELECT code_generation || '/' || state_version || '/' || hex(state) FROM durable_actors")) {
             assertTrue(row.next());
@@ -882,8 +888,8 @@ final class AttoDurableKeyedActorsGuestTest {
         assertTrue(problem.getMessage().contains(reason), problem.getMessage());
     }
 
-    private void sql(String statement) throws Exception {
-        try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + folder.resolve("actors.db"))) {
+    void sql(String statement) throws Exception {
+        try (var db = connect()) {
             assertTrue(db.createStatement().executeUpdate(statement) > 0);
         }
     }
@@ -941,10 +947,12 @@ final class AttoDurableKeyedActorsGuestTest {
 
     private AttoDurableKeyedActorsV1.UpgradeCheck check(String source, String newer) throws Exception {
         List<Context> contexts = new ArrayList<>();
-        try (SqliteDurableActorStore store = SqliteDurableActorStore.open(folder.resolve("actors.db"))) {
+        SharedDurableActorStore store = AttoTestStores.open(where("actors.db"));
+        try {
             return AttoDurableKeyedActorsV1.check(store, "tenant", "test", "Counter", link(contexts, "new", source).executor(),
                     newer == null ? null : link(contexts, "newer", newer).executor());
         } finally {
+            AttoTestStores.close(store);
             for (Context context : contexts) context.close(true);
         }
     }
@@ -1390,7 +1398,7 @@ final class AttoDurableKeyedActorsGuestTest {
         public static void main(String[] args) throws Exception {
             List<Context> contexts = new ArrayList<>();
             Path log = Path.of(args[1]);
-            var table = new AttoDurableKeyedActorsV1(SqliteDurableActorStore.open(Path.of(args[0])),
+            var table = new AttoDurableKeyedActorsV1(AttoTestStores.open(args[0]),
                     Executors.newSingleThreadExecutor(), "tenant", "test", "Counter",
                     ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), 4,
                     List.of(link(contexts, "a", args[2].equals("new") ? RENAMED : COUNTER),
@@ -1418,7 +1426,7 @@ final class AttoDurableKeyedActorsGuestTest {
     void killedAtRandomMomentsNoMessageIsLostOrAppliedTwice() throws Exception {
         long seed = Long.getLong("atto.durable.seed", System.nanoTime());
         Random random = new Random(seed);
-        Path db = folder.resolve("killed.db"), log = folder.resolve("killed.log");
+        Path log = folder.resolve("killed.log");
         int rounds = Integer.getInteger("atto.durable.kills", 4);
         long next = 1;
         int killed = 0;
@@ -1426,9 +1434,10 @@ final class AttoDurableKeyedActorsGuestTest {
             boolean last = round == rounds;
             Path errors = folder.resolve("child-" + round + ".err");
             Process child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                    "-D" + AttoTestStores.DATABASE + "=" + System.getProperty(AttoTestStores.DATABASE, ""),
                     "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC", "--enable-native-access=ALL-UNNAMED", "-cp",
                     System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
-                    Child.class.getName(), db.toString(), log.toString(), List.of("old", "both", "new", "both").get(round % 4))
+                    Child.class.getName(), where("killed.db"), log.toString(), List.of("old", "both", "new", "both").get(round % 4))
                     .redirectError(errors.toFile()).start();
             try (var in = child.inputReader(); var out = child.outputWriter()) {
                 assertEquals("ready", in.readLine(), () -> assertDoesNotThrow(() -> Files.readString(errors)));
