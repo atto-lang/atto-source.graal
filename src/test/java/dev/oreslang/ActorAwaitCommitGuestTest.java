@@ -43,7 +43,7 @@ final class ActorAwaitCommitGuestTest {
     /** The receive adds 10, waits for something that is there already, adds 100 and fails the first time. */
     private void keepsTheTen(String before, String wait, List<String> output) throws Exception {
         check("""
-                define actor Steps as
+                define serial actor Steps as
                   state { let int n = 0; }
                   susp receive(ActorMail<int> mail): void using state.read, state.write {
                     val int k = mail.value;
