@@ -88,6 +88,19 @@ public final class SealedActorState {
 
         public Ast.Expr value(Ast.Expr body) { return expression(body, Set.of()); }
 
+        /** A block whose last statement returns the value of the guard. */
+        public Ast.Expr valueBlock(List<Ast.Stmt> body) {
+            if (body.isEmpty() || !(body.getLast() instanceof Ast.ReturnStmt returned) || returned.value() == null) {
+                throw refused("a guard used as a value is a block that ends with 'return value;'");
+            }
+            Set<String> locals = new HashSet<>();
+            List<Ast.Stmt> before = new ArrayList<>();
+            for (Ast.Stmt stmt : body.subList(0, body.size() - 1)) before.add(statement(stmt, locals));
+            Ast.Expr value = expression(returned.value(), locals);
+            return before.isEmpty() ? value : new Ast.MatchExpr(new Ast.LiteralExpr(true), List.of(
+                    new Ast.MatchValueArm(new Ast.WildcardPattern(), null, before, value)));
+        }
+
         /** A body in statement position: a block, or a single assignment. */
         public Ast.BlockStmt statement(List<Ast.Stmt> body) {
             return new Ast.BlockStmt(block(body, Set.of()));

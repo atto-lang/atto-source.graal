@@ -20,7 +20,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** A {@code handle_state} body may loop and may name an element of a state field. */
+/** A {@code handle_state} body may loop, may name an element of a state field, and may end with a value. */
 @Timeout(120)
 final class ActorGuardLoopsGuestTest {
     @TempDir Path temp;
@@ -104,6 +104,30 @@ final class ActorGuardLoopsGuestTest {
                 List.of("actor Worker restarted after a failure: array/list/tuple index 2 outside length 2"));
     }
 
+    @Test void aBlockThatEndsWithAValue() throws Exception {
+        check(NUMBERS, """
+                val int total = self.handle_state(critical-write |s| -> { s.a.add(m); s.n = s.n + m; return s.n; });
+                val twice = self.handle_state(critical-read |s| -> {
+                  let int t = 0;
+                  for val x of s.a do t = t + x; done
+                  return t * 2;
+                });
+                stdio.println(to_string(total) + " " + to_string(twice));
+                """, List.of("1 2", "3 6", "6 12"), List.of());
+    }
+
+    @Test void aBlockWithAValueThatFailsIsUndone() throws Exception {
+        check(NUMBERS, """
+                val int total = self.handle_state(critical-write |s| -> {
+                  s.n = s.n + m;
+                  if m == 2 do s.n = s.a[9]; fi
+                  return s.n;
+                });
+                stdio.println(total);
+                """, List.of("1", "4"),
+                List.of("actor Worker restarted after a failure: array/list/tuple index 9 outside length 0"));
+    }
+
     private static void refused(String turn, String reason) {
         var failure = assertThrows(IllegalArgumentException.class,
                 () -> OresCompiler.parseAndTypeCheck(program(NUMBERS, turn)), turn);
@@ -121,5 +145,9 @@ final class ActorGuardLoopsGuestTest {
         refused("let Array<int> b = Array.of(1); self.handle_state(critical-write |s| -> { b[0] = s.n; });",
                 "only its state fields and its own locals");
         refused("val b = self.handle_state(critical-read |s| -> s)[0];", "cannot leave its guard");
+        refused("val b = self.handle_state(critical-read |s| -> { return s; });", "cannot leave its guard");
+        refused("val b = self.handle_state(critical-read |s| -> { val c = s.a; return c; });", "E_ACTOR_LOAN_ESCAPE");
+        refused("val b = self.handle_state(critical-write |s| -> { s.n = 1; });", "a block that ends with 'return value;'");
+        refused("val b = self.handle_state(critical-write |s| -> { if m > 1 do return 4; fi return s.n; });", "ReturnStmt is not allowed");
     }
 }
