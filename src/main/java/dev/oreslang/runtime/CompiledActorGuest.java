@@ -66,8 +66,9 @@ public final class CompiledActorGuest {
         if (control != null) actors.forEach((name, actor) -> control.offer(name, name, actor.cohort()));
     }
 
-    public static int run(String[] arguments, List<ActorDescriptor> actors, Main main) throws Exception {
-        return run(arguments, actors, main, utf8(FileDescriptor.out), utf8(FileDescriptor.err));
+    /** @param mainCode the SHA-256 of the code outside the actors, as the compiler prints it */
+    public static int run(String[] arguments, List<ActorDescriptor> actors, Main main, String mainCode) throws Exception {
+        return run(arguments, actors, main, mainCode, utf8(FileDescriptor.out), utf8(FileDescriptor.err));
     }
 
     /** Host entry for a suspending scalar program with no actor declarations.
@@ -103,7 +104,7 @@ public final class CompiledActorGuest {
         return new PrintStream(new FileOutputStream(descriptor), false, StandardCharsets.UTF_8);
     }
 
-    static int run(String[] arguments, List<ActorDescriptor> descriptors, Main main,
+    static int run(String[] arguments, List<ActorDescriptor> descriptors, Main main, String mainCode,
                    PrintStream stdout, PrintStream stderr) throws Exception {
         for (String argument : arguments)
             if (!CompiledControl.isOption(argument)) throw new IllegalArgumentException("unknown option " + argument);
@@ -115,6 +116,7 @@ public final class CompiledActorGuest {
         try (SharedCodeImageStore images = new SharedCodeImageStore(); OresVM vm = OresVM.create(Runnable::run);
              OresTimers timers = new OresTimers(vm.nioReadiness());
              CompiledControl control = CompiledControl.open(List.of(arguments), main.getClass())) {
+            if (control != null) control.mainCode(mainCode);
             ActorRuntime runtime = vm.createActorRuntime(policy, ActorRuntime.DispatcherConfig.defaults(),
                     ActorRuntime.TurnExecutor.direct());
             CompiledActorGuest host = new CompiledActorGuest(runtime, timers, images, descriptors, control, stdout, stderr);
@@ -143,10 +145,20 @@ public final class CompiledActorGuest {
     }
 
     public ActorRuntime.ActorRef<Object> spawn(String name, Object... arguments) {
+        return spawn(name, List.of(arguments), false, null);
+    }
+
+    /** Explicit supervision always uses the VM's managed workers group, also during live deployment. */
+    public ActorRuntime.ActorRef<Object> spawnWorker(String name, Integer mailboxCapacity, Object... arguments) {
+        return spawn(name, List.of(arguments), true, mailboxCapacity);
+    }
+
+    private ActorRuntime.ActorRef<Object> spawn(String name, List<Object> arguments, boolean workers, Integer mailboxCapacity) {
         Registration actor = actors.get(name);
         if (actor == null) throw new IllegalArgumentException("unknown compiled actor " + name);
-        if (actor.cohort() != null) return actor.cohort().spawn(List.of(arguments));
-        return runtime.spawnProgramActor(actor.kind(), actor.code(), name, List.of(arguments), Map.of());
+        if (actor.cohort() != null) return actor.cohort().spawn(arguments, workers, mailboxCapacity);
+        return workers ? runtime.spawnWorkersCodeActor(actor.kind(), actor.code(), name, arguments, mailboxCapacity)
+                : runtime.spawnProgramActor(actor.kind(), actor.code(), name, arguments, Map.of());
     }
 
     /** Refuses code that names an actor which this program does not have, or has with other values. */
@@ -183,10 +195,16 @@ public final class CompiledActorGuest {
     /** {@code stop! actor}: it handles what it has received, and then ends. */
     public void stop(ActorRuntime.ActorRef<Object> actor) { runtime.gracefulStop(actor); }
 
+    public void emit(Object value) { runtime.emitCurrentActorOutput(value); }
+
+    public void end() { runtime.endCurrentActor(); }
+
     /** One whole line, in the order of the calls. A reader that is slow slows its writers down. */
-    public void println(String text) {
+    public void println(String text) { write(text + "\n"); }
+
+    public void write(String text) {
         synchronized (stdout) {
-            stdout.print(text + "\n");
+            stdout.print(text);
             stdout.flush();
         }
     }

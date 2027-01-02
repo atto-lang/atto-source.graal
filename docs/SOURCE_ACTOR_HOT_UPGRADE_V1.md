@@ -65,6 +65,10 @@ begins.
   back has to be declared. Later, `ActorUpgrade.orKeptState(n)` takes the kept state if the
   present one cannot be carried back and at most `n` changes are lost.
 - **Another upgrade during a trial:** the actor still keeps its oldest state.
+- **A third version that waits while the new code fails for good:** it comes before the old
+  code. The actor starts again on it, with its last committed state, and the trial goes on.
+  Waiting messages that it cannot read are counted as rejected by that upgrade. If the state
+  does not get there, or the third version does not start, the actor goes back as above.
 - **End of the trial:** 100 finished messages and 60 seconds without a failure, or the
   version is promoted.
 
@@ -241,6 +245,23 @@ atto-deploy inspect --service shop          # arguments  customer:String,number:
 atto-deploy stage   --service shop --cohort Cart --image cart.image --sha256 HEX --key-argument customer
 atto-deploy canary  --service shop --cohort Cart --steps 1,10,100 --samples 500 --step-timeout 60
 ```
+
+`scripts/atto-java` starts the same compilers for `atto-deploy`, which then builds the images
+itself and finds out what has changed:
+
+```sh
+export ATTO_JAVA=.../scripts/atto-java ATTO_JAVA_CLASSPATH=target/classes:...
+atto-deploy changed --service shop --source shop.atto --compiler atto-java
+atto-deploy release --service shop --from old/shop.atto --source shop.atto --compiler atto-java
+```
+
+- `atto-java print-actor-code-v1 SOURCE` prints a SHA-256 for the code of each actor type and
+  for the code outside the actors, and who sends what to whom. Comments and the place of the
+  file do not count.
+- `inspect` shows the same digests: `main_code`, and `stable_code` and `candidate_code` for
+  each type.
+- An `ActorRef<T>` says which messages it takes, not which actor it is. So a send counts for
+  every type that takes those messages, and `release` can be stricter than needed.
 
 - **Cohorts:** each type of actor in the program is one. It covers all its actors, now
   and later.
