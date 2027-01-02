@@ -91,7 +91,8 @@ final class SharedFileProgramsTest {
             try (BufferedReader lines = process.inputReader()) {
                 for (String line = lines.readLine(); line != null; line = lines.readLine()) {
                     out.append(line).append('\n');
-                    if (line.equals(header.stop())) process.destroy();
+                    // Process.destroy() would also close the output that is read here.
+                    if (line.equals(header.stop())) process.toHandle().destroy();
                 }
             }
             assertTrue(process.waitFor(120, TimeUnit.SECONDS), "the program does not end");
