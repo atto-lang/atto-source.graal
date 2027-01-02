@@ -846,7 +846,7 @@ public final class TypeChecker {
         program = lowerSealedActorState(program);
         rejectUnloweredCheckedEffects(program);
         NamedLifetimeSelectorProfile.check(program);
-        program = AnnotationExpander.expand(program);
+        program = AnnotationExpander.expand(dev.oreslang.compiler.FileConstants.expand(program));
         NamedLifetimeSelectorProfile.check(program);
         // Expansion can synthesize declarations; recheck before type or
         // structural projection can discard newly introduced effect rows.
@@ -978,7 +978,7 @@ public final class TypeChecker {
         rejectExtensions(program);
         rejectUnloweredCheckedEffects(program);
         NamedLifetimeSelectorProfile.check(program);
-        program = AnnotationExpander.expand(program);
+        program = AnnotationExpander.expand(dev.oreslang.compiler.FileConstants.expand(program));
         NamedLifetimeSelectorProfile.check(program);
         rejectUnloweredCheckedEffects(program);
         ReturnCleanupChecker.check(program);
@@ -1036,7 +1036,7 @@ public final class TypeChecker {
         java.util.Objects.requireNonNull(linkedFunctions, "linkedFunctions");
         rejectExtensions(source);
         rejectUnloweredCheckedEffects(source);
-        source = AnnotationExpander.expand(source);
+        source = AnnotationExpander.expand(dev.oreslang.compiler.FileConstants.expand(source));
         rejectUnloweredCheckedEffects(source);
         ReturnCleanupChecker.check(source);
         ThreadUseChecker.check(source);
@@ -1251,7 +1251,7 @@ public final class TypeChecker {
             rejectUnloweredCheckedInterfaceEffects(linked);
         }
         NamedLifetimeSelectorProfile.check(program);
-        program = AnnotationExpander.expand(program);
+        program = AnnotationExpander.expand(dev.oreslang.compiler.FileConstants.expand(program));
         NamedLifetimeSelectorProfile.check(program);
         // Expansion can synthesize declarations; recheck before type or
         // structural projection can discard newly introduced effect rows.

@@ -27,7 +27,7 @@ public final class Ast {
     }
 
     public enum ExportScope { PUBLIC, PACKAGE }
-    public enum ExportKind { CLASS, FNC, ROUTINE, ACTOR, INTERFACE, TRAIT, TYPE }
+    public enum ExportKind { CLASS, FNC, ROUTINE, ACTOR, INTERFACE, TRAIT, TYPE, CONST }
     /** Compile-time export authority, resolved after collecting every file-root declaration. */
     public record ExportDecl(String name, ExportScope scope, ExportKind kind) {
         public ExportDecl {
@@ -36,12 +36,24 @@ public final class Ast {
         }
     }
 
+    /**
+     * {@code define const int limit = 5;} in a file or, if {@code module} is not null, in that module.
+     * FileConstants puts the value in place of every use before any check.
+     */
+    public record ConstDecl(String module, String name, TypeRef type, Expr value, Visibility visibility,
+                            boolean fileOnly) { }
+
     public record Program(String namespace, List<ImportDecl> imports, List<ModuleDecl> modules,
-                          List<ExportDecl> exports) {
+                          List<ExportDecl> exports, List<ConstDecl> constants) {
         public Program {
+            constants = List.copyOf(constants);
             imports = List.copyOf(imports);
             modules = List.copyOf(modules);
             exports = List.copyOf(exports);
+        }
+        public Program(String namespace, List<ImportDecl> imports, List<ModuleDecl> modules,
+                       List<ExportDecl> exports) {
+            this(namespace, imports, modules, exports, List.of());
         }
         public Program(String namespace, List<ImportDecl> imports, List<ModuleDecl> modules) {
             this(namespace, imports, modules, List.of());
@@ -51,7 +63,9 @@ public final class Ast {
     }
 
     public enum ImportKind {
-        MODULE, ACTOR, CLASS, FUNCTION, INTERFACE, CONTRACT, TRAIT, STRUCT, TYPE, TYPES, ALL;
+        MODULE, ACTOR, CLASS, FUNCTION, INTERFACE, CONTRACT, TRAIT, STRUCT, TYPE, TYPES, ALL,
+        /** FileConstants resolves these imports and removes them. */
+        CONST;
 
         /** Whether the imported name is a class, or a struct, which is checked and run as one. */
         public boolean isClass() { return this == CLASS || this == STRUCT; }

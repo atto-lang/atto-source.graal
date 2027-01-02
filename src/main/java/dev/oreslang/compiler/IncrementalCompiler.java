@@ -218,7 +218,7 @@ public final class IncrementalCompiler {
 
         Map<String, String> hashes = new LinkedHashMap<>();
         Map<String, String> abiHashes = new LinkedHashMap<>();
-        Map<String, Ast.Program> parsed = new LinkedHashMap<>();
+        Map<String, Ast.Program> read = new LinkedHashMap<>();
         Map<String, ParsedUnit> stagedParsed = new LinkedHashMap<>();
         LinkedHashSet<String> reparsed = new LinkedHashSet<>();
 
@@ -248,14 +248,24 @@ public final class IncrementalCompiler {
                 reparsed.add(id);
             }
             stagedParsed.put(id, unit);
-            parsed.put(id, unit.program());
+            read.put(id, unit.program());
         }
-        if (BuiltInPairs.usedInAny(parsed)) {
+        if (BuiltInPairs.usedInAny(read)) {
             stagedParsed.replaceAll((id, unit) -> BuiltInPairs.usedIn(unit.program()) ? unit
                     : new ParsedUnit(unit.sourceDigest(), BuiltInPairs.declaredIn(unit.rawProgram()),
                             BuiltInPairs.declaredIn(unit.program())));
-            stagedParsed.forEach((id, unit) -> parsed.put(id, unit.program()));
+            stagedParsed.forEach((id, unit) -> read.put(id, unit.program()));
         }
+
+        Map<String, String> foreignConstants = new LinkedHashMap<>();
+        Map<String, Ast.Program> parsed = FileConstants.expand(read, (unit, imported) -> {
+            try {
+                return ImportGraph.resolveImportUnitId(unit, imported, normalized.keySet(), normalizedImportResolutions);
+            } catch (IllegalArgumentException unresolved) {
+                if (imported.kind() == Ast.ImportKind.CONST) throw unresolved;
+                return null; // the import checks below report it
+            }
+        }, foreignConstants);
 
         // Revalidate the complete current package snapshot before any cache
         // reuse or per-file type checking. Metadata only: no executable slots.
@@ -372,7 +382,9 @@ public final class IncrementalCompiler {
                 if (readSlots.contains(original)) readSlots.add(linked);
             });
         } while (!settled);
-        exportsById.keySet().forEach(id -> abiHashes.put(id, abiDigest(parsed.get(id), readSlots, writers)));
+        exportsById.keySet().forEach(id -> abiHashes.put(id, abiDigest(parsed.get(id), readSlots, writers)
+                // The values of imported constants are part of this file's code.
+                + foreignConstants.getOrDefault(id, "")));
 
         LinkedHashSet<String> dirty = new LinkedHashSet<>();
         LinkedHashSet<String> abiChanged = new LinkedHashSet<>();

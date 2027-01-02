@@ -236,6 +236,42 @@ public final class Parser {
     private record ForwardType(Token.Type kind, String name, Ast.Visibility visibility,
                                List<String> generics) { }
     // Identity-bound parser provenance, not a spelling-based name allowlist.
+    private final List<Ast.ConstDecl> constants = new ArrayList<>();
+    /** Names of `export pub const name;`, which may stand before the constant. */
+    private final java.util.Map<String, Token> exportedConstants = new java.util.LinkedHashMap<>();
+    /** The module whose members are read now; null is the file. */
+    private String constantHome;
+
+    private void publishExportedConstants() {
+        exportedConstants.forEach((name, at) -> {
+            for (int i = 0; i < constants.size(); i++) {
+                Ast.ConstDecl each = constants.get(i);
+                if (each.module() != null || !each.name().equals(name)) continue;
+                if (each.fileOnly()) throw error(at, "E_EXPORT: const " + name + " is internal");
+                constants.set(i, new Ast.ConstDecl(null, name, each.type(), each.value(), Ast.Visibility.PUBLIC, false));
+                return;
+            }
+            throw error(at, "E_EXPORT: this file declares no const " + name);
+        });
+    }
+
+    /** {@code const int limit = 5;} after {@code define}; also with `as`, `limit: int` or no type. */
+    private void parseConstant(List<Ast.Annotation> annotations, Modifiers modifiers) {
+        consume(CONST, "expected const");
+        validateOnlyVisibilityModifiers(modifiers, "constants");
+        rejectDiscardedDeclarationAnnotations(annotations, "constants");
+        if (check(MUT)) throw error(peek(), "E_GLOBAL_MUTABLE: a top-level constant cannot be `mut`");
+        Ast.TypeRef type = null;
+        if (!(check(IDENT) && (checkNext(COLON) || checkNext(EQUAL) || checkNext(AS)))) type = parseTypeRef();
+        String name = consume(IDENT, "expected a name for the constant").lexeme();
+        if (type == null && match(COLON)) type = parseTypeRef();
+        if (!match(AS)) consume(EQUAL, "expected '=' or 'as' and a value for the constant");
+        Ast.Expr value = parseExpression();
+        consume(SEMICOLON, "expected ';' after the constant");
+        constants.add(new Ast.ConstDecl(constantHome, name, type, value, modifiers.visibility,
+                modifiers.visibilitySeen && modifiers.visibility == Ast.Visibility.PRIVATE));
+    }
+
     private final java.util.Set<Ast.Decl> explicitlyPrivate =
             java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private <T extends Ast.Decl> T recordVisibility(T declaration, Modifiers modifiers) {
@@ -1468,6 +1504,10 @@ public final class Parser {
                     pendingEnumMethods.clear();
                     continue;
                 }
+                if (check(CONST)) {
+                    parseConstant(annotations, modifiers);
+                    continue;
+                }
                 rejectUnimplementedInvertedAggregate();
                 throw error(previous(), "expected module, class, enum, interface, trait, type, fnc, or routine after 'define'");
             }
@@ -1562,11 +1602,13 @@ public final class Parser {
                 throw error(t, "compile-time Pattern name cannot escape or be shadowed");
         }
         validateExports(exports, rootDeclarations);
+        publishExportedConstants();
         if (!rootDeclarations.isEmpty()) {
             modules.add(new Ast.ModuleDecl(ROOT_MODULE, rootMarkers, List.of(), rootDeclarations));
         }
-        if (modules.isEmpty() && imports.stream().anyMatch(dev.oreslang.imports.ImportRules::isReexport)) {
-            // A facade file may do nothing but publish other files' declarations.
+        if (modules.isEmpty() && (!constants.isEmpty()
+                || imports.stream().anyMatch(dev.oreslang.imports.ImportRules::isReexport))) {
+            // A file may hold only constants, or only publish other files' declarations.
             modules.add(new Ast.ModuleDecl(ROOT_MODULE, List.of(), List.of(), List.of()));
         }
         if (modules.isEmpty()) throw error(peek(), "a source file must define at least one module or top-level declaration");
@@ -1594,7 +1636,8 @@ public final class Parser {
         }
         modules = modules.stream().map(Parser::completeForwardActors).toList();
         return StaticProxySynthesis.expand(
-                FunctionalLocalStreamLowering.lower(LocalStdinFlowLowering.lower(new Ast.Program(namespace, imports, modules, exports))), staticProxyTargets, staticProxyInterceptors);
+                FunctionalLocalStreamLowering.lower(LocalStdinFlowLowering.lower(new Ast.Program(namespace, imports, modules, exports,
+                        constants))), staticProxyTargets, staticProxyInterceptors);
     }
 
     /** `export pub Foo;` and `export pub[pkg] class Bar;` are file-level declarations. */
@@ -1617,12 +1660,18 @@ public final class Parser {
         else if (match(INTERFACE)) kind = Ast.ExportKind.INTERFACE;
         else if (match(TRAIT)) kind = Ast.ExportKind.TRAIT;
         else if (match(TYPE)) kind = Ast.ExportKind.TYPE;
+        else if (match(CONST)) kind = Ast.ExportKind.CONST;
         String name = consume(IDENT, "expected a declaration name after export").lexeme();
         if (check(AS) || check(COMMA) || check(FROM)) {
             parseReexport(name, scope, kind, at, imports);
             return;
         }
         consume(SEMICOLON, "export declaration requires ';'");
+        if (kind == Ast.ExportKind.CONST) {
+            if (scope != Ast.ExportScope.PUBLIC) throw error(at, "this compiler cannot export a const with pub[pkg] yet");
+            exportedConstants.put(name, at);
+            return;
+        }
         exports.add(new Ast.ExportDecl(name, scope, kind));
     }
 
@@ -1631,8 +1680,8 @@ public final class Parser {
                                List<Ast.ImportDecl> imports) {
         if (kind == null) throw error(at, "a re-export names its kind: export pub fnc " + name + " from ...");
         if (scope != Ast.ExportScope.PUBLIC) throw error(at, "this compiler cannot re-export with pub[pkg] yet");
-        if (kind != Ast.ExportKind.FNC && kind != Ast.ExportKind.CLASS) {
-            throw error(at, "this compiler re-exports only fnc and class declarations");
+        if (kind != Ast.ExportKind.FNC && kind != Ast.ExportKind.CLASS && kind != Ast.ExportKind.CONST) {
+            throw error(at, "this compiler re-exports only fnc, class and const declarations");
         }
         java.util.LinkedHashMap<String, String> published = new java.util.LinkedHashMap<>();
         while (true) {
@@ -1649,7 +1698,11 @@ public final class Parser {
         String path = consume(STRING, "expected a quoted file path in re-export").lexeme();
         if (!isFileSource(path)) throw error(previous(), "a re-export names a file of the same package");
         consume(SEMICOLON, "re-export requires ';'");
-        Ast.ImportKind imported = kind == Ast.ExportKind.FNC ? Ast.ImportKind.FUNCTION : Ast.ImportKind.CLASS;
+        Ast.ImportKind imported = switch (kind) {
+            case FNC -> Ast.ImportKind.FUNCTION;
+            case CONST -> Ast.ImportKind.CONST;
+            default -> Ast.ImportKind.CLASS;
+        };
         published.forEach((as, source) -> {
             var reexport = new Ast.ImportDecl(imported, List.of(source), false,
                     dev.oreslang.imports.ImportRules.REEXPORT_PREFIX + as, path);
@@ -1823,7 +1876,7 @@ public final class Parser {
      * {@code extension} remains an ordinary selected name after another kind.
      */
     private boolean extensionImportAhead() {
-        if (typeAt(current) == LPAREN) return true;
+        if (typeAt(current) == LPAREN || constKindAt(current)) return true;
         for (int at = current; ; at++) {
             Token.Type type = typeAt(at);
             if (type == FROM || type == STRING || type == SEMICOLON || type == EOF) return false;
@@ -1835,6 +1888,12 @@ public final class Parser {
         Token.Type next = typeAt(at + 1);
         return typeAt(at) == IDENT && tokens.get(at).lexeme().equals("extension")
                 && (next == IDENT || next == LPAREN || next == LBRACKET);
+    }
+
+    /** {@code const} or, for several names, {@code consts}. */
+    private boolean constKindAt(int at) {
+        return typeAt(at) == CONST
+                || typeAt(at) == IDENT && tokens.get(at).lexeme().equals("consts") && typeAt(at + 1) == IDENT;
     }
 
     /** The kind that starts a clause at the cursor, which moves past it; null when a name follows instead. */
@@ -1849,6 +1908,7 @@ public final class Parser {
         if (match(TYPE)) return Ast.ImportKind.TYPE;
         if (match(TYPES)) return Ast.ImportKind.TYPES;
         if (match(MODULE)) return Ast.ImportKind.MODULE;
+        if (constKindAt(current) && advance() != null) return Ast.ImportKind.CONST;
         return null;
     }
 
@@ -1885,12 +1945,12 @@ public final class Parser {
         if (grouped) consume(RPAREN, "expected ')' after grouped imports");
         Token from = consume(FROM, "expected 'from' in import");
         String library = matchLibraryName();
-        if (library == null && !check(STRING)) throw error(from, "E_UNSUPPORTED: this compiler imports extensions and grouped names from files only");
+        if (library == null && !check(STRING)) throw error(from, "E_UNSUPPORTED: this compiler imports extensions, constants and grouped names from files only");
         String path = library == null ? advance().lexeme() : libraryPath(library);
         if (path.isBlank()) throw error(previous(), "import path cannot be empty");
         if (path.startsWith(dev.oreslang.imports.ImportRules.JAVA_PREFIX)
                 || path.startsWith(dev.oreslang.imports.ImportRules.PACKAGE_PREFIX)) {
-            throw error(previous(), "E_UNSUPPORTED: this compiler imports extensions and grouped names from files only");
+            throw error(previous(), "E_UNSUPPORTED: this compiler imports extensions, constants and grouped names from files only");
         }
         consume(SEMICOLON, "expected ';' after import");
         List<Ast.ImportDecl> result = new ArrayList<>();
@@ -1913,7 +1973,7 @@ public final class Parser {
     }
 
     private boolean importClauseAt(int at) {
-        return extensionKindAt(at) || switch (typeAt(at)) {
+        return extensionKindAt(at) || constKindAt(at) || switch (typeAt(at)) {
             case FNC, CLASS, ACTOR, INTERFACE, CONTRACT, TRAIT, STRUCT, TYPE, TYPES, MODULE, NAMESPACE -> true;
             default -> false;
         };
@@ -2259,6 +2319,7 @@ public final class Parser {
      */
     private Ast.ModuleDecl parseModule(List<Ast.Annotation> annotations, Ast.Visibility visibility) {
         int start = current;
+        int earlier = constants.size();
         List<Token> written = new ArrayList<>(tokens);
         Ast.ModuleDecl module = parseModuleOnce(annotations, visibility);
         java.util.Map<String, String> names = new java.util.HashMap<>();
@@ -2273,6 +2334,7 @@ public final class Parser {
         tokens.addAll(written);
         nameModuleEnums(tokens.subList(start, end), names);
         current = start;
+        constants.subList(earlier, constants.size()).clear();
         moduleEnums = names;
         try {
             return parseModuleOnce(annotations, visibility);
@@ -2326,6 +2388,7 @@ public final class Parser {
         // Resolve forward references against the completed module before
         // requesting any file-root Pair, Entry or Error prelude declarations.
         var outerProducts = usedPreludeProducts;
+        constantHome = name;
         usedPreludeProducts = new java.util.LinkedHashSet<>();
         try {
             while (!check(closing) && !check(EOF)) {
@@ -2340,6 +2403,7 @@ public final class Parser {
         } finally {
             usedPreludeProducts = outerProducts;
             moduleForwards = enclosing;
+            constantHome = null;
         }
         return new Ast.ModuleDecl(name, annotations, contracts, declarations, visibility);
     }
@@ -2539,6 +2603,10 @@ public final class Parser {
             // scope or changes the callable's public symbol identity.
             if (check(FNC) || check(ROUTINE) || looksLikeReturnFirstCallableHead(true) || looksLikeReceiverlessReturnFirstMethodHead()) {
                 return parseDeclarationAfterModifiers(annotations, modifiers);
+            }
+            if (check(CONST)) {
+                parseConstant(annotations, modifiers);
+                return null;
             }
             rejectUnimplementedInvertedAggregate();
             throw error(previous(), "expected class, interface, trait, type, fnc, or routine after 'define'");
