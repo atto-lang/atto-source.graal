@@ -60,6 +60,7 @@ import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -3174,6 +3175,40 @@ public final class OresEvalRootNode extends RootNode {
                 task.lambdaEnvironment = captured;
                 return startSourceTask(task, true);
             }, givesFuture, true, true, null);
+        }
+
+        private final Map<Ast.LambdaExpr, Set<String>> setByLambda =
+                java.util.Collections.synchronizedMap(new IdentityHashMap<>());
+
+        /** The names that the body of a lambda, or a lambda in it, sets. */
+        private Set<String> setByLambda(Ast.LambdaExpr lambda) {
+            Set<String> names = setByLambda.get(lambda);
+            if (names == null) {
+                names = new HashSet<>();
+                collectSetNames(lambda, names);
+                setByLambda.put(lambda, names);
+            }
+            return names;
+        }
+
+        private static void collectSetNames(Object node, Set<String> names) {
+            if (node instanceof Ast.AssignExpr assignment && assignment.target() instanceof Ast.NameExpr target) {
+                names.add(target.name());
+            }
+            if (node instanceof java.util.Collection<?> items) {
+                for (Object item : items) collectSetNames(item, names);
+                return;
+            }
+            if (!(node instanceof Record record)) return;
+            for (java.lang.reflect.RecordComponent component : record.getClass().getRecordComponents()) {
+                Class<?> type = component.getType();
+                if (type.isPrimitive() || type == String.class || type.isEnum()) continue;
+                try {
+                    collectSetNames(component.getAccessor().invoke(record), names);
+                } catch (ReflectiveOperationException failure) {
+                    throw new IllegalStateException("cannot read " + record.getClass(), failure);
+                }
+            }
         }
 
         /** A lambda that declares a Future result carries that boundary from birth. */
@@ -15325,6 +15360,7 @@ public final class OresEvalRootNode extends RootNode {
                 // nlex discards captured values and private-member authority,
                 // but MUST preserve declaration-origin lexical isolation.
                 Env captured = nonLexical ? env.lexicalBoundaryOnly() : env.snapshot();
+                if (!nonLexical) captured.ownWhatIsOnlyRead(() -> setByLambda(lambda));
                 if (lambda.suspends()) return suspendingLambda(lambda.suspendingAsWritten(), captured, nonLexical);
                 return lambdaCallable(lambda, given -> {
                     List<Object> args = lambda.discardsRest() ? List.of() : given;
@@ -20608,6 +20644,27 @@ public final class OresEvalRootNode extends RootNode {
             // shared exactly as in the old shallow lexical snapshot.
             cp.slots = slots.size() <= 1 ? slots : new HashMap<>(slots);
             return cp;
+        }
+
+        /**
+         * Gives this snapshot its own copy of each variable that the lambda does
+         * not set, so that it keeps the value from when the lambda was made
+         * (atto-spec decisions/2027-01-01-objects-in-lambdas.md, rule 2).
+         */
+        private void ownWhatIsOnlyRead(java.util.function.Supplier<Set<String>> setByLambda) {
+            Set<String> set = null;
+            for (Env at = this; at != null; at = at.parent) {
+                for (Map.Entry<String, Slot> entry : at.slots.entrySet()) {
+                    Slot slot = entry.getValue();
+                    // A name without a value yet is the lambda itself.
+                    if (slot.kind != Ast.BindingKind.LET || slot.value == MISSING) continue;
+                    if (set == null) set = setByLambda.get();
+                    if (set.contains(entry.getKey())) continue;
+                    Slot own = new Slot(slot.value, slot.kind, slot.staticClassView);
+                    if (at.slots.size() > 1) entry.setValue(own);
+                    else at.slots = java.util.Collections.singletonMap(entry.getKey(), own);
+                }
+            }
         }
 
         private record MovedTaskSlot(Slot slot, Object value) { }
