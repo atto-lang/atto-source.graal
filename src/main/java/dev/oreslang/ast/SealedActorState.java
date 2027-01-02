@@ -155,6 +155,10 @@ public final class SealedActorState {
                         && owner.name().equals("Integer") && !binder.equals("Integer") && !locals.contains("Integer") ->
                         new Ast.CallExpr(call.callee(),
                                 call.arguments().stream().map(argument -> expression(argument, locals)).toList());
+                // `set x <- s.count`: an arrow only marks how the value is handed over.
+                case Ast.RuntimeCallExpr arrow when arrow.operation().equals("$binding_transfer")
+                        && arrow.arguments().size() == 1 -> new Ast.RuntimeCallExpr(arrow.operation(),
+                                List.of(expression(arrow.arguments().getFirst(), locals)));
                 default -> throw unsupported(expr);
             };
         }
