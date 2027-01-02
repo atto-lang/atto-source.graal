@@ -221,6 +221,8 @@ jobs:
         run: bash scripts/run-replay-video-aot-smoke.sh
       - name: Load packaged native stdlib under AOT
         run: ./target/ores-aot --mode=aot --platform=linux examples/native-core-library.ores
+      - name: Run the file programs with the AOT image
+        run: mvn -B -ntp -Dtest=SharedFileProgramsTest -Datto.files.image=target/ores-aot test
       - name: Read standard input with the AOT image
         run: |
           code=0
