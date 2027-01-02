@@ -463,7 +463,7 @@ final class CompiledActorDeployTest {
         assertEquals(3000, running.lines().stream().map(line -> line.replaceAll(" v[12] ", " ")).distinct().count());
     }
 
-    /** One is nearly always being started, so each command meets one. */
+    /** One is nearly always being started, so each command meets one. Never more, or a slow JVM would collect them. */
     @Test void actorsThatAreJustStartingHoldNothingUp() throws Exception {
         String program = """
                 define actor Heavy as
@@ -477,11 +477,11 @@ final class CompiledActorDeployTest {
                   receive(ActorMail<int> mail): void { stdio.println("v1 " + to_string(mail.value)); return; }
                 end
                 pub susp fnc main(): int {
-                  for (let int i = 0; i < 20000; set i <- i + 1) {
+                  for (let int i = 0; i < 200000; set i <- i + 1) {
                     val heavy = spawn Heavy(i);
                     heavy.send(i);
                     stop! heavy;
-                    await sleep(1ms);
+                    await heavy.get_done();
                   }
                   return 0;
                 }
