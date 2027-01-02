@@ -736,7 +736,8 @@ public final class Parser {
     }
 
     public static Ast.Program parse(String source) {
-        return new Parser(ContextualIntLowering.lower(new Lexer(source).scan())).parseProgram();
+        return new Parser(ContextualIntLowering.lower(
+                ClosedStructLowering.lower(new Lexer(source).scan()))).parseProgram();
     }
 
     /** Explicit draft v1/v2 source grammar. This is a real parser entrypoint,
@@ -872,6 +873,7 @@ public final class Parser {
                         + ": source trap/throw requires checked Error identity and ordinary throw lowering");
             }
         }
+        if (!pureConditionals && !listProfile) scanned = ClosedStructLowering.lower(scanned);
         Parser parser = new Parser(scanned, null, true, false);
         parser.strictStaticTemplateKeys = true;
         parser.pureConditionals = pureConditionals;
@@ -958,7 +960,7 @@ public final class Parser {
     }
 
     public static ParseResult parseWithWarnings(String source) {
-        Parser parser = new Parser(new Lexer(source).scan());
+        Parser parser = new Parser(ClosedStructLowering.lower(new Lexer(source).scan()));
         Ast.Program program = parser.parseProgram();
         return new ParseResult(program, parser.warnings);
     }
@@ -977,6 +979,13 @@ public final class Parser {
         if (ActorProtocolTypestateV1.containsProtocol(tokens)) {
             ActorProtocolTypestateV1.Catalog protocol =
                     UnarySessionPreflight.declarations(tokens);
+            if (ProtocolSessions.admits(protocol)) {
+                Parser clients = new Parser(ProtocolSessions.expand(protocol, tokens),
+                        attoCallableVersion, canonicalAttoSource, false);
+                Ast.Program parsed = clients.parseProgram();
+                warnings.addAll(clients.warnings);
+                return ProtocolSessions.lower(protocol, parsed);
+            }
             List<Token> withoutProtocol =
                     ActorProtocolTypestateV1.withoutProtocolPrelude(tokens);
             UnarySessionPreflight.check(protocol, withoutProtocol);
@@ -1987,8 +1996,7 @@ public final class Parser {
             String unit = path.substring(path.lastIndexOf('/') + 1);
             String alias = match(AS) ? consumeImportAlias("expected namespace alias") : unit;
             consume(SEMICOLON, "expected ';' after library import");
-            return new Ast.ImportDecl(Ast.ImportKind.MODULE, List.of(unit), false,
-                    alias.equals(unit) ? null : alias, path);
+            return libraryNamespace(unit, alias, path);
         }
 
         // Canonical compact static namespace import:
@@ -2125,6 +2133,17 @@ public final class Parser {
         if (!selected.equals(unit))
             throw error(previous(), "library '" + name + "' has no namespace '" + selected + "'");
         consume(SEMICOLON, "expected ';' after library import");
+        return libraryNamespace(unit, alias, path);
+    }
+
+    /**
+     * A bare name binds the unit as a namespace. Most units have one module of
+     * their own name, and the import selects it. std.task and a few others call
+     * their module something else; those bind like {@code import * as task}.
+     */
+    private static Ast.ImportDecl libraryNamespace(String unit, String alias, String path) {
+        if (dev.oreslang.stdlib.CoreLibrarySources.namesItsModuleDifferently(path))
+            return new Ast.ImportDecl(Ast.ImportKind.ALL, List.of(), true, alias, path);
         return new Ast.ImportDecl(Ast.ImportKind.MODULE, List.of(unit), false,
                 alias.equals(unit) ? null : alias, path);
     }
@@ -3851,8 +3870,8 @@ public final class Parser {
         return isContextualIdentifier("isolated") && checkNext(ACTOR);
     }
 
-    /** Admit private source actors with stateless or compiler-sealed state.
-     * Ordinary/inherited fields remain gated in the canonical isolated profile. */
+    /** An isolated actor keeps its state in `state { }`. Plain fields are refused, also
+     * those that a parent or a type parameter could bring in. */
     private Ast.Decl parseCanonicalIsolatedActor(
             Modifiers modifiers, List<Ast.Annotation> annotations) {
         Token head = advance();
@@ -3863,11 +3882,15 @@ public final class Parser {
         rejectDiscardedDeclarationAnnotations(annotations, "isolated actor declarations");
         Ast.Decl declaration = parseActorClass(
                 Ast.ActorKind.PRIVATE, modifiers.visibility, ActorPrefix.DEFAULT, false);
+        if (declaration instanceof Ast.ClassDecl withFields && !dev.oreslang.ast.SealedActorState.holdsBlock(withFields)) {
+            for (Ast.FieldDecl field : withFields.fields()) {
+                if (field.bindingKind() != Ast.BindingKind.CONST || field.initializer() == null)
+                    throw error(head, "E_ACTOR_FIELD: actor '" + withFields.name() + "' has the plain field '"
+                            + field.name() + "'; declare its state in state { }");
+            }
+        }
         if (!(declaration instanceof Ast.ClassDecl actor)
                 || !actor.genericParameters().isEmpty() || !actor.parents().isEmpty()
-                || !actor.interfaces().isEmpty()
-                || !actor.fields().isEmpty() && !dev.oreslang.ast.SealedActorState.holdsBlock(actor)
-                || actor.constructor() != null
                 || actor.methods().stream().noneMatch(method -> method.name().equals("receive"))) {
             throw error(head, "define isolated actor requires compiler-owned arena isolation and sealed "
                     + "state-loan lowering; only stateless or sealed-state receive profiles are enabled");
@@ -4258,6 +4281,7 @@ public final class Parser {
         // state-loan capability. SealedActorState lowers it at admission.
         List<Ast.ProtectedStateField> sealedStateFields = new ArrayList<>();
         boolean declaredSealedState = false;
+        Token unsetState = null; // a number, bool or text in the block without a start value
         int blockFields = 0; // those of a state block that became private fields
         List<PendingMigration> pendingMigrations = new ArrayList<>();
         List<String> initInts = new ArrayList<>();
@@ -4363,8 +4387,12 @@ public final class Parser {
                             wide = true;
                         }
                     } else {
-                        if (scalar && !prefix.serial())
-                            throw error(peek(), "sealed actor state field needs a literal initializer");
+                        // Keep serial slots in the sealed store when the handler declares
+                        // state effects. Their checked startup transfer precedes READY.
+                        if (scalar && !prefix.durable()) {
+                            wide |= !prefix.serial();
+                            if (unsetState == null) unsetState = peek();
+                        }
                         initializer = new Ast.LiteralExpr(null);
                     }
                     // The initializer is one literal, so the next 'let', 'val' or '}'
@@ -4451,7 +4479,13 @@ public final class Parser {
                     throw error(peek(), "abstract actor parents must be stateless; only leaf actors own state");
                 }
                 validateActorFieldModifiers(mods);
-                fields.add(parseField(annotations, mods.visibility));
+                Token declared = peek();
+                Ast.FieldDecl field = parseField(annotations, mods.visibility);
+                // A const is not state and may stay in the body.
+                if (declared.type() != CONST)
+                    throw error(declared, "E_ACTOR_FIELD: actor '" + name + "' has the plain field '" + field.name()
+                            + "'; declare its state in state { }");
+                fields.add(field);
                 continue;
             }
             if (isContextualIdentifier("final") && checkNext(IDENT)) {
@@ -4622,6 +4656,8 @@ public final class Parser {
         if (prefix.serial() && (requestConcurrency != 1 || messageConcurrency != 1)) {
             throw error(previous(), "serial actors require requestConcurrency = 1 and messageConcurrency = 1");
         }
+        if (unsetState != null && methods.stream().noneMatch(m -> m.name().equals("init") || m.name().equals("on_start")))
+            throw error(unsetState, "sealed actor state field needs a literal initializer, or an init or on_start that sets it");
         if (declaredSealedState && fields.size() != blockFields)
             throw error(previous(), "sealed actor state cannot mix ordinary actor fields");
         if (prefix.durable() && !declaredSealedState)
