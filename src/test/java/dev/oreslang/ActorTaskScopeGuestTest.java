@@ -241,4 +241,28 @@ final class ActorTaskScopeGuestTest {
         for (Throwable t = refused; t != null; t = t.getCause()) all.append(t.getMessage()).append('\n');
         assertTrue(all.toString().contains("task scope is not enabled inside untrusted actors"), all.toString());
     }
+
+    @Test void suspendedActorCallsResumeBothInvocationStacks() throws Exception {
+        String result = run("""
+                susp fnc down(int n): int {
+                  if n eq 0 do await process.sleep_async(5); return 0; fi
+                  val int rest = await down(n - 1);
+                  return rest + 1;
+                }
+                define actor Worker receives int as
+                  susp receive(ActorMail<int> mail): void {
+                    val int depth = await down(mail.value);
+                    stdio.println(to_string(mail.value) + " " + to_string(depth));
+                    return;
+                  }
+                end
+                pub fnc main(): int {
+                  val worker = spawn Worker();
+                  worker.send(2500);
+                  worker.send(2501);
+                  return 0;
+                }
+                """);
+        assertEquals(java.util.List.of("2500 2500", "2501 2501"), result.lines().sorted().toList());
+    }
 }

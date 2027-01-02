@@ -3819,9 +3819,15 @@ public final class OresEvalRootNode extends RootNode {
             private boolean typedActorParameters;
 
             // Direct suspends calls share this Task's continuation and identity.
-            // Bound same-turn nesting before a real await; no host stack overflow.
-            private static final int MAX_INLINE_SUSPENDS_DEPTH = 64;
+            // Keep the conservative limit outside an authenticated actor frame.
+            private static final int MAX_UNCHARGED_SUSPENDS_DEPTH = 64;
             private int inlineSuspendsDepth;
+            private boolean chargedInlineCalls;
+
+            private void leaveInlineCall() {
+                if (chargedInlineCalls) OresScheduler.popInlineActorCall(inlineSuspendsDepth);
+                inlineSuspendsDepth--;
+            }
 
             private SourceValueCont awaitingContinuation;
             /** Cleanups that this task runs now because its own code came to them, one inside the other. */
@@ -3954,7 +3960,8 @@ public final class OresEvalRootNode extends RootNode {
                 dev.oreslang.runtime.TaskContext previousContext =
                         dev.oreslang.runtime.TaskContext.install(taskContext);
                 dev.oreslang.runtime.LogicalStackQuota.HeapTurn heapTurn =
-                        dev.oreslang.runtime.LogicalStackQuota.enterHeapTurn(logicalDepth, logicalQuota);
+                        dev.oreslang.runtime.LogicalStackQuota.enterHeapTurn(
+                                logicalDepth, logicalQuota, chargedInlineCalls ? inlineSuspendsDepth : 0);
                 RoutineFrameState previousRoutines = ACTIVE_ROUTINES.get();
                 if (routineAncestry.isEmpty()) ACTIVE_ROUTINES.remove();
                 else ACTIVE_ROUTINES.set(RoutineFrameState.inheriting(routineAncestry));
@@ -4255,7 +4262,7 @@ public final class OresEvalRootNode extends RootNode {
                 openScopeFloor = stopped.outerFloor;
                 cancellationCause = stopped.outerCause;
                 fatalCleanupFailure = stopped.outerFatal;
-                inlineSuspendsDepth = stopped.inlineSuspendsDepth;
+                while (inlineSuspendsDepth > stopped.inlineSuspendsDepth) leaveInlineCall();
                 pendingTailReturn = null;
                 // The scope adds the child's failure when it ends.
                 stopped.stopped.accept(this,
@@ -10401,13 +10408,16 @@ public final class OresEvalRootNode extends RootNode {
                         "suspends direct call requires an admitted Task execution context"));
                 return;
             }
-            if (task.inlineSuspendsDepth >= SourceTask.MAX_INLINE_SUSPENDS_DEPTH) {
-                continuation.accept(task, null, new IllegalStateException(
-                        "suspends function continuation nesting exceeds "
-                                + SourceTask.MAX_INLINE_SUSPENDS_DEPTH));
-                return;
-            }
+            // Bounce both descent and return. No Java stack is retained per
+            // suspended guest call, including during synchronous error unwind.
+            task.dispatchImmediateSourceCallback(() -> enterInlineSuspendsFunction(
+                    task, function, supplied, (owner, result, error) ->
+                        owner.dispatchImmediateSourceCallback(() -> continuation.accept(owner, result, error))));
+        }
 
+        private void enterInlineSuspendsFunction(
+                SourceTask task, Ast.FunctionDecl function, List<Object> supplied,
+                SourceValueCont continuation) {
             final Env params;
             try {
                 List<Object> arguments = normalizeFunctionArguments(function, supplied);
@@ -10421,7 +10431,19 @@ public final class OresEvalRootNode extends RootNode {
             }
 
             final int callerCleanups = task.activeCleanup.size();
-            task.inlineSuspendsDepth++;
+            try {
+                boolean charged = OresScheduler.pushInlineActorCall(task.inlineSuspendsDepth + 1);
+                if (task.inlineSuspendsDepth != 0 && charged != task.chargedInlineCalls)
+                    throw new SecurityException("inline call changed its owning execution");
+                if (!charged && task.inlineSuspendsDepth >= SourceTask.MAX_UNCHARGED_SUSPENDS_DEPTH)
+                    throw new IllegalStateException("suspends function continuation nesting exceeds "
+                            + SourceTask.MAX_UNCHARGED_SUSPENDS_DEPTH);
+                task.chargedInlineCalls = charged;
+                task.inlineSuspendsDepth++;
+            } catch (RuntimeException | Error failure) {
+                continuation.accept(task, null, failure);
+                return;
+            }
             final boolean[] delivered = { false };
             try {
                 runCallableBlock(task, function, function.returnType(), function.body(), params, (owner, flow) -> {
@@ -10439,7 +10461,7 @@ public final class OresEvalRootNode extends RootNode {
                                 "suspends function continuation delivered twice", flow.failure());
                     }
                     delivered[0] = true;
-                    task.inlineSuspendsDepth--;
+                    task.leaveInlineCall();
                     switch (flow.kind()) {
                         case NORMAL, RETURN -> {
                             Object result;
@@ -10470,7 +10492,7 @@ public final class OresEvalRootNode extends RootNode {
                 });
             } catch (RuntimeException | Error failure) {
                 if (delivered[0]) throw failure;
-                task.inlineSuspendsDepth--;
+                task.leaveInlineCall();
                 continuation.accept(task, null, recordSuspendingBoundary(function, failure));
             }
         }
