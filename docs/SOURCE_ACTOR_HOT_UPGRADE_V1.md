@@ -340,6 +340,11 @@ endpoint.keepPromoted(Path.of("/var/lib/shop/deploy"), BUILD_COMMIT, 10_000, log
 - **What is kept:** `stage` copies the image, and `promote` (or a canary that
   succeeds) records its SHA-256. Versions that were only staged are not kept, and
   neither is the state of actors. The files are the same as on LLVM and .NET.
+- **One receipt is kept:** that of the `promote` or `canary-start` behind the
+  recorded version. After a restart `receipt` still answers for its ID, with
+  `before_restart 1`, and the same `promote` sent again runs nothing. All other
+  old IDs are `OUTCOME_UNKNOWN`. A runtime built before this existed reports such
+  a record as damaged and runs the version that it was built with.
 - **Good starts:** each start with a stored version is counted before its code is
   loaded. Ten seconds later, or when the program returns 0, the count goes back to
   zero. After three starts without that, the program uses the version it was built

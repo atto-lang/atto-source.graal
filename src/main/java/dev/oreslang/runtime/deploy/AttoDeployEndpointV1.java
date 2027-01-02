@@ -91,6 +91,8 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
         boolean damaged;
         /** The image that the record is about, and one that it should be about. */
         Object recorded, unsaved;
+        /** What promoted the stable version, or the recorded one, and what will have promoted the candidate. Each may be null. */
+        AttoDeployStoreV1.Promotion by, promoting;
         /** When this start counts as a good one, or 0. */
         long confirmAt;
         String fault;
@@ -383,11 +385,12 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
             }
             entry.saved = record.sha256();
             entry.starts = record.starts();
+            entry.by = record.by();
             if (!starts(entry)) throw new IOException("none of its last " + MAXIMUM_STARTS + " starts with the stored version was a good one");
             if (!record.type().equals(entry.type)) throw new IOException("the stored version is one of " + record.type());
             // Counted before any code of the image runs.
             entry.starts++;
-            store.write(entry.name, new AttoDeployStoreV1.Promoted(record.build(), record.type(), entry.saved, entry.starts, record.signature()));
+            store.write(entry.name, new AttoDeployStoreV1.Promoted(record.build(), record.type(), entry.saved, entry.starts, record.signature(), record.by()));
             Object image;
             try {
                 image = target.load(store.image(entry.saved), entry.saved).join();
@@ -539,6 +542,8 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
                 if (store != null && entry.target instanceof AttoRestartDeployTargetV1 && state.stable() != null
                         && state.stable() != (entry.unsaved != null ? entry.unsaved : entry.recorded)) {
                     entry.unsaved = state.stable();
+                    entry.by = entry.promoting;
+                    entry.promoting = null;
                     storeChanged = true;
                 }
                 for (Object image : List.copyOf(entry.images.keySet())) {
@@ -580,7 +585,7 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
             for (Version version : entry.images.values()) used.add(version.sha256());
             if (entry.unsaved == null) continue;
             Version version = entry.images.get(entry.unsaved);
-            saves.add(new Save(entry, entry.unsaved, new AttoDeployStoreV1.Promoted(build, entry.type, version.sha256(), 0, version.signature())));
+            saves.add(new Save(entry, entry.unsaved, new AttoDeployStoreV1.Promoted(build, entry.type, version.sha256(), 0, version.signature(), entry.by)));
         }
         if (saves.isEmpty() && !sweep) return DONE;
         sweep = false;
@@ -633,7 +638,7 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
     private CompletableFuture<String> answer(String[] fields) {
         if (fields.length > 1 && fields[0].equals(PROTOCOL) && fields[1].equals("stage")) return stage(fields);
         String reply = answerNow(fields);
-        if (!reply.contains("\nkind\tpromote\n")) return CompletableFuture.completedFuture(reply);
+        if (!reply.contains("\nkind\tpromote\n") || reply.contains(BEFORE_RESTART)) return CompletableFuture.completedFuture(reply);
         // The answer says what a restart would run.
         Entry entry = entry(fields[2]);
         return store().thenApply(stored -> reply + "stable\t" + image(entry, entry.target.state().stable(), "host") + "\n" + afterRestart(entry));
@@ -660,6 +665,7 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
         if (fields.length < 5 || !number(fields[3]) || !number(fields[4]) || capped(fields[4]) == 0) return MALFORMED;
         boolean own = own(entry, fields[3]);
         long sequence = capped(fields[4]);
+        if (!own && entry.by != null && entry.by.operation().equals(fields[3] + ":" + fields[4])) return recall(entry, fields);
         if (verb.equals("receipt") && fields.length == 5) {
             int admitted = admit(entry, own, sequence, null);
             return admitted == AttoDeployReceiptV1.REPLAY ? text(entry, kept(entry, sequence), true)
@@ -782,6 +788,10 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
         } catch (RuntimeException failure) {
             outcome = AttoDeployTargetV1.Outcome.refused(AttoDeployRouteV1.RESOURCE_LIMIT, String.valueOf(failure.getMessage()));
         }
+        if (outcome.status() == AttoDeployRouteV1.OK && !kind.equals("canary-continue")) {
+            boolean promotes = kind.equals("promote") || kind.equals("canary-start");
+            entry.promoting = promotes ? new AttoDeployStoreV1.Promotion(entry.operation(sequence), kind, Long.toString(epoch)) : null;
+        }
         AttoDeployTargetV1.State s = entry.target.state();
         // The receipt must not keep a retired image alive.
         Receipt receipt = new Receipt(sequence, request, kind, outcome, new AttoDeployTargetV1.State(s.epoch(), s.candidateBps(), null, null,
@@ -790,6 +800,25 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
         String reply = text(entry, receipt, false);
         tick();
         return reply;
+    }
+
+    private static final String BEFORE_RESTART = "\nbefore_restart\t1\n";
+
+    /**
+     * The one receipt that outlives its process: that of the promotion in the record.
+     * It is written together with the version, so it is there exactly if the promotion is.
+     */
+    private static String recall(Entry entry, String[] fields) {
+        AttoDeployStoreV1.Promotion by = entry.by;
+        boolean lookup = fields[1].equals("receipt") && fields.length == 5;
+        // The record does not hold the steps of a canary, so one that is sent again cannot be compared.
+        if (fields[1].equals("canary-start") && by.kind().equals("canary-start"))
+            return nothing(AttoDeployRouteV1.OUTCOME_UNKNOWN, "this canary ran before a restart; look its receipt up");
+        if (!lookup && !(fields.length == 6 && fields[1].equals(by.kind()) && fields[5].equals(by.epoch())))
+            return nothing(AttoDeployRouteV1.OPERATION_CONFLICT, null);
+        return head(AttoDeployRouteV1.OK) + "ran\t1\nreplayed\t1\nkind\t" + by.kind() + "\noperation\t" + by.operation()
+                + "\nresult\t" + STATUS[AttoDeployRouteV1.OK] + BEFORE_RESTART
+                + "stable\t" + image(entry, entry.target.state().stable(), "host") + "\n" + afterRestart(entry);
     }
 
     private static boolean own(Entry entry, String space) { return Long.toUnsignedString(entry.namespace).equals(space); }
