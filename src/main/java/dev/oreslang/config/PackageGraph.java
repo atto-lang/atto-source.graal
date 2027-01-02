@@ -206,6 +206,8 @@ public final class PackageGraph {
             if (name.equals(from.name())) {
                 throw new IllegalArgumentException("E_PACKAGE_CYCLE: '" + name + "' depends on itself");
             }
+            // The root was read as what is built; here it is a dependency, which only a library can be.
+            if (known == root) readManifest(folder, OresProjectConfig.ATTO_MANIFEST_NAME, name);
             if (open.contains(name)) cycles.add(wayBackTo(name));
             return known;
         }

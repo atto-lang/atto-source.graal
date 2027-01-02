@@ -268,6 +268,22 @@ final class PackageGraphTest {
     }
 
     @Test
+    void onlyLibrariesCanBeReachedAgainInACycle() throws IOException {
+        Path base = temp.toRealPath().resolve("kinds");
+        write(base.resolve("lib/.atto.pkg.toml"), "[package]\nname = \"lib\"\nversion = \"1.0.0\"\n"
+                + "[dependencies]\nroot = { path = \"../root\" }\n");
+        String root = "[package]\nname = \"root\"\nversion = \"1.0.0\"\nkind = \"%s\"\n"
+                + "[dependencies]\nlib = { path = \"../lib\" }\n";
+        write(base.resolve("root/.atto.pkg.toml"), root.formatted("library"));
+        assertEquals(List.of(List.of("root", "lib", "root")), load(base.resolve("root")).cycles());
+        write(base.resolve("root/.atto.pkg.toml"), root.formatted("app"));
+        for (String start : List.of("root", "lib")) {
+            var failure = assertThrows(IllegalArgumentException.class, () -> load(base.resolve(start)));
+            assertTrue(failure.getMessage().startsWith("E_PACKAGE_MISSING: "), failure.getMessage());
+        }
+    }
+
+    @Test
     void severalManifestsInOneFolder() throws IOException {
         Path folder = temp.toRealPath().resolve("several");
         write(folder.resolve(".atto.toml"), "[package]\nname = \"app\"\n");
