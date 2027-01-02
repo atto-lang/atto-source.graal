@@ -17,7 +17,11 @@ public class StructPlanRoot extends RootNode {
     private final int result;
 
     public StructPlanRoot(String source) {
-        super(null);
+        this(null, source);
+    }
+
+    protected StructPlanRoot(com.oracle.truffle.api.TruffleLanguage<?> language, String source) {
+        super(language);
         var plan = ClosedStructLowering.compile(source);
         steps = plan.steps().toArray(ClosedStructLowering.Step[]::new);
         result = plan.result();
