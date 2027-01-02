@@ -15889,8 +15889,9 @@ public final class ActorRuntime implements AutoCloseable {
                 } finally {
                     if (carrierEntered) {
                         RuntimeBlockingGuard.exitActorCarrier();
-                        if (previousCarrier) ACTOR_CARRIER.set(Boolean.TRUE);
-                        else ACTOR_CARRIER.remove();
+                        // Keep the slots of these per-turn thread-locals. Removing
+                        // one makes the next turn allocate it again.
+                        ACTOR_CARRIER.set(previousCarrier);
                         // This is intentionally AFTER the guest carrier has
                         // fully returned and its thread-local authority has
                         // been retired. A failed exit never clears the receipt.
@@ -16420,8 +16421,8 @@ public final class ActorRuntime implements AutoCloseable {
                 } finally {
                     // endTurn itself is a fail-closed invariant check and may
                     // throw; never strand actor authority on a reused carrier.
-                    CURRENT_ACTOR_EXECUTION.remove();
-                    currentActor.remove();
+                    CURRENT_ACTOR_EXECUTION.set(null);
+                    currentActor.set(null);
                 }
                 // scheduled/finalization/rescheduling belong to runBatch(),
                 // after TurnExecutor.execute(...) has returned.
