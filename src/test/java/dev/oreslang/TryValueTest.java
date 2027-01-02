@@ -55,6 +55,14 @@ final class TryValueTest {
             pick("set to arithmetic from either arm of a match", 9002,
                 "let int v = 0; set v <- match n over on 1 -> (risky(1) - 1), on _ -> (risky(1) - 8) end; return v;"),
             pick("in a lambda", 10005, "let f = |int k| -> int { return try risky(k) catch (e) k end; }; return f(n);"),
+            Arguments.of("a returned enum takes its fields from either body", 10007, """
+                define enum Slot { Empty, Full { item: C } }
+                fnc wrap(int n): Slot {
+                  val c = new C();
+                  return try let int r = risky(n); Slot.Full { item: c } catch (e) Slot.Empty end;
+                }
+                fnc pick(int n): int { return match wrap(n) over on Full { item } -> item.x + 9, on Empty -> 7 end; }
+                """ + MAIN),
             pick("do try leaves the function", 10007, "do try let int r = risky(n); return r; catch (Error e) return 7; end"),
             pick("do try and the loop around it", 11022, "let int i = 0; while true do set i <- i + 1; "
                 + "do try risky(i); if i eq n do break; fi catch (e) break; finally set i <- i + 10; end done return i;"),
