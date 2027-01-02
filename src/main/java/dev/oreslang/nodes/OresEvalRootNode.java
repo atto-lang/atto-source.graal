@@ -14029,7 +14029,7 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private String homeUnit(NominalEnumRegistry.EnumType enumeration) {
-            return enumeration.origin() == null ? codeUnitId : normalizeUnitId(enumeration.origin());
+            return enumeration.origin() == null ? codeUnitId : normalizeUnitId(enumeration.origin().unit());
         }
 
         private boolean isOfEnum(NominalEnumValue value, NominalEnumRegistry.EnumType enumeration) {
