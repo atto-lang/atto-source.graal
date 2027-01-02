@@ -14355,6 +14355,7 @@ public final class OresEvalRootNode extends RootNode {
                 if (name.name().equals("stdio")) return new StdioFacade(context);
                 if (name.name().equals("std")) return new StdFacade(context);
                 if (name.name().equals("fs") || name.name().equals("File")) return new FileSystemFacade(context);
+                if (dev.oreslang.runtime.HostOperations.mayUse(name.name(), codeUnitId)) return new HostFilesFacade(context);
                 if (name.name().equals("network") || name.name().equals("net")) return new NetworkFacade(context);
                 if (name.name().equals("http")) return new HttpFacade(context);
                 if (name.name().equals("env")) return new EnvFacade(context);
@@ -15585,6 +15586,20 @@ public final class OresEvalRootNode extends RootNode {
                 return switch (name) {
                     case "read_line" -> (Invokable) stdin::readLine;
                     default -> throw new IllegalArgumentException("unknown stdin member " + name);
+                };
+            }
+            if (receiver instanceof HostFilesFacade) {
+                return switch (name) {
+                    case "read_text" -> (Invokable) args -> {
+                        requireOne(args, "host_fs.read_text");
+                        return context.hostFiles().readText(requireString(args.getFirst(), "host_fs.read_text path"));
+                    };
+                    case "write_text" -> (Invokable) args -> {
+                        requireTwo(args, "host_fs.write_text");
+                        return context.hostFiles().writeText(requireString(args.get(0), "host_fs.write_text path"),
+                                requireString(args.get(1), "host_fs.write_text text"));
+                    };
+                    default -> throw new IllegalArgumentException("unknown host operation host_fs." + name);
                 };
             }
             if (receiver instanceof FileSystemFacade fs) {
@@ -21356,6 +21371,8 @@ public final class OresEvalRootNode extends RootNode {
         return args.stream().map(value -> (Object) requireString(value, "I/O argument")).toList();
     }
 
+    /** What std/fs.atto of the shared library calls. See HostOperations. */
+    private record HostFilesFacade(OresContext context) { }
     private record FileSystemFacade(OresContext context) {
         private Object readText(List<Object> args) {
             return NativeIo.readText(context, requireStringArg(args, "fs.read_text"));
