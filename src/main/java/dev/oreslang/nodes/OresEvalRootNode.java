@@ -319,18 +319,21 @@ public final class OresEvalRootNode extends RootNode {
         private NativeAttoSequence copyOfScalars() {
             acquireRead();
             try {
-                NativeAttoSequence result = new NativeAttoSequence(kind);
-                for (Object item : this) {
-                    if (item instanceof OresObject || item instanceof NativeAttoSequence
-                            || item instanceof OresKeyedMap<?, ?>) {
-                        throw new IllegalStateException("rt copy cannot alias mutable array elements");
-                    }
-                    result.add(item);
-                }
-                return result;
+                return copyOfScalars(kind, this);
             } finally {
                 releaseRead();
             }
+        }
+
+        private static NativeAttoSequence copyOfScalars(String kind, List<?> items) {
+            NativeAttoSequence result = new NativeAttoSequence(kind);
+            for (Object item : items) {
+                if (item instanceof OresObject || item instanceof List<?> || item instanceof OresKeyedMap<?, ?>) {
+                    throw new IllegalStateException("rt copy cannot alias mutable array elements");
+                }
+                result.add(item);
+            }
+            return result;
         }
 
         private void acquireRead() {
@@ -14249,6 +14252,10 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     if (operation.equals("copy") && value instanceof NativeAttoSequence sequence) {
                         yield sequence.copyOfScalars();
+                    }
+                    // An array that came in mail is a read-only list. Its copy is an ordinary array.
+                    if (operation.equals("copy") && value instanceof List<?> received) {
+                        yield NativeAttoSequence.copyOfScalars("Array", received);
                     }
                     if (operation.equals("share")) {
                         if (value instanceof FrozenSharedOwner shared) {
