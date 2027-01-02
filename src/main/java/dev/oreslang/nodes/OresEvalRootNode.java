@@ -4206,6 +4206,18 @@ public final class OresEvalRootNode extends RootNode {
                 return null;
             }
 
+            /** A settled wait that only repeats the failure of an open scope: it stops the scope's body. */
+            private boolean endedWithFailedScope(OresFuture<?> future) {
+                OpenScope failed = failedOpenScope();
+                if (failed == null || !future.isCompletedExceptionally()) return false;
+                try {
+                    future.join();
+                    return false;
+                } catch (RuntimeException | Error failure) {
+                    return failed.scope.followsFromFailure(failure);
+                }
+            }
+
             private OpenScope openScope(TaskScope scope, SourceCleanupFrame cleanup,
                     SourceFlowCont stopped) {
                 OpenScope open = new OpenScope(scope, cleanup, inlineSuspendsDepth, stopped);
@@ -4409,11 +4421,14 @@ public final class OresEvalRootNode extends RootNode {
                     return;
                 }
                 awaitingContinuation = (t, value, failure) -> {
+                    OpenScope failed = failure == null ? null : failedOpenScope();
                     if (!OresScheduler.isStoppedWait(failure)) {
-                        continuation.accept(t, value, failure);
+                        // A sibling that the failed scope had cancelled before this wait
+                        // began is no error of its own: the body is stopped here.
+                        if (failed != null && failed.scope.followsFromFailure(failure)) stopScopeBody(failed);
+                        else continuation.accept(t, value, failure);
                         return;
                     }
-                    OpenScope failed = failedOpenScope();
                     if (failed != null && (!future.isDone() || future.isCancelled())) {
                         stopScopeBody(failed);
                     } else {
@@ -9545,6 +9560,11 @@ public final class OresEvalRootNode extends RootNode {
             }
 
             PendingSourceRequest request = task.pendingRequests.get(future);
+            if (task.endedWithFailedScope(future) && !hasLiveMutexGuards(env)) {
+                // The stop needs an empty interpreter stack: it runs on the next turn.
+                task.suspend(future, continuation);
+                return;
+            }
             if (future.isDone()) {
                 try {
                     Object result = finished(future);
