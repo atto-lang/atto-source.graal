@@ -22,7 +22,7 @@ import java.util.StringJoiner;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
-/** Closed synchronous nominal/classfile lowering of production-checked source.
+/** Closed nominal/classfile lowering of production-checked source.
  * Fixed nominal layouts, direct call identities, move slots and lexical
  * array borrows become ordinary Java code at build time. Unsupported reachable
  * expressions or effects fail before classfile publication. The generated
@@ -388,7 +388,13 @@ public final class StaticNominalAotCompiler {
         Callable target = candidates.getFirst();
         if (target.parameters().stream().anyMatch(p -> p.consuming() || p.mutable()))
             throw unsupported("entry requires an explicit host ownership bridge");
-        Code code = lower(target);
+        boolean scheduled = target.function.suspends() && functionName.equals("main")
+                && target.parameters().isEmpty() && probes == null && hostType() == null;
+        if (scheduled) {
+            spawns = (caller, name) -> { throw unsupported("actor creation requires an actor program"); };
+        }
+        Code code = scheduled ? lowerWaiting(target) : lower(target);
+        if (scheduled && code.result != INT) throw unsupported("suspending entry must return int");
         // This first public native link surface accepts scalar supplied inputs.
         // Nominal returns may expose source-defined read methods to static callers.
         if (code.params.stream().anyMatch(type -> !scalar(type)))
@@ -402,9 +408,18 @@ public final class StaticNominalAotCompiler {
             parameters.add(javaType(code.params.get(i)) + " argument" + i);
             arguments.add("argument" + i);
         }
-        String call = callCode(code, true, arguments.toString());
-        String wrapper = "    public static " + javaType(code.result) + " run(" + parameters + ") {\n"
-                + "        " + (code.result == VOID ? "" : "return ") + call + ";\n    }\n";
+        String wrapper;
+        if (scheduled) {
+            wrapper = """
+                        public static long run() throws Exception {
+                            return CompiledActorGuest.runScalar(host -> %s);
+                        }
+                    """.formatted(frameCode(code, ""));
+        } else {
+            String call = callCode(code, true, arguments.toString());
+            wrapper = "    public static " + javaType(code.result) + " run(" + parameters + ") {\n"
+                    + "        " + (code.result == VOID ? "" : "return ") + call + ";\n    }\n";
+        }
         if (probes != null) {
             wrapper += "    private static final dev.oreslang.runtime.AttoCoverageCountersV1 COVERAGE =\n"
                     + "            new dev.oreslang.runtime.AttoCoverageCountersV1(" + probes.size() + ", \"" + coverageBuild + "\");\n"
@@ -415,7 +430,7 @@ public final class StaticNominalAotCompiler {
                     + "    public static void main(String[] args) throws java.io.IOException {\n"
                     + "        System.exit(runCovered(args));\n    }\n";
         } else if (functionName.equals("main") && code.params.isEmpty() && code.result == INT) {
-            wrapper += "    public static void main(String[] args) {\n"
+            wrapper += "    public static void main(String[] args)" + (scheduled ? " throws Exception" : "") + " {\n"
                     + "        if (args.length != 0) throw new IllegalArgumentException(\"guest arguments unsupported\");\n"
                     + "        System.exit(Math.toIntExact(run()));\n    }\n";
         }
@@ -424,7 +439,7 @@ public final class StaticNominalAotCompiler {
                 import java.util.ArrayList;
                 import java.util.List;
                 import java.util.Objects;
-                import dev.oreslang.runtime.LogicalStackQuota;
+                """ + (scheduled ? "import dev.oreslang.runtime.*;\n" : "import dev.oreslang.runtime.LogicalStackQuota;\n") + """
                 public final class %s {
                     private %s() { }
                 %s                %s%s%s
