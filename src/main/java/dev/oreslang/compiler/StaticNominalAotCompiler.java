@@ -348,8 +348,7 @@ public final class StaticNominalAotCompiler {
         /** Compiles the function and gives the Java call of it, or a frame if it can wait. */
         String call(Ast.FunctionDecl function) {
             Callable callable = new Callable(module, null, function, null, null);
-            if (function.suspends() || function.async())
-                return compiler.frameCode(compiler.lowerWaiting(callable, function.async()), "");
+            if (function.suspends()) return compiler.frameCode(compiler.lowerWaiting(callable), "");
             return compiler.callCode(compiler.lower(callable), true, "");
         }
 
@@ -894,10 +893,7 @@ public final class StaticNominalAotCompiler {
     }
 
     /** A function that can wait. It becomes a class, and its code a switch over the places where it goes on. */
-    private Code lowerWaiting(Callable callable) { return lowerWaiting(callable, false); }
-
-    /** An async main is the root scheduler task. Other async calls need their own task semantics. */
-    private Code lowerWaiting(Callable callable, boolean asyncMain) {
+    private Code lowerWaiting(Callable callable) {
         Code prior = callables.get(callable);
         if (prior != null) return prior;
         if (spawns == null) throw unsupported("unsupported synchronous function " + callable.name());
@@ -905,9 +901,12 @@ public final class StaticNominalAotCompiler {
         demandModule(callable.module);
         if (callable.function != null) {
             var f = callable.function;
-            if (f.async() != asyncMain || f.generator() || f.structural() || f.nonLexical() || f.trapped() || f.namedLifetimes() != null
+            // The parser normalizes `async routine` to a suspending routine.
+            boolean rootRoutine = f.kind() == Ast.CallableKind.ROUTINE && f.name().equals("main")
+                    && f.visibility() == Ast.Visibility.PUBLIC && f.parameters().isEmpty();
+            if (f.async() || f.generator() || f.structural() || f.nonLexical() || f.trapped() || f.namedLifetimes() != null
                     || f.actorKind() != Ast.ActorKind.NONE || !f.genericParameters().isEmpty()
-                    || f.kind() != (asyncMain ? Ast.CallableKind.ROUTINE : Ast.CallableKind.FNC)
+                    || f.kind() != Ast.CallableKind.FNC && !rootRoutine
                     || !f.annotations().isEmpty() || !f.effects().equals(Ast.EffectSpec.none()))
                 throw unsupported("unsupported function " + f.name());
         } else {

@@ -153,7 +153,7 @@ public final class ActorProgramAotCompiler {
                     }
                 %s}
                 """;
-        String start = main.suspends() || main.async() ? call : result == VOID ? "CompiledFrame.of(() -> { " + call + "; return null; })"
+        String start = main.suspends() ? call : result == VOID ? "CompiledFrame.of(() -> { " + call + "; return null; })"
                 : "CompiledFrame.of(() -> " + call + ")", members = link.members();
         String name = "ActorProgram_" + NamespaceArtifactIdentity.sourceDigest(template + descriptors + start + members);
         sources.put(PACKAGE + "." + name, template.formatted(PACKAGE, name, name, name,
