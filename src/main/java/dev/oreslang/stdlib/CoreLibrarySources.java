@@ -106,7 +106,6 @@ public final class CoreLibrarySources {
             "core/html_text_width_v1.atto",
             "core/utf8_width_v1.atto",
             "index_bounds.atto",
-            "log.atto",
             "log_sink.atto",
             "net/http3_frames.atto",
             "net/http_policy.atto",
@@ -116,7 +115,6 @@ public final class CoreLibrarySources {
             "net/udp.atto",
             "net/udp_loopback.atto",
             "net/udp_stream_budget.atto",
-            "perf.atto",
             "perf_ids.atto",
             "policy/alloc/arena_lifecycle.atto",
             "policy/core/arena_limits.atto",
@@ -483,9 +481,15 @@ public final class CoreLibrarySources {
         return null;
     }
 
-    /** core -> core; alloc -> core|alloc; std -> core|alloc|std. */
+    /** Hosted std and actor are siblings in atto-common-source's library graph. */
     public static boolean layerMayDependOn(Layer importer, Layer dependency) {
-        return dependency.ordinal() <= importer.ordinal();
+        Objects.requireNonNull(dependency, "dependency");
+        return switch (importer) {
+            case CORE -> dependency == Layer.CORE;
+            case ALLOC -> dependency == Layer.CORE || dependency == Layer.ALLOC;
+            case STD, ACTOR -> dependency == Layer.CORE || dependency == Layer.ALLOC
+                    || dependency == importer;
+        };
     }
 
     /** Canonical freestanding library namespace. */

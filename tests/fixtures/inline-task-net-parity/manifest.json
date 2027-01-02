@@ -1,5 +1,5 @@
 {
-  "schema": 2,
+  "schema": 3,
   "sourceRepository": "atto-lang/atto-source.net",
   "sourceHead": "7885adf2d86f000856ba040e6bf1ab015210cba7",
   "sourcePath": "tests/fixtures/task-inline-cil",
@@ -12,7 +12,7 @@
     {
       "name": "inline-conditional-writeback",
       "blob": "139b6202bd812ad975665289f4b63801494a3836",
-      "expected": 42
+      "refused": "E_IF_EFFECT"
     },
     {
       "name": "inline-cooperate",
@@ -52,7 +52,7 @@
     {
       "name": "inline-ternary-writeback",
       "blob": "422be3171e44a328c0ffd0478fb06eb555429c12",
-      "expected": 42
+      "refused": "E_IF_EFFECT"
     },
     {
       "name": "inline-value",

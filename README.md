@@ -31,6 +31,13 @@ One executable that is compiled ahead of time with Native Image, starts fast, an
 - **The fix is a rewrite of the evaluator's hot paths as Truffle nodes.** That work happens here. The old evaluator keeps running everything not yet converted. Set `-Dores.scalarLoops=off` to run the converted loops in it too, for comparison.
 - The Spin, CLI, NATS, Pingora and graph demos depend on pull requests that are not on `main` yet.
 
+
+### Closed struct scope
+
+`A::make{}` constructs a fieldless value directly. `A::make()` selects a constructor. Populated brace forms follow declaration order. In one source file use a grouped `with` block, `define constructor on A with (int x)`, `define constructor on A(int x)` or `constructor (A)(int x): self`. Methods may use `define mtd on A read():int`. Detached declarations may precede the owner.
+
+This subset requires a zero-argument integer main, immutable nonescaping struct locals, scalar fields or earlier nominal products, straight-line initialization or a single conditional or delegation, and scalar-returning methods. Explicit Option arguments are literals. Specialization is bounded to int and bool, one owner parameter and up to two method parameters. No heap identity, cross-file access, arbitrary effects or general object ABI is provided. Use the [shared execution cases](https://github.com/atto-lang/atto-platform-conformance/tree/main/fixtures/virtual-construction-v1) for qualification.
+
 ## iPhone and Android
 
 Not planned for this compiler. iPhone apps can't use a JIT, and Android apps don't run on a normal JVM. The plan is to use [atto-source.llvm](https://github.com/atto-lang/atto-source.llvm) for both. See the [phone plan](https://github.com/atto-lang/atto-platform.mobile/blob/main/docs/IPHONE_ANDROID_PLAN.md).
