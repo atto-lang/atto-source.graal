@@ -4841,6 +4841,7 @@ public final class OwnershipChecker {
     }
 
     private ValueInfo checkExpr(Ast.Expr expr, Scope scope, boolean consuming) {
+        requireNotWalkedForWriting(expr, scope);
         if (expr instanceof Ast.MatchExpr match) {
             Ast.TypeRef scrutineeType = syntacticType(match.subject(), scope);
             boolean recoverableWrite = isTryWriteResult(scrutineeType);
@@ -10714,6 +10715,45 @@ public final class OwnershipChecker {
         }
     }
 
+    /**
+     * Names that a pattern reads out of a field or an element. The value stays
+     * there, so the body may not give it away. If this function owns everything
+     * around the field it may, and then the whole owner is used up.
+     */
+    private void keepInPlace(Ast.Expr subject, Scope scope, Scope names) {
+        if (!(subject instanceof Ast.MemberExpr) && !(subject instanceof Ast.IndexExpr)) return;
+        List<VarState> parts = new ArrayList<>();
+        for (VarState name : names.locals.values()) {
+            if (name.aliasSource == null && name.kind == ValueKind.MOVE_ONLY && name.keptBy == null && name.partOf == null) {
+                parts.add(name);
+            }
+        }
+        if (parts.isEmpty()) return;
+        Ast.Expr place = subject;
+        boolean owned = true;
+        while (owned && place instanceof Ast.MemberExpr member) {
+            place = member.receiver();
+            Ast.TypeRef holder = syntacticType(place, scope);
+            // Shared<T> and other handles are copies: someone else can reach the value as well.
+            owned = holder != null && !holder.inferArguments() && !holder.isBorrow() && kindOfType(holder) == ValueKind.MOVE_ONLY
+                    && !holder.name().equals("Shared");
+        }
+        VarState owner = owned && place instanceof Ast.NameExpr named ? scope.lookup(named.name()) : null;
+        if (owner != null) owner = ownershipRoot(owner);
+        // A new object that no name holds has no other owner.
+        boolean fresh = owned && (place instanceof Ast.CallExpr || place instanceof Ast.AwaitExpr);
+        if (fresh) return;
+        boolean usable = owner != null && owner.kind == ValueKind.MOVE_ONLY && owner.keptBy == null && !owner.type.isBorrow();
+        for (VarState part : parts) {
+            if (usable) {
+                part.partOf = owner;
+                part.siblings = parts;
+            } else {
+                part.keptBy = "the field or element that it was read from still holds it";
+            }
+        }
+    }
+
     /** The variant that an expression names, unless a local binding has the first name of it. */
     private NominalEnumRegistry.Case freeVariant(Ast.Expr expression, Scope scope) {
         NominalEnumRegistry.Case variant = nominalEnums.enums().isEmpty() ? null : nominalEnums.caseOrNull(expression);
@@ -10886,9 +10926,10 @@ public final class OwnershipChecker {
 
     /**
      * The place that an arm reads from, which nothing may replace or move until
-     * the arm ends, or the array that a loop runs over ({@code walked} names its owner).
+     * the arm ends, or the array that a loop runs over ({@code walked} names its owner). {@code writing} is that
+     * owner if the loop lends each element for writing.
      */
-    private record LentPlace(VarState root, String path, String walked) { }
+    private record LentPlace(VarState root, String path, String walked, VarState writing) { }
     private final List<LentPlace> lentPlaces = new ArrayList<>();
     /** The fields that the guard of a taking match reads. A later arm may still need them. */
     private Set<VarState> guardedFields = Set.of();
@@ -10905,6 +10946,27 @@ public final class OwnershipChecker {
                         + "' while a loop runs over '" + lent.walked + lent.path + "'");
                 throw error(E_BORROW, "cannot " + action + " '" + root.debugName + path
                         + "' while a match reads its fields; use `match take!` to take them");
+            }
+        }
+    }
+
+    /** The receivers of places, which are read as a part of the whole place. */
+    private final Set<Ast.Expr> placeParts = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+
+    /** In a loop that lends each element for writing, the array is read only through the element. */
+    private void requireNotWalkedForWriting(Ast.Expr place, Scope scope) {
+        if (lentPlaces.isEmpty()) return;
+        if (place instanceof Ast.MemberExpr member) placeParts.add(member.receiver());
+        if (place instanceof Ast.IndexExpr indexed) placeParts.add(indexed.receiver());
+        if (placeParts.contains(place) || !(projectionBase(place) instanceof Ast.NameExpr base)) return;
+        VarState state = scope.lookup(base.name());
+        String path = placePath(place);
+        for (LentPlace lent : lentPlaces) {
+            if (state != null && lent.writing == state
+                    && ((lent.path + ".").startsWith(path + ".") || (path + ".").startsWith(lent.path + "."))) {
+                throw error(E_BORROW, "cannot read '" + base.name()
+                        + (path.length() > lent.path.length() ? lent.path : path) + "' while a loop lends the elements of '"
+                        + lent.walked + lent.path + "' for writing");
             }
         }
     }
@@ -10936,7 +10998,7 @@ public final class OwnershipChecker {
             field.kind = ValueKind.IMM_BORROW;
         }
         // A scalar or an ActorRef was copied out, so the arm no longer needs the value.
-        if (reads) lentPlaces.add(new LentPlace(ownershipRoot(source), placePath(subject), null));
+        if (reads) lentPlaces.add(new LentPlace(ownershipRoot(source), placePath(subject), null, null));
         return reads;
     }
 
@@ -10949,45 +11011,6 @@ public final class OwnershipChecker {
             checkExpr(guard, arm, false);
         } finally {
             guardedFields = previous;
-        }
-    }
-
-    /**
-     * Names that a pattern reads out of a field or an element. The value stays
-     * there, so the body may not give it away. If this function owns everything
-     * around the field it may, and then the whole owner is used up.
-     */
-    private void keepInPlace(Ast.Expr subject, Scope scope, Scope names) {
-        if (!(subject instanceof Ast.MemberExpr) && !(subject instanceof Ast.IndexExpr)) return;
-        List<VarState> parts = new ArrayList<>();
-        for (VarState name : names.locals.values()) {
-            if (name.aliasSource == null && name.kind == ValueKind.MOVE_ONLY && name.keptBy == null && name.partOf == null) {
-                parts.add(name);
-            }
-        }
-        if (parts.isEmpty()) return;
-        Ast.Expr place = subject;
-        boolean owned = true;
-        while (owned && place instanceof Ast.MemberExpr member) {
-            place = member.receiver();
-            Ast.TypeRef holder = syntacticType(place, scope);
-            // Shared<T> and other handles are copies: someone else can reach the value as well.
-            owned = holder != null && !holder.inferArguments() && !holder.isBorrow() && kindOfType(holder) == ValueKind.MOVE_ONLY
-                    && !holder.name().equals("Shared");
-        }
-        VarState owner = owned && place instanceof Ast.NameExpr named ? scope.lookup(named.name()) : null;
-        if (owner != null) owner = ownershipRoot(owner);
-        // A new object that no name holds has no other owner.
-        boolean fresh = owned && (place instanceof Ast.CallExpr || place instanceof Ast.AwaitExpr);
-        if (fresh) return;
-        boolean usable = owner != null && owner.kind == ValueKind.MOVE_ONLY && owner.keptBy == null && !owner.type.isBorrow();
-        for (VarState part : parts) {
-            if (usable) {
-                part.partOf = owner;
-                part.siblings = parts;
-            } else {
-                part.keptBy = "the field or element that it was read from still holds it";
-            }
         }
     }
 
@@ -12378,7 +12401,8 @@ public final class OwnershipChecker {
                 || kindOfType(element) == ValueKind.COPY
                 || !(projectionBase(loop.iterable()) instanceof Ast.NameExpr base)) return null;
         VarState state = scope.lookup(base.name());
-        return state == null ? null : new LentPlace(ownershipRoot(state), placePath(loop.iterable()), base.name());
+        return state == null ? null : new LentPlace(ownershipRoot(state), placePath(loop.iterable()), base.name(),
+                loop.mutableReferent() ? state : null);
     }
 
     private void requireUsable(VarState state, String name, boolean write) {

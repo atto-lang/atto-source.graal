@@ -132,18 +132,6 @@ abstract class AttoDelegatingActorExecutorV1 implements ActorRuntime.ActorCodeEx
         delegate.reportCleanupFailure(type, failure);
     }
 
-    @Override public void trialKeeps(String type, ActorRuntime.ActorCodeExecutor earlier) {
-        delegate.trialKeeps(type, earlier);
-    }
-
-    @Override public void wentBack(String type, ActorRuntime.ActorCodeExecutor earlier, Throwable cause, long lostChanges) {
-        delegate.wentBack(type, earlier, cause, lostChanges);
-    }
-
-    @Override public void keepsNoState(String type) { delegate.keepsNoState(type); }
-
-    @Override public void lostMail(String type, long messages) { delegate.lostMail(type, messages); }
-
     @Override public OresFuture<?> startHook(String type, ActorRuntime.ActorOwnedGuestState state) {
         return delegate.startHook(type, state);
     }
@@ -160,6 +148,18 @@ abstract class AttoDelegatingActorExecutorV1 implements ActorRuntime.ActorCodeEx
             String type, ActorRuntime.ActorOwnedGuestState state, ActorRuntime.ActorContext<Object> context) {
         return delegate.startTearDown(type, state, context);
     }
+
+    @Override public void trialKeeps(String type, ActorRuntime.ActorCodeExecutor earlier) {
+        delegate.trialKeeps(type, earlier);
+    }
+
+    @Override public void wentBack(String type, ActorRuntime.ActorCodeExecutor earlier, Throwable cause, long lostChanges) {
+        delegate.wentBack(type, earlier, cause, lostChanges);
+    }
+
+    @Override public void keepsNoState(String type) { delegate.keepsNoState(type); }
+
+    @Override public void lostMail(String type, long messages) { delegate.lostMail(type, messages); }
 
     @Override public boolean isPanic(Throwable failure) {
         return delegate.isPanic(failure);

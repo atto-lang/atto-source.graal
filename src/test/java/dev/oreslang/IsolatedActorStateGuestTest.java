@@ -22,7 +22,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 final class IsolatedActorStateGuestTest {
     @TempDir Path temp;
 
-
+    /** The output, and the reports of the supervisor after it. */
     private List<String> run(String program) throws Exception {
         var out = new ByteArrayOutputStream();
         var err = new ByteArrayOutputStream();
@@ -41,6 +41,7 @@ final class IsolatedActorStateGuestTest {
                   receive(ActorMail<int> mail): void USING {
                     val n = mail.value;
                     self.handle_state(critical-write |s| -> { s.seen = s.seen + n; });
+                    if n == 3 do throw! new Error("three"); fi
                     stdio.println("own " + to_string(self.handle_state(critical-read |s| -> s.seen)));
                   }
                 end
@@ -56,6 +57,19 @@ final class IsolatedActorStateGuestTest {
                   stop! a; await a.get_done();
                   b.send(1);
                   stop! b; await b.get_done();
+                  return 42;
+                }
+                """));
+    }
+
+    @Test
+    void aFailedMessageIsUndoneAndTheActorRestarts() throws Exception {
+        assertEquals(List.of("own 41", "own 46", "actor Own restarted after a failure: three"),
+                run(counter("using state.read, state.write") + """
+                pub susp fnc main(): int {
+                  val a = spawn Own(40);
+                  a.send(1); a.send(3); a.send(5);
+                  stop! a; await a.get_done();
                   return 42;
                 }
                 """));

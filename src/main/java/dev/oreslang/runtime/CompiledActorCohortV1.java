@@ -160,6 +160,10 @@ final class CompiledActorCohortV1 implements AttoRestartDeployTargetV1 {
     // ---- Actors ----
 
     ActorRuntime.ActorRef<Object> spawn(List<Object> arguments) {
+        return spawn(arguments, false, null);
+    }
+
+    ActorRuntime.ActorRef<Object> spawn(List<Object> arguments, boolean workers, Integer mailboxCapacity) {
         Member member;
         Running code;
         synchronized (this) {
@@ -169,7 +173,8 @@ final class CompiledActorCohortV1 implements AttoRestartDeployTargetV1 {
         }
         ActorRuntime.ActorRef<Object> ref;
         try {
-            ref = runtime.spawnProgramActor(kind, code, name, member.arguments, java.util.Map.of());
+            ref = workers ? runtime.spawnWorkersCodeActor(kind, code, name, member.arguments, mailboxCapacity)
+                    : runtime.spawnProgramActor(kind, code, name, member.arguments, java.util.Map.of());
         } catch (RuntimeException | Error failure) {
             synchronized (this) { members.remove(member); }
             throw failure;
@@ -263,6 +268,10 @@ final class CompiledActorCohortV1 implements AttoRestartDeployTargetV1 {
     // ---- Requests ----
 
     @Override public boolean choosesAndDrains() { return true; }
+
+    @Override public synchronized String code(boolean ofCandidate) {
+        return (ofCandidate ? candidate : stable).code.upgradeIdentity(name).codeSha256();
+    }
 
     @Override public CompletableFuture<Object> load(Path path, String sha256) {
         try {
