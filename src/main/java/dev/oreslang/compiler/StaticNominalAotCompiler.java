@@ -33,7 +33,7 @@ public final class StaticNominalAotCompiler {
     /** Failures are guest errors, which generated catch blocks see. */
     private static final String ARITHMETIC = "dev.oreslang.runtime.GuestIntegerArithmetic.";
     /** Operators that always evaluate both sides, from left to right. */
-    private static final Set<String> STRICT = Set.of("+", "-", "*", "%", "eq", "neq", "<", "<=", ">", ">=");
+    private static final Set<String> STRICT = Set.of("+", "-", "*", "%", "^^", "eq", "neq", "<", "<=", ">", ">=");
     private static final String CLEANUP = "dev.oreslang.runtime.GuestFinally.";
     private static final int MAX_CALLABLES = 128, MAX_CLASSES = 64, MAX_DEPTH = 64, MAX_STATEMENTS = 4096;
 
@@ -2208,6 +2208,10 @@ public final class StaticNominalAotCompiler {
                 case "+" -> {
                     if (left.type == TEXT) yield copy(TEXT, "(" + l + " + " + r + ")");
                     require(INT, left.type); yield copy(INT, ARITHMETIC + "add(" + l + ", " + r + ")");
+                }
+                case "^^" -> {
+                    require(INT, left.type);
+                    yield copy(INT, "(" + l + " ^ " + r + ")");
                 }
                 case "/" -> throw unsupported("int / int gives a double, which this compiler does not lower");
                 case "-", "*" -> {
