@@ -32,7 +32,7 @@ final class ScalarLoopNodesTest {
                 fnc step(int x): int { return x + 3; }
                 pub fnc main(): void {
                   let int total = 0;
-                  for (let int i = 0; i < 1000; i = i + 1) { total = step(total); }
+                  for (let int i = 0; i < 1000; set i <- i + 1) { set total <- step(total); }
                   stdio.stdout.write(total);
                   stdio.stdout.write("|");
                   stdio.stdout.write(process.descriptor.scalar_loop_chunks);
@@ -50,7 +50,7 @@ final class ScalarLoopNodesTest {
         assertEquals("45|1", run("""
                 fnc init(): void {
                   let int t = 0;
-                  for (let int i = 0; i < 10; i = i + 1) { t = t + i; }
+                  for (let int i = 0; i < 10; set i <- i + 1) { set t <- t + i; }
                   stdio.stdout.write(t);
                   return;
                 }
@@ -67,7 +67,7 @@ final class ScalarLoopNodesTest {
         String output = run("""
                 pub fnc main(): void {
                   let int total = 0;
-                  for (let int i = 0; i < 20000; i = i + 1) { total = total + i; }
+                  for (let int i = 0; i < 20000; set i <- i + 1) { set total <- total + i; }
                   stdio.stdout.write(process.descriptor.source_loop_cooperates);
                   return;
                 }
@@ -82,29 +82,29 @@ final class ScalarLoopNodesTest {
                 fnc pick(int x): int { if Integer.rem(x, 3) == 0; do return -x; fi if Integer.mod(x, 5) == 0; do return x * 2; fi return x; }
                 fnc nothing(int x): void { val int y = x; }
                 fnc find(int wanted): int {
-                  for (let int i = 0; i < 5000; i = i + 1) { if i * i >= wanted; do return i; fi }
+                  for (let int i = 0; i < 5000; set i <- i + 1) { if i * i >= wanted; do return i; fi }
                   return -1;
                 }
                 fnc skip(): int {
                   let int seen = 0;
                   let int i = 0;
                   loop do
-                    i = i + 1;
+                    set i <- i + 1;
                     if Integer.rem(i, 2) == 0; do continue; fi
                     if i > 700; do break; fi
                     val int i2 = i + 1;
-                    if true; do val int i2 = i * 3; seen = seen + i2; fi
-                    seen = seen + i2;
+                    if true; do val int i2 = i * 3; set seen <- seen + i2; fi
+                    set seen <- seen + i2;
                     nothing(seen);
                   done
                   return seen + i;
                 }
                 fnc nested(): int {
                   let int total = 0;
-                  for (let int i = 0; i < 40; i = i + 1) {
-                    for (let int j = 0; j < 40; j = j + 1) {
+                  for (let int i = 0; i < 40; set i <- i + 1) {
+                    for (let int j = 0; j < 40; set j <- j + 1) {
                       if j == 30; do break; fi
-                      total = total + pick(i * j);
+                      set total <- total + pick(i * j);
                     }
                   }
                   return total;
@@ -128,11 +128,11 @@ final class ScalarLoopNodesTest {
                   let bool flip = false;
                   let string text = "";
                   let int bits = 1;
-                  for (let int i = 0; i < 300; i = i + 1) {
-                    f = f * 1.01 - 0.25;
-                    flip = !flip && (f > 0.0 || i < 3);
-                    if Integer.rem(i, 50) == 0; do text = text + "x"; fi
-                    bits = ((bits <<< 1) ^^ i) & 65535;
+                  for (let int i = 0; i < 300; set i <- i + 1) {
+                    set f <- f * 1.01 - 0.25;
+                    set flip <- !flip && (f > 0.0 || i < 3);
+                    if Integer.rem(i, 50) == 0; do set text <- text + "x"; fi
+                    set bits <- ((bits <<< 1) ^^ i) & 65535;
                   }
                   stdio.println(f);
                   stdio.println(flip);
@@ -153,10 +153,10 @@ final class ScalarLoopNodesTest {
                   let float sum = 0.0;
                   let int truncated = 0;
                   let int infinite = 0;
-                  for (let int i = 0; i < 1000; i = i + 1) {
-                    sum = sum + half(i);
-                    if 4 > 9 / 2; do truncated = truncated + 1; fi
-                    if 1 / (i - i) > 1000000.0; do infinite = infinite + 1; fi
+                  for (let int i = 0; i < 1000; set i <- i + 1) {
+                    set sum <- sum + half(i);
+                    if 4 > 9 / 2; do set truncated <- truncated + 1; fi
+                    if 1 / (i - i) > 1000000.0; do set infinite <- infinite + 1; fi
                   }
                   stdio.stdout.write(sum);
                   stdio.stdout.write("|");
@@ -175,7 +175,7 @@ final class ScalarLoopNodesTest {
                 fnc run(): void {
                   let int reached = 0;
                   try {
-                    for (let int i = 0; i < 1000; i = i + 1) { reached = i; %s }
+                    for (let int i = 0; i < 1000; set i <- i + 1) { set reached <- i; %s }
                   } catch (e) { stdio.println("caught"); } finally { stdio.println(reached); }
                   return;
                 }
@@ -192,7 +192,7 @@ final class ScalarLoopNodesTest {
                 fnc outer(int x): int { val int y = risky(x); return y; }
                 pub fnc main(): void {
                   let int total = 0;
-                  for (let int i = 0; i < 1000; i = i + 1) { total = total + outer(i); }
+                  for (let int i = 0; i < 1000; set i <- i + 1) { set total <- total + outer(i); }
                   return;
                 }
                 """);
