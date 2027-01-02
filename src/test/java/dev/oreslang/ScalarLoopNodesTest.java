@@ -247,7 +247,7 @@ final class ScalarLoopNodesTest {
             for (int i = 0; i < 4; i++) body.append(statement(2, variables));
             int rounds = 1 + random.nextInt(400);
             return helper + "fnc run(): void { let int a = " + random.nextInt(9) + "; let int b = 7;\n try {\n"
-                    + "for (let int i = 0; i < " + rounds + "; i = i + 1) {\n" + body + "}\n"
+                    + "for (let int i = 0; i < " + rounds + "; set i <- i + 1) {\n" + body + "}\n"
                     + "} catch (e) { stdio.println(\"caught\"); }\n"
                     + "stdio.println(a); stdio.println(b); return; }\n"
                     + "pub fnc main(): void { run(); stdio.stdout.write(\"#\");"
