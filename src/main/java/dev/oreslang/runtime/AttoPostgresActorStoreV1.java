@@ -242,6 +242,12 @@ public final class AttoPostgresActorStoreV1 implements SharedDurableActorStore {
                 tenantId, workflowId, runId, after, codeGeneration, limit));
     }
 
+    @Override public Backlog backlog(String tenantId, String workflowId, String runId) {
+        return transaction((t, again) -> t.rows("SELECT (SELECT count(*) FROM atto_durable_inbox WHERE " + TYPE + " AND NOT consumed), "
+                + "(SELECT count(*) FROM atto_durable_outbox WHERE " + TYPE + " AND receipt_id IS NULL)",
+                r -> new Backlog(r.getLong(1), r.getLong(2)), tenantId, workflowId, runId, tenantId, workflowId, runId).get(0));
+    }
+
     @Override public void describeState(String codeGeneration, String descriptor) {
         transaction((t, again) -> t.change("INSERT INTO atto_durable_state_schemas (code_generation,descriptor) VALUES (?,?) ON CONFLICT DO NOTHING",
                 codeGeneration, descriptor));

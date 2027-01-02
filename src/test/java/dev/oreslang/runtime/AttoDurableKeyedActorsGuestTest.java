@@ -103,7 +103,7 @@ class AttoDurableKeyedActorsGuestTest {
     /** Fails or holds chosen calls of the real store. */
     static final class Faults implements DurableActorStore {
         final DurableActorStore real;
-        volatile boolean failBeforeCommit, failAfterCommit, failAcknowledge;
+        volatile boolean failBeforeCommit, failAfterCommit, failAcknowledge, failRemoval;
         volatile CountDownLatch holdCommit;
         final CountDownLatch atCommit = new CountDownLatch(1);
         volatile Throwable lateCommit;
@@ -111,6 +111,7 @@ class AttoDurableKeyedActorsGuestTest {
         Faults(DurableActorStore real) { this.real = real; }
         @Override public List<SavedStates> savedStates(String t, String w, String r) { return real.savedStates(t, w, r); }
         @Override public List<WaitingMessages> waitingMessages(String t, String w, String r) { return real.waitingMessages(t, w, r); }
+        @Override public Backlog backlog(String t, String w, String r) { return real.backlog(t, w, r); }
         @Override public void describeState(String generation, String descriptor) { real.describeState(generation, descriptor); }
         @Override public String stateDescription(String generation) { return real.stateDescription(generation); }
         @Override public boolean exists(Address a) { return real.exists(a); }
@@ -118,8 +119,12 @@ class AttoDurableKeyedActorsGuestTest {
         @Override public Activation activate(Address a) { return real.activate(a); }
         @Override public boolean enqueue(Address a, Inbound m) { return real.enqueue(a, m); }
         @Override public void hibernate(Address a, long epoch) { real.hibernate(a, epoch); }
-        @Override public ReceiptPass beginReceiptPass(long now, long acceptedUntil) { return real.beginReceiptPass(now, acceptedUntil); }
+        @Override public ReceiptPass beginReceiptPass(long now, long acceptedUntil) {
+            if (failRemoval) throw new IllegalStateException("no such table");
+            return real.beginReceiptPass(now, acceptedUntil);
+        }
         @Override public ReceiptPass forgetReceipts(String t, String w, String r, ReceiptPass pass, int limit) {
+            if (failRemoval) throw new IllegalStateException("no such table");
             return real.forgetReceipts(t, w, r, pass, limit);
         }
         @Override public List<String> savedByOthers(String t, String w, String r, String generation, String after, int limit) {
@@ -275,6 +280,55 @@ class AttoDurableKeyedActorsGuestTest {
         for (int i : new int[] {1, 256, 257, 300}) assertEquals(Status.OK, h.tell("x", "m" + i, 1L));
         h.awaitOut("x", "m1/0=301", "m256/0=302", "m257/0=303", "m300/0=304");
         h.awaitOut("y", "m2/0=3", "m3/0=6", "m2/0=8");
+    }
+
+    @Test void theReportShowsWhatWaitsAndWhatStopped() throws Exception {
+        Host h = new Host();
+        h.table.remember(java.time.Duration.ofMillis(1));
+        for (String key : List.of("a", "b", "c")) {
+            h.tell(key, "m1", 1L);
+            h.awaitOut(key, "m1/0=1");
+        }
+        await(() -> h.table.report(1).join().waitingOutputs() == 0);
+        h.store.failBeforeCommit = true;
+        h.tell("b", "m2", 2L);
+        h.awaitStopped("b");
+        h.tell("b", "m3", 3L);
+        h.store.failAcknowledge = true;
+        h.tell("c", "m2", 2L);
+        h.awaitStopped("c");
+        h.store.failRemoval = true;
+        h.tell("a", "m2", 2L);
+        h.awaitOut("a", "m1/0=1", "m2/0=3");
+        await(() -> h.table.report(1).join().waitingOutputs() == 1);
+
+        AttoDurableReportV1 all = h.table.report(9).get(30, TimeUnit.SECONDS);
+        assertEquals(Set.of("b", "c"), Set.copyOf(all.stoppedKeys().stream().map(AttoDurableReportV1.StoppedKey::key).toList()));
+        for (var one : all.stoppedKeys()) {
+            assertEquals(h.table.shardOf(one.key()), one.shard());
+            assertEquals(h.table.keyStatus(one.key()).get(30, TimeUnit.SECONDS).reason(), one.reason());
+        }
+        assertEquals(1, h.table.report(1).get(30, TimeUnit.SECONDS).stoppedKeys().size());
+        assertEquals(List.of(1L, 2L, 2L, 1L), List.of(all.active(), all.stopped(), all.waitingMessages(), all.waitingOutputs()));
+        assertEquals("no such table", all.removalProblem());
+        // 7 accepted, 6 run and one of them in vain, 5 delivered and one of them in vain
+        assertEquals(List.of(7L + 6 + 5, 2L), List.of(all.saves().count(), all.saves().failed()));
+        assertTrue(all.saves().nanos() > 0);
+
+        h.store.failRemoval = false;
+        h.tell("a", "m3", 3L);
+        h.awaitOut("a", "m1/0=1", "m2/0=3", "m3/0=6");
+        assertEquals("", h.table.report(0).get(30, TimeUnit.SECONDS).removalProblem(), "the next one worked");
+        h.table.resume("b", Resume.RETRY).get(30, TimeUnit.SECONDS);
+        h.table.resume("c", Resume.RETRY).get(30, TimeUnit.SECONDS);
+        await(() -> h.table.report(1).join() instanceof AttoDurableReportV1 r && r.stopped() + r.waitingMessages() + r.waitingOutputs() == 0);
+    }
+
+    @Test void theReportIsOpenMetrics() throws Exception {
+        var saves = new AttoDurableReportV1.Saves(1, 1_500_000_002L, List.of(0L, 2L, 3L, 3L, 3L, 4L, 4L, 4L));
+        assertEquals(java.nio.file.Files.readString(Path.of(getClass().getResource("/durable-general-actors/report.txt").toURI())),
+                new AttoDurableReportV1("Order", 8, 3, 2, List.of(new AttoDurableReportV1.StoppedKey("private", 1, "v1", "why")),
+                        Map.of("v2", new AttoDurableKeyedActorsV1.NodeStats(7, 1, 5), "v\"1\\", new AttoDurableKeyedActorsV1.NodeStats(40, 1, 0)), 6, 1, saves, "disk full").openMetrics());
     }
 
     @Test void keysThatWereIdleForLongestAreDropped() throws Exception {
