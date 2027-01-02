@@ -511,6 +511,23 @@ public final class Parser {
         return tokens.get(open + 1).lexeme().equals("critical") && (mode.equals("read") || mode.equals("write"));
     }
 
+    /** Whether a guard of the actor being parsed has a loop or a {@code let} local. */
+    private boolean guardsNeedFields() {
+        for (int at = current; at < tokens.size() && tokens.get(at).type() != ACTOR; at++) {
+            if (!actorGuardAt(at)) continue;
+            int depth = 0;
+            do {
+                switch (tokens.get(at).type()) {
+                    case LPAREN -> depth++;
+                    case RPAREN -> depth--;
+                    case FOR, WHILE, LOOP, LET -> { return true; }
+                    default -> { }
+                }
+            } while (depth > 0 && ++at < tokens.size());
+        }
+        return false;
+    }
+
     private boolean guardWrites(int open) {
         return tokens.get(open + 3).lexeme().equals("write");
     }
@@ -541,7 +558,7 @@ public final class Parser {
                 consume(RPAREN, "expected ')' after handle_state callback");
                 return value;
             }
-            List<Ast.Stmt> body = check(LBRACE) ? parseBlock() : List.of(new Ast.ExprStmt(parseExpression()));
+            List<Ast.Stmt> body = check(LBRACE) ? parseBlock() : List.of(expressionStatement(parseExpression()));
             consume(RPAREN, "expected ')' after handle_state callback");
             return guard.statement(body);
         } catch (IllegalArgumentException refused) {
@@ -4635,8 +4652,10 @@ public final class Parser {
                     sealedStateFields.add(new Ast.ProtectedStateField(fieldName, type, initializer, binding));
                 }
                 consume(RBRACE, "unterminated sealed actor state container");
+                wide |= !prefix.durable() && !inspectMachines && methods.isEmpty() && guardsNeedFields();
                 if (wide) {
                     // The sealed region holds numbers, text and owned slots that start empty.
+                    // Its guards have no loops and no locals that change.
                     // Every other block becomes private fields, which only a guard can reach.
                     if (!methods.isEmpty())
                         throw error(previous(), "a state block with these types must come before the actor's methods");
@@ -8748,8 +8767,18 @@ public final class Parser {
             expression = Ast.IoShorthand.write(write.left(), write.right());
         }
         consumeExpressionStatementTerminator(expression, "expression statement should end with ';'");
-        return new Ast.ExprStmt(expression);
+        return expressionStatement(expression);
     }
+
+    /** A statement that is one expression; `rows.sort_by_key(key)` becomes its steps. */
+    private Ast.Stmt expressionStatement(Ast.Expr expression) {
+        // A class of this file may have a method of that name.
+        if (declaresRowSort == null) declaresRowSort = java.util.stream.IntStream.range(1, tokens.size() - 1)
+                .anyMatch(at -> tokens.get(at).lexeme().equals(RowSort.WORD) && tokens.get(at - 1).type() != DOT);
+        return declaresRowSort ? new Ast.ExprStmt(expression) : RowSort.statement(expression);
+    }
+
+    private Boolean declaresRowSort;
 
     /** At {@code >> val|let|const}: a read that declares its binding (never a shift). */
     private boolean checkIoReadBinder() {
