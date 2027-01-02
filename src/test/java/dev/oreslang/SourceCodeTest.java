@@ -274,7 +274,7 @@ final class SourceCodeTest {
                     + loop(2, List.of("a", "b", "p"), false) + " return " + number(1, List.of("a", "b", "p")) + "; }\n";
             String f = "fnc f(int p): int {\n val xs = new Array<int>(); xs.add(p); xs.add(5); xs.add(2);\n"
                     + " let int a = 1; let int b = 7;\n" + loop(2, List.of("a", "b", "p"), true)
-                    + " for (const x of xs) { a = Integer.rem(a, 1009) + x; }\n return a; }\n";
+                    + " for (const x of xs) { set a <- Integer.rem(a, 1009) + x; }\n return a; }\n";
             return g + f + "fnc run(): void { try { stdio.println(f(" + random.nextInt(9)
                     + ")); } catch (e) { stdio.println(\"caught\"); } return; }\n"
                     + "pub fnc main(): void { run();\n" + COUNT + "return; }\n";
@@ -287,13 +287,13 @@ final class SourceCodeTest {
             StringBuilder body = new StringBuilder();
             for (int n = 0; n < 3; n++) body.append(statement(depth - 1, variables, calls));
             return "for (let int " + i + " = 0; " + i + " < " + (1 + random.nextInt(depth == 2 ? 60 : 12)) + "; "
-                    + i + " = " + i + " + 1) {\n" + body + "}\n";
+                    + "set " + i + " <- " + i + " + 1) {\n" + body + "}\n";
         }
 
         private String statement(int depth, List<String> variables, boolean calls) {
             return switch (random.nextInt(depth == 0 ? 5 : 8)) {
-                case 0 -> "a = Integer.rem(" + number(2, variables) + ", 100003);\n";
-                case 1 -> "b = Integer.rem(" + number(2, variables) + ", 977);\n";
+                case 0 -> "set a <- Integer.rem(" + number(2, variables) + ", 100003);\n";
+                case 1 -> "set b <- Integer.rem(" + number(2, variables) + ", 977);\n";
                 case 2 -> {
                     String name = "v" + names++;
                     String text = "val int " + name + " = " + number(1, variables) + ";\n";
@@ -302,8 +302,8 @@ final class SourceCodeTest {
                 }
                 case 3 -> random.nextBoolean() ? "if xs.size < 40; do xs.add(" + number(1, variables) + "); fi\n"
                         : "xs.set(" + index(variables) + ", " + number(1, variables) + ");\n";
-                case 4 -> calls ? "b = Integer.rem(g(borrow! mut xs, " + number(1, variables) + "), 977);\n"
-                        : "a = a + xs.get(" + index(variables) + ");\n";
+                case 4 -> calls ? "set b <- Integer.rem(g(borrow! mut xs, " + number(1, variables) + "), 977);\n"
+                        : "set a <- a + xs.get(" + index(variables) + ");\n";
                 case 5 -> loop(depth, variables, false);
                 case 6 -> "if " + bool(variables) + "; do\n" + statement(depth - 1, new ArrayList<>(variables), calls)
                         + "else\n" + statement(depth - 1, new ArrayList<>(variables), calls) + "fi\n";
