@@ -87,11 +87,12 @@ final class ReactiveSignalLowering {
             pos++;
         }
     }
+    private static final Set<String> RESERVED = Set.of("main", "int", "bool", "mut", "task", "else",
+            "loop", "susp", "as", "from", "static", "end", "rt", "unsafe", "new", "break", "continue");
     private String name() {
         var t = peek();
         if (t.type() != IDENT || !t.lexeme().matches("[a-z][a-z0-9_]{0,127}")
-                || Set.of("main", "int", "bool", "mut", "task", "else", "loop", "susp", "as", "from",
-                          "static", "end", "rt", "unsafe", "new", "break", "continue").contains(t.lexeme()))
+                || RESERVED.contains(t.lexeme()))
             throw error("invalid local");
         pos++;
         return t.lexeme();
