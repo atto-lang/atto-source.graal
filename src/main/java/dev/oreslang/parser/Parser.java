@@ -494,11 +494,11 @@ public final class Parser {
         dev.oreslang.ast.SealedActorState.Guard guard = new dev.oreslang.ast.SealedActorState.Guard(binder, writes);
         try {
             if (!statementPosition) {
-                if (writes || check(LBRACE)) {
+                if (writes && !check(LBRACE)) {
                     throw error(open, "ACTOR_STATE_GUARD: only critical-read |" + binder
-                            + "| -> expression yields a value");
+                            + "| -> expression, or a block that ends with return, yields a value");
                 }
-                Ast.Expr value = guard.value(parseExpression());
+                Ast.Expr value = check(LBRACE) ? guard.valueBlock(parseBlock()) : guard.value(parseExpression());
                 consume(RPAREN, "expected ')' after handle_state callback");
                 return value;
             }
@@ -737,7 +737,7 @@ public final class Parser {
 
     public static Ast.Program parse(String source) {
         return new Parser(ContextualIntLowering.lower(
-                ClosedStructLowering.lower(new Lexer(source).scan()))).parseProgram();
+                ClosedStructLowering.lower(ReactiveSignalLowering.scan(source)))).parseProgram();
     }
 
     /** Explicit draft v1/v2 source grammar. This is a real parser entrypoint,
@@ -862,7 +862,8 @@ public final class Parser {
     private boolean pureConditionals;
 
     private static VerifiedConditionals parseStrictAtto(String source, boolean pureConditionals, boolean listProfile) {
-        List<Token> scanned = new Lexer(source).scan();
+        List<Token> scanned = pureConditionals || listProfile ? new Lexer(source).scan()
+                : ReactiveSignalLowering.scan(source);
         for (int i = 0; i < scanned.size(); i++) {
             Token token = scanned.get(i);
             // Admit only the exact terminal overflow catch mismatch rethrow.
@@ -8229,6 +8230,19 @@ public final class Parser {
                             ? "yield* statement should end with ';'"
                             : "yield statement should end with ';'");
             return new Ast.YieldStmt(value, delegated);
+        }
+        if (check(SUSPENDS) && checkNext(DEFER)) {
+            // The block may wait. It runs in place, as a part of this function.
+            advance();
+            advance();
+            if (match(PIPE)) {
+                consume(PIPE, "a deferred cleanup takes no parameters");
+                consume(ARROW, "expected '->' after '||'");
+            }
+            if (!check(LBRACE)) throw error(peek(), "susp defer takes a block, such as susp defer { await close(); };");
+            List<Ast.Stmt> cleanup = parseDeferNullaryBlock().blockBody();
+            consumeStatementTerminator("defer statement should end with ';'");
+            return new Ast.DeferStmt(new Ast.LambdaExpr(List.of(), null, cleanup, false, null, true));
         }
         if (match(DEFER)) {
             Ast.Expr expression;
