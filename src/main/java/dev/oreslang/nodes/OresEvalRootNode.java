@@ -1918,6 +1918,11 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         @Override
+        public boolean hasTearDown(String actorTypeName) {
+            return findMethod(requireLocalActorClass(actorTypeName), CallableSelector.instance("tear_down", 0)) != null;
+        }
+
+        @Override
         public boolean tearDownWaits(String actorTypeName) {
             Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
             Ast.MethodDecl teardown = findMethod(klass, CallableSelector.instance("tear_down", 0));
