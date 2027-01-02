@@ -58,35 +58,15 @@ final class SharedTaskProgramsTest {
     }
 
     static {
-        gap("The task cleans up, but SIGTERM still cuts off the receive cleanup: atto-source.java#4371.",
-                List.of("no line 'receive heard' in its place\nexit 143\ntask heard\ntask cleaned\ngone\nwaiting"),
-                "task-scope-v1/pass/cleanup-scopes");
-        gap("A function cannot have susp defer yet: atto-source.java#4371, not ported yet.",
-                List.of("parse error"),
-                "tasks-v1/pass/cleanup-tasks-limit", "tasks-v1/pass/long-cleanup-in-function",
-                "tasks-v1/pass/stopped-cleanup-tasks", "actor-tasks-v1/pass/stopped-cleanup",
-                "task-scope-v1/pass/cleanup");
-        gap("Needs atto-source.java#4371. With it, a cancelled task still cleans up before it cancels its own tasks.",
-                List.of("parse error", "no line 'nested cleaned'"),
+        gap("A cancelled task cleans up before it cancels its own tasks.",
+                List.of("no line 'nested cleaned'"),
                 "tasks-v1/pass/cleanup-tasks");
-        gap("SIGTERM ends the program without its cleanup: atto-source.java#4371, not ported yet.",
-                List.of("no line 'closed'", "no line 'receive heard'", "no line 'body'", "no 'Plain is done'"),
-                "tasks-v1/pass/stopped-during-cleanup", "task-scope-v1/pass/cleanup-scopes-main",
-                "task-scope-v1/pass/stopped", "actor-pools-v1/pass/stopped-mail");
-        gap("Needs atto-source.java#4371. With it, SIGTERM still cuts off the cleanup of a scope body that is already running.",
-                List.of("no line 'child'", "no line 'cleanup one'", "no line 'waiting'",
-                        "no line 'cleaning'"),
+        gap("SIGTERM cuts off the cleanup of a scope body that is already running.",
+                List.of("no line 'child'", "no line 'cleanup one'", "no line 'waiting'", "no line 'cleaning'"),
                 "task-scope-v1/pass/actor-stopped");
-        gap("handle_state cannot read mail.value inside its block yet.",
-                List.of("critical-state body admits only bounded scalar expressions", "state authority requires an owning instance method"),
-                "actor-tasks-v1/pass/sends", "task-scope-v1/pass/actors", "task-scope-v1/pass/isolated",
-                "actor-pools-v1/pass/many");
         gap("An actor cannot have both init and on_start yet.",
-                List.of("E_ACTOR_INIT_TRANSFER_UNSUPPORTED", "owned state requires a serial actor"),
+                List.of("E_ACTOR_INIT_TRANSFER_UNSUPPORTED"),
                 "actor-tasks-v1/pass/restart-cleanup");
-        gap("tear_down cannot wait yet.",
-                List.of("actor tear_down cannot await"),
-                "actor-tasks-v1/pass/hooks", "actor-tasks-v1/pass/main-fails-tear-down");
         gap("Only HTTP actors can be unary here. The receive of this one also returns its reply, which is not valid Atto.",
                 List.of("unary actor modifier requires HTTP"),
                 "tasks-v1/pass/mixed");
