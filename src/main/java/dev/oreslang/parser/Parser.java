@@ -1603,6 +1603,7 @@ public final class Parser {
             }
         }
         modules = modules.stream().map(Parser::completeForwardActors).toList();
+        if (joinsFunctions) imports.add(libraryNamespace("callable", CALLABLE_LIBRARY, "atto.alloc/callable"));
         if (originClientAlias != null && !usesHttpLibrary()) imports.removeIf(imported -> originClientAlias.equals(imported.namespace()));
         return StaticProxySynthesis.expand(
                 FunctionalLocalStreamLowering.lower(LocalStdinFlowLowering.lower(new Ast.Program(namespace, imports, modules, exports))), staticProxyTargets, staticProxyInterceptors);
@@ -14017,6 +14018,43 @@ public final class Parser {
         return new Ast.SelectExpr(new Ast.SelectStmt(mode, policy, arms, false), values, resultTypes, payload);
     }
 
+    /** The name that {@code alloc.callable} has in a file that joins functions. No source can write it. */
+    private static final String CALLABLE_LIBRARY = "$callable";
+    private boolean joinsFunctions;
+
+    private boolean atFunctionMethod() {
+        return check(DOUBLE_COLON) && current + 1 < tokens.size() && tokens.get(current + 1).type() == IDENT
+                && java.util.Set.of("compose", "and_then").contains(tokens.get(current + 1).lexeme());
+    }
+
+    /**
+     * {@code f::compose g} is {@code compose(f, g)} of the shared file alloc/callable, and
+     * {@code f::and_then g} is {@code and_then(f, g)}. {@code f::compose(g)}, {@code f::compose::call g}
+     * and {@code f::compose::do g} mean the same (atto-spec explicit-invocation-v1).
+     */
+    private Ast.Expr parseFunctionMethod(Ast.Expr function) {
+        consume(DOUBLE_COLON, "expected '::'");
+        String method = advance().lexeme();
+        if (match(DOUBLE_COLON)) {
+            if (!java.util.Set.of("call", "do").contains(peek().lexeme()))
+                throw error(peek(), "E_INTRINSIC: ::" + method + " can only be called, as in `f::" + method + " g`");
+            advance();
+        }
+        List<Ast.Expr> second;
+        if (match(LPAREN)) {
+            second = parseCallArgumentsUntil(RPAREN);
+            consume(RPAREN, "expected ')' after arguments");
+        } else {
+            second = List.of(parseUnary());
+            if (second.getFirst() instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr inner
+                    && inner.receiver().equals(new Ast.NameExpr(CALLABLE_LIBRARY)))
+                throw error(previous(), "E_INTRINSIC: put parentheses around one of the calls of ::" + method);
+        }
+        if (second.size() != 1) throw error(previous(), "E_ARITY: ::" + method + " takes one function, found " + second.size());
+        joinsFunctions = true;
+        return new Ast.CallExpr(new Ast.MemberExpr(new Ast.NameExpr(CALLABLE_LIBRARY), method), List.of(function, second.getFirst()));
+    }
+
     private Ast.Expr parsePostfix() {
         return parsePostfixSuffix(parsePrimary());
     }
@@ -14329,6 +14367,8 @@ public final class Parser {
                         && create.member().equals("create")
                         && dev.oreslang.types.ThreadUseChecker.isNamespace(create.receiver()))
                     expr = parseThreadOptions(created, create);
+            } else if (atFunctionMethod()) {
+                expr = parseFunctionMethod(expr);
             } else if (match(DOT, DOUBLE_COLON)) {
                 Token.Type qualifier = previous().type();
                 String member = consumeMemberName();

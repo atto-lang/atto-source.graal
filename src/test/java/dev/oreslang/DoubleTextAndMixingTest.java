@@ -98,6 +98,11 @@ final class DoubleTextAndMixingTest {
     }
 
     @Test
+    void hotLoops() throws Exception {
+        assertEquals("149992500.0\n699965000.0\n1001\n10000.0\n0", run(resource("hot_loops.atto")));
+    }
+
+    @Test
     void sharedActor() throws Exception {
         Path file = Files.writeString(temp.resolve("actor.atto"), resource("actor.atto"));
         var out = new ByteArrayOutputStream();
