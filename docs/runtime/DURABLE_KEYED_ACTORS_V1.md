@@ -431,7 +431,8 @@ processes on one server are killed, stand still and lose their connections. It n
 ```bash
 mvn test -Dtest=AttoPostgresKeyedActorsGuestTest -Datto.durable.kills=40 \
   "-Datto.postgres=jdbc:postgresql://localhost/test?user=test" \
-  "-Datto.postgres.crash=docker kill -s KILL pg; docker start pg"   # optional: also crash the server
+  "-Datto.postgres.crash=docker kill -s KILL pg; docker start pg; until docker exec pg pg_isready; do sleep 0.1; done"
 ```
 
+The last option is optional. It also crashes the server, and has to wait until the server is back.
 Without `atto.postgres` these tests are skipped.
