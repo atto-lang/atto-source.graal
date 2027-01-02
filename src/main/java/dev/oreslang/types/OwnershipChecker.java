@@ -993,7 +993,7 @@ public final class OwnershipChecker {
             Object previousParkingCallable = currentParkingCallable;
             currentParkingCallable = method;
             try {
-                checkBlock(method.body(), scope, method.returnType());
+                checkBlock(receivedObject(klass, method, scope), scope, method.returnType());
             } finally {
                 currentInstanceMethodOwner = previousInstanceOwner;
                 currentParkingCallable = previousParkingCallable;
@@ -1001,6 +1001,39 @@ public final class OwnershipChecker {
             }
         }
     }
+
+    /**
+     * The body of {@code method}. If it is a receive whose message holds an object, or
+     * that takes its message, then the message is a local of its own in it.
+     */
+    private List<Ast.Stmt> receivedObject(Ast.ClassDecl klass, Ast.MethodDecl method, Scope scope) {
+        if (klass.actorKind() == Ast.ActorKind.NONE || method.isStatic() || !method.name().equals("receive")
+                || method.parameters().size() != 1 || klass.actorMessageContract().emits() != null) return method.body();
+        String mail = method.parameters().getFirst().name();
+        VarState envelope = scope.lookup(mail);
+        if (!isBuiltinActorEnvelopeValue(envelope) || !envelope.type.name().equals("ActorMail")) return method.body();
+        Ast.TypeRef payload = envelope.type.arguments().getFirst();
+        if (kindOfType(payload) != ValueKind.MOVE_ONLY || isRequestPayload(payload)
+                || !holdsClass(payload, 0) && !ReceivedMail.takes(method.body(), mail)) return method.body();
+        VarState owned = new VarState(payload, false, ValueKind.MOVE_ONLY, Origin.PARAM);
+        owned.readOnlyParameter = true;
+        scope.define(ReceivedMail.payloadOf(mail), owned);
+        return ReceivedMail.asLocal(method.body(), mail, (before, after) -> {
+            if (before instanceof Ast.CallExpr call && typedParkingSites != null && typedParkingSites.remove(call))
+                typedParkingSites.add((Ast.CallExpr) after);
+        });
+    }
+
+    private boolean holdsClass(Ast.TypeRef type, int depth) {
+        if (type == null || depth > 64) return false;
+        Ast.ClassDecl klass = findClass(type.name());
+        if (klass != null) return klass.actorKind() == Ast.ActorKind.NONE;
+        if (type.isClosedAggregateType())
+            return type.aggregateMembers().values().stream().anyMatch(member -> holdsClass(member, depth + 1));
+        return type.arguments().stream().anyMatch(argument -> holdsClass(argument, depth + 1));
+    }
+
+    static IllegalArgumentException unsupportedMailUse(String message) { return error(E_UNSUPPORTED, message); }
 
     /** No implicit lifetime parameters exist for class or actor storage. */
     private void rejectBorrowedFields(Ast.ClassDecl klass) {
@@ -3668,7 +3701,7 @@ public final class OwnershipChecker {
 
     private boolean directSourceRequest(Ast.Expr value, Scope scope) {
         return value instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr member
-                && member.member().equals("request") && isVerifiedActorReference(syntacticType(member.receiver(), scope));
+                && (member.member().equals("request") || member.member().equals("ask")) && isVerifiedActorReference(syntacticType(member.receiver(), scope));
     }
 
     // Deliberately restricted effect proof: exactly one direct scalar field
@@ -6550,15 +6583,21 @@ public final class OwnershipChecker {
             }
             if (receiver != null) requireNoLinePlanAlias(receiver, scope);
         }
-        if (call.callee() instanceof Ast.MemberExpr member && call.arguments().size() == 1) {
+        if (call.callee() instanceof Ast.MemberExpr member && (call.arguments().size() == 1
+                || (member.member().equals("ask") && call.arguments().size() == 2))) {
             Ast.TypeRef owner = syntacticType(member.receiver(), scope);
-            if (member.member().equals("request") && isVerifiedActorReference(owner)) {
+            if ((member.member().equals("request") || member.member().equals("ask")) && isVerifiedActorReference(owner)) {
                 if (admittedRequestCall != call || !(member.receiver() instanceof Ast.NameExpr))
                     throw error(E_LIFETIME, "typed request: directly await a request or retain one task-local pending val");
                 checkExpr(member.receiver(), scope, false);
                 if (call.arguments().getFirst() instanceof Ast.NameExpr)
                     throw error(E_MOVE_UNPROVEN, "typed request: transfer a named request owner with take!");
                 ValueInfo message = checkExpr(call.arguments().getFirst(), scope, true);
+                if (call.arguments().size() == 2) {
+                    if (!(call.arguments().getLast() instanceof Ast.NamedArgExpr timeout) || !timeout.name().equals("timeout_ms"))
+                        throw error(E_UNSUPPORTED, "typed request: expected named timeout_ms");
+                    checkExpr(timeout.value(), scope, false);
+                }
                 if (isBorrowValue(message) || containsBorrowType(message.type))
                     throw error(E_BORROW, "typed request: request requires the owned message");
                 Ast.TypeRef reply = requestReply(message.type);
@@ -6566,7 +6605,7 @@ public final class OwnershipChecker {
                 Ast.TypeRef result = new Ast.TypeRef("Result", List.of(reply, Ast.TypeRef.simple("RequestError")), false);
                 return new ValueInfo(new Ast.TypeRef("Future", List.of(result), false), ValueKind.MOVE_ONLY, null);
             }
-            if (member.member().equals("respond_with") && owner != null && owner.name().equals("ActorMail")
+            if ((member.member().equals("respond_with") || member.member().equals("reply")) && owner != null && owner.name().equals("ActorMail")
                     && owner.arguments().size() == 1 && isRequestPayload(owner.arguments().getFirst())) {
                 if (!(member.receiver() instanceof Ast.NameExpr name) || directRequestMail(
                         new Ast.MemberExpr(name, "value"), scope) == null)
@@ -7722,7 +7761,7 @@ public final class OwnershipChecker {
                 if (!lentPlaces.isEmpty() && target.owner().actorKind() == Ast.ActorKind.NONE
                         && mayWriteReceiver(target.owner(), method)) {
                     // An override of a reading method may still write.
-                    requirePlaceNotLent(member.receiver(), scope, "change");
+                    requirePlaceNotLent(receiverPlace(member.receiver(), scope), scope, "change");
                 }
                 boolean protectedReceiver = false;
                 if (member.receiver() instanceof Ast.NameExpr receiverName) {
@@ -9189,6 +9228,12 @@ public final class OwnershipChecker {
         }
     }
 
+    /** The receiver of a call that may change all of it, so no match may be reading its fields. */
+    private void requireChangeableReceiver(Ast.Expr receiver, Scope scope, String what) {
+        ensureMutableReceiver(receiver, scope, what);
+        if (!lentPlaces.isEmpty()) requirePlaceNotLent(receiverPlace(receiver, scope), scope, "change");
+    }
+
     private static boolean givesBackReceiver(Ast.TypeRef result) {
         return result.name().equals("self") || result.isReceiver();
     }
@@ -9216,12 +9261,6 @@ public final class OwnershipChecker {
         ResolvedMethod target = findMethodTarget(klass, type, member.member(), arity, new LinkedHashSet<>());
         return target != null && !target.method().isStatic() && target.method().returnType().isReceiver()
                 ? place : receiver;
-    }
-
-    /** The receiver of a call that may change all of it, so no match may be reading its fields. */
-    private void requireChangeableReceiver(Ast.Expr receiver, Scope scope, String what) {
-        ensureMutableReceiver(receiver, scope, what);
-        if (!lentPlaces.isEmpty()) requirePlaceNotLent(receiver, scope, "change");
     }
 
     private void ensureMutableReceiver(Ast.Expr receiver, Scope scope, String what) {
@@ -14207,6 +14246,8 @@ public final class OwnershipChecker {
 
         private void define(String name, VarState state) {
             if (locals.putIfAbsent(name, state) != null) throw error(E_DUPLICATE, "duplicate binding '" + name + "'");
+            if (lookup(ReceivedMail.payloadOf(name)) != null)
+                throw error(E_DUPLICATE, "'" + name + "' is the name of the received message; choose another name");
             state.debugName = name;
         }
 

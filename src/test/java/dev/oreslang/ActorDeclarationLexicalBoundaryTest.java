@@ -581,7 +581,7 @@ final class ActorDeclarationLexicalBoundaryTest {
 
 
     @Test
-    void actorMailboxRejectsMutableClassInstancesBeforeRuntimeTransport() {
+    void anActorThatReceivesObjectTakesNoParticularClass() {
         IllegalArgumentException failure = assertThrows(
                 IllegalArgumentException.class,
                 () -> TypeChecker.check(Parser.parse("""
@@ -603,7 +603,7 @@ final class ActorDeclarationLexicalBoundaryTest {
                         }
                         """)));
         assertTrue(
-                failure.getMessage().contains("cannot transport class instance 'Payload' by value"),
+                failure.getMessage().contains("but expected Named[name=Object"),
                 failure.getMessage());
     }
 
