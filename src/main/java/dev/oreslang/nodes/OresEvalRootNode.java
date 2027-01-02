@@ -323,18 +323,21 @@ public final class OresEvalRootNode extends RootNode {
         private NativeAttoSequence copyOfScalars() {
             acquireRead();
             try {
-                NativeAttoSequence result = new NativeAttoSequence(kind);
-                for (Object item : this) {
-                    if (item instanceof OresObject || item instanceof NativeAttoSequence
-                            || item instanceof OresKeyedMap<?, ?>) {
-                        throw new IllegalStateException("rt copy cannot alias mutable array elements");
-                    }
-                    result.add(item);
-                }
-                return result;
+                return copyOfScalars(kind, this);
             } finally {
                 releaseRead();
             }
+        }
+
+        private static NativeAttoSequence copyOfScalars(String kind, List<?> items) {
+            NativeAttoSequence result = new NativeAttoSequence(kind);
+            for (Object item : items) {
+                if (item instanceof OresObject || item instanceof List<?> || item instanceof OresKeyedMap<?, ?>) {
+                    throw new IllegalStateException("rt copy cannot alias mutable array elements");
+                }
+                result.add(item);
+            }
+            return result;
         }
 
         private void acquireRead() {
@@ -3424,6 +3427,8 @@ public final class OresEvalRootNode extends RootNode {
             }
 
             private static SourceFlow throwing(Throwable failure) {
+                // `?` leaves the function from the middle of an expression.
+                if (failure instanceof ReturnSignal returned) return returning(returned.value);
                 return new SourceFlow(
                         SourceFlowKind.THROW,
                         null,
@@ -3839,7 +3844,9 @@ public final class OresEvalRootNode extends RootNode {
                 OresScheduler.Step<Object> result = nextStep;
                 nextStep = null;
                 // S-67: every await commits. Handing off the carrier or waiting for output does not.
-                if (result instanceof OresScheduler.Await<?> || result instanceof OresScheduler.Sleep<?>)
+                // A task that ends commits too: nothing else may run in the actor until someone answers its mail.
+                if (result instanceof OresScheduler.Await<?> || result instanceof OresScheduler.Sleep<?>
+                        || result instanceof OresScheduler.Done<?>)
                     context.actors().commitCurrentActorStep();
                 return result;
             }
@@ -9511,6 +9518,19 @@ public final class OresEvalRootNode extends RootNode {
             }
         }
 
+        /** What `?` gives, or the signal that returns the error or the none from this function. */
+        private static Object propagate(Object value) {
+            if (value instanceof ResultValue result) {
+                if (result.ok()) return result.value();
+                throw new ReturnSignal(result);
+            }
+            if (value instanceof OptionValue option) {
+                if (option.present()) return option.value();
+                throw new ReturnSignal(option);
+            }
+            throw new IllegalStateException("'?' reached a value that is not a Result or Option");
+        }
+
         private void evalSuspendableRuntimeCall(
                 SourceTask task,
                 Ast.RuntimeCallExpr runtime,
@@ -9633,6 +9653,7 @@ public final class OresEvalRootNode extends RootNode {
                                     switch (runtime.operation()) {
                                         case Ast.VerifiedI64.CHECK_REFINEMENT -> checkedRefinement(runtime, value);
                                         case "workflow_request" -> submitWorkflowGuestIntrinsic(value, env);
+                                        case "propagate" -> propagate(value);
                                         default -> applyScopedMapOwnership(runtime, value, env);
                                     },
                                     null);
@@ -14275,6 +14296,10 @@ public final class OresEvalRootNode extends RootNode {
                     if (operation.equals("copy") && value instanceof NativeAttoSequence sequence) {
                         yield sequence.copyOfScalars();
                     }
+                    // An array that came in mail is a read-only list. Its copy is an ordinary array.
+                    if (operation.equals("copy") && value instanceof List<?> received) {
+                        yield NativeAttoSequence.copyOfScalars("Array", received);
+                    }
                     if (operation.equals("share")) {
                         if (value instanceof FrozenSharedOwner shared) {
                             if (!shared.payload.inAllocationDomain(context)) {
@@ -14728,17 +14753,7 @@ public final class OresEvalRootNode extends RootNode {
                     return null;
                 }
                 if (runtime.operation().equals("typeof")) return typeInfoOf(value);
-                if (runtime.operation().equals("propagate")) {
-                    if (value instanceof ResultValue result) {
-                        if (result.ok()) return result.value();
-                        throw new ReturnSignal(result);
-                    }
-                    if (value instanceof OptionValue option) {
-                        if (option.present()) return option.value();
-                        throw new ReturnSignal(option);
-                    }
-                    throw new IllegalStateException("'?' reached a value that is not a Result or Option");
-                }
+                if (runtime.operation().equals("propagate")) return propagate(value);
                 if (runtime.operation().equals("detach")) {
                     // `do task`: the root program joins detached tasks before shutdown.
                     context.registerDetachedTask(value);
@@ -21626,8 +21641,13 @@ public final class OresEvalRootNode extends RootNode {
         if (text.isEmpty()) return null;
         long started = dev.oreslang.runtime.CorePerf.start();
         try {
-            context.output().print(text);
-            context.output().flush();
+            // One step, so that a record never leaves on the thread of another
+            // task that happened to flush in between.
+            var output = context.output();
+            synchronized (output) {
+                output.print(text);
+                output.flush();
+            }
         } finally {
             dev.oreslang.runtime.CorePerf.end(dev.oreslang.runtime.CorePerf.STDIO_WRITE, started);
         }
