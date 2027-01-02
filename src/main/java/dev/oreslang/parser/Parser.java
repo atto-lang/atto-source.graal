@@ -12855,6 +12855,9 @@ public final class Parser {
                     || check(ELSE) || check(ELSEIF))) {
                 throw error(peek(), "E_VALUE_ARM: expected implicit final expression");
             }
+            if (first == null && explicitLocalUpdateHere()) {
+                throw error(peek(), "E_IF_EFFECT: a value branch cannot change a variable with 'set'");
+            }
             Ast.Expr value = first == null ? parseExpression() : first;
             first = null;
             boolean comma = match(COMMA);
