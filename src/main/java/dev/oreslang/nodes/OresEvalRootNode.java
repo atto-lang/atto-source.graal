@@ -2130,7 +2130,7 @@ public final class OresEvalRootNode extends RootNode {
         @Override
         public OresFuture<?> startHook(String actorTypeName, ActorRuntime.ActorOwnedGuestState rawState) {
             return rawState instanceof SourceActorState state && state.start() != null
-                    ? startSourceMethodTask(state.start().hook(), state.object(), List.of()) : null;
+                    ? startHookTask(state.start().hook(), state.object()) : null;
         }
 
         @Override
@@ -2161,7 +2161,20 @@ public final class OresEvalRootNode extends RootNode {
             Ast.MethodDecl teardown = findMethod(state.object().klass, CallableSelector.instance("tear_down", 0));
             // An upgrade may have brought a version without the hook.
             return teardown == null ? OresFuture.completed(null)
-                    : startSourceMethodTask(teardown, state.object(), List.of());
+                    : startHookTask(teardown, state.object());
+        }
+
+        private OresFuture<Object> startHookTask(Ast.MethodDecl hook, OresObject actor) {
+            var begun = new dev.oreslang.runtime.SourceConversations();
+            var before = dev.oreslang.runtime.TaskContext.current();
+            dev.oreslang.runtime.TaskContext.install(dev.oreslang.runtime.TaskContext.withConversations(before, begun));
+            try {
+                OresFuture<Object> running = startSourceMethodTask(hook, actor, List.of());
+                begun.of(running);
+                return running;
+            } finally {
+                dev.oreslang.runtime.TaskContext.install(before);
+            }
         }
 
         @Override
@@ -2335,8 +2348,6 @@ public final class OresEvalRootNode extends RootNode {
                         unpackMail(mail.value()), null);
             }
             if (mail.sourceReply() != null) {
-                if (!state.object().klass.actorConcurrency().serialReceive() || receive.suspends() || receive.async())
-                    throw new IllegalStateException("E_TYPED_REQUEST: request receive requires checked synchronous serial turn");
                 Object payload = unpackSourceRequest(receive, mail.value());
                 mail = new ActorRuntime.ActorInboxMail<>(mail.recipient(), mail.sender(), mail.sequence(), payload,
                         mail.sourceReply());
@@ -2864,7 +2875,12 @@ public final class OresEvalRootNode extends RootNode {
                 return context.actors().spawnWorkersCodeActor(kind, target.owner(), target.runtimeName(),
                         arguments, inputs, capacity);
             }
-            return context.actors().spawnProgramActor(kind, target.owner(), target.runtimeName(), arguments, inputs, capacity);
+            ActorRuntime.ActorRef<Object> started =
+                    context.actors().spawnProgramActor(kind, target.owner(), target.runtimeName(), arguments, inputs, capacity);
+            if (dev.oreslang.ast.ProtocolActor.isSession(target.actor())
+                    && dev.oreslang.runtime.TaskContext.conversations() instanceof dev.oreslang.runtime.SourceConversations begun)
+                begun.begin(started);
+            return started;
         }
 
         private static Map<String, Long> namedStartup(dev.oreslang.runtime.ActorStartupProfile.Selection selection,
@@ -4118,6 +4134,13 @@ public final class OresEvalRootNode extends RootNode {
                     new OresScheduler.WaitStop(() -> failedOpenScope() != null);
             private OresScheduler.Step<Object> nextStep;
 
+            /** If this task fails or is cancelled, the conversations that it has begun end with it. */
+            private dev.oreslang.runtime.SourceConversations beginsConversations() {
+                var begun = new dev.oreslang.runtime.SourceConversations();
+                taskContext = dev.oreslang.runtime.TaskContext.withConversations(taskContext, begun);
+                return begun;
+            }
+
             private void dispatchImmediateSourceCallback(Runnable callback) {
                 Objects.requireNonNull(callback, "source continuation");
                 if (nextStep != null) {
@@ -5189,6 +5212,7 @@ public final class OresEvalRootNode extends RootNode {
                             admitted,
                             launchAuthority.parentScopeEpoch());
             task.initialBlockEnv = transfer.environment();
+            dev.oreslang.runtime.SourceConversations begun = task.beginsConversations();
             try {
                 if (dynamicCount != null)
                     task.initialBlockEnv.define(taskExpr.dynamicCountName(), dynamicCount, Ast.BindingKind.CONST);
@@ -5216,6 +5240,7 @@ public final class OresEvalRootNode extends RootNode {
                         ? SourceTaskHandles.register(handle) : SourceTaskHandles.registerPrincipal(handle, context);
                 handle.recordStart();
                 transfer.commit();
+                begun.of(future);
                 return future;
             } catch (RuntimeException | Error failure) {
                 // OresScheduler.start only throws before successful admission;
@@ -5247,6 +5272,7 @@ public final class OresEvalRootNode extends RootNode {
                 boolean receive) {
             requireSnapshotDispatchReceiver(receiver, method);
             SourceTask task = new SourceTask(method, receiver, arguments);
+            dev.oreslang.runtime.SourceConversations begun = receive ? task.beginsConversations() : null;
             chargeHeapCallFrame(task);
             OresFuture<Object> owned = receive ? null : startOwnedCallee(task);
             if (owned != null) return owned;
@@ -5255,6 +5281,7 @@ public final class OresEvalRootNode extends RootNode {
                 future = receive ? context.actors().startActorReceiveTask(task)
                         : context.actors().startActorTask(task);
                 context.actors().ownCurrentActorFuture(future);
+                if (begun != null) begun.of(future);
             } else {
                 OresScheduler current = OresScheduler.current();
                 future = (current != null
@@ -6284,7 +6311,7 @@ public final class OresEvalRootNode extends RootNode {
                 if (linePlanConstructor(call)) return true;
                 // Flow request is immediate but must execute in the owning
                 // source frame for its exclusive subscription authority.
-                if (call.callee() instanceof Ast.MemberExpr member && member.member().equals("request")) return true;
+                if (dev.oreslang.ast.ActorRequest.is(call)) return true;
                 for (Ast.Expr argument : call.arguments()) {
                     if (expressionContainsPotentialSuspension(argument, seen)) return true;
                 }
@@ -10810,8 +10837,8 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private static boolean sourceRequestCall(Ast.CallExpr call) {
-            return call.callee() instanceof Ast.MemberExpr member && (member.member().equals("request") || member.member().equals("ask"))
-                    && member.receiver() instanceof Ast.NameExpr;
+            return dev.oreslang.ast.ActorRequest.is(call)
+                    && ((Ast.MemberExpr) call.callee()).receiver() instanceof Ast.NameExpr;
         }
 
         /** A source future result belongs to the creating source task. Only its
@@ -10946,14 +10973,18 @@ public final class OresEvalRootNode extends RootNode {
                 Object target = env.lookup(receiver.name());
                 if (target instanceof ActorRuntime.ActorRef<?> actor) {
                     @SuppressWarnings("unchecked") ActorRuntime.ActorRef<Object> ref = (ActorRuntime.ActorRef<Object>) actor;
-                    evalSuspendableArguments(task, call.arguments(), env, (owner, args, failure) -> {
+                    Ast.Expr limit = dev.oreslang.ast.ActorRequest.timeout(call);
+                    List<Ast.Expr> asked = limit == null ? call.arguments() : List.of(call.arguments().getFirst(), limit);
+                    evalSuspendableArguments(task, asked, env, (owner, args, failure) -> {
                         if (failure != null) { continuation.accept(owner, null, failure); return; }
                         OresFuture<?> pending;
                         try {
-                            Long timeoutMs = args.size() == 2 ? ((Number) args.getLast()).longValue() : null;
+                            if (args.size() != asked.size())
+                                throw new IllegalArgumentException("ActorRef.request expects its one message");
                             if (!(args.getFirst() instanceof OresObject request))
                                 throw new IllegalArgumentException("E_TYPED_REQUEST: owned nominal request required");
-                            pending = new PendingSourceRequest(owner, env, ref, request, timeoutMs).future;
+                            pending = new PendingSourceRequest(owner, env, ref, request,
+                                    limit == null ? null : requireLong(args.get(1), "timeout_ms")).future;
                         } catch (RuntimeException | Error error) { continuation.accept(owner, null, error); return; }
                         continuation.accept(owner, pending, null);
                     });

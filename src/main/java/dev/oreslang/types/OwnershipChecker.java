@@ -3298,9 +3298,12 @@ public final class OwnershipChecker {
                             || typed.binding() == null || arm.guard() != null)
                         throw error(E_BORROW, "typed request: use unguarded nominal readonly request arms");
                     beginPersistentBorrow(requestMail, false);
+                    // The receive keeps its mail for as long as it runs, so it may wait in the arm.
+                    ownershipRoot(requestMail).waitingBorrows++;
                     VarState view = new VarState(loanType(typed.type(), false), false, ValueKind.IMM_BORROW, Origin.LOCAL);
                     view.borrowSource = ownershipRoot(requestMail);
                     view.borrowLease = true;
+                    view.waitsInLambda = lambdaBodyDepth;
                     armScope.define(typed.binding(), view);
                 } else lends = openArm(arm.pattern(), matched.subject(), subject.type, source, armScope);
                 Map<VarState, StateSnapshot> afterGuard = nextArm;
@@ -3314,6 +3317,7 @@ public final class OwnershipChecker {
                     if (lends) lentPlaces.removeLast();
                 }
                 armScope.close();
+                if (requestMail != null) ownershipRoot(requestMail).waitingBorrows--;
                 if (!leaves(arm.body())) exits.add(stateSnapshot(scope));
                 if (arm.guard() != null) {
                     nextArm = joinGuardFalsePathMoves(nextArm, afterGuard);
@@ -3958,8 +3962,8 @@ public final class OwnershipChecker {
     private Ast.CallExpr admittedRequestCall;
 
     private boolean directSourceRequest(Ast.Expr value, Scope scope) {
-        return value instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr member
-                && (member.member().equals("request") || member.member().equals("ask")) && isVerifiedActorReference(syntacticType(member.receiver(), scope));
+        return dev.oreslang.ast.ActorRequest.is(value) && value instanceof Ast.CallExpr call
+                && call.callee() instanceof Ast.MemberExpr member && isVerifiedActorReference(syntacticType(member.receiver(), scope));
     }
 
     // Deliberately restricted effect proof: exactly one direct scalar field
@@ -6889,23 +6893,19 @@ public final class OwnershipChecker {
             }
             if (receiver != null) requireNoLinePlanAlias(receiver, scope);
         }
-        if (call.callee() instanceof Ast.MemberExpr member && (call.arguments().size() == 1
-                || (member.member().equals("ask") && call.arguments().size() == 2))) {
+        Ast.Expr timeout = dev.oreslang.ast.ActorRequest.timeout(call);
+        if (call.callee() instanceof Ast.MemberExpr member && (call.arguments().size() == 1 || timeout != null)) {
             Ast.TypeRef owner = syntacticType(member.receiver(), scope);
-            if ((member.member().equals("request") || member.member().equals("ask")) && isVerifiedActorReference(owner)) {
+            if (dev.oreslang.ast.ActorRequest.is(call) && isVerifiedActorReference(owner)) {
                 if (admittedRequestCall != call || !(member.receiver() instanceof Ast.NameExpr))
                     throw error(E_LIFETIME, "typed request: directly await a request or retain one task-local pending val");
                 checkExpr(member.receiver(), scope, false);
                 if (call.arguments().getFirst() instanceof Ast.NameExpr)
                     throw error(E_MOVE_UNPROVEN, "typed request: transfer a named request owner with take!");
                 ValueInfo message = checkExpr(call.arguments().getFirst(), scope, true);
-                if (call.arguments().size() == 2) {
-                    if (!(call.arguments().getLast() instanceof Ast.NamedArgExpr timeout) || !timeout.name().equals("timeout_ms"))
-                        throw error(E_UNSUPPORTED, "typed request: expected named timeout_ms");
-                    checkExpr(timeout.value(), scope, false);
-                }
                 if (isBorrowValue(message) || containsBorrowType(message.type))
                     throw error(E_BORROW, "typed request: request requires the owned message");
+                if (timeout != null) checkExpr(timeout, scope, false);
                 Ast.TypeRef reply = requestReply(message.type);
                 if (reply == null) throw error(E_UNSUPPORTED, "typed request: required nominal request marker");
                 Ast.TypeRef result = new Ast.TypeRef("Result", List.of(reply, Ast.TypeRef.simple("RequestError")), false);
