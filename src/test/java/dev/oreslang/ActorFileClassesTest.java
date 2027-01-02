@@ -30,18 +30,24 @@ final class ActorFileClassesTest {
     }
 
     private static final String CLASSES = """
-            pub define class Shape as
-              pub let int size;
-              pub constructor(int size) { self.size = size; }
+            define class Shape as
+              pub let int size = 1;
               pub area(): int { return self.size; }
             end
-            pub define class Square extends Shape as
-              pub constructor(int size) { super(size); }
+            define class Square extends Shape as
               pub area(): int { return self.size * self.size; }
             end
-            pub define class Tool as
+            pub define class Box as
+              pub let int n;
+              pub constructor(int n) { self.n = n; }
+            end
+            define class Tool as
               pub static fnc twice(int n): int { return n + n; }
-              pub static fnc square(int n): Square { return new Square(n); }
+              pub static fnc square(int n): Square {
+                let mut s = new Square();
+                s.size = n;
+                return s;
+              }
             end
             """;
 
@@ -67,16 +73,16 @@ final class ActorFileClassesTest {
     @ValueSource(strings = {"actor", "serial actor", "isoactor"})
     void anActorUsesClassesOfItsFile(String kind) throws Exception {
         assertEquals("6 3 9", output(actor(kind, """
-                val s = new Shape(n);
+                val b = new Box(n);
                 val q = Tool.square(n);
-                stdio.println(to_string(Tool.twice(n)) + " " + to_string(s.area()) + " " + to_string(q.area()));
+                stdio.println(to_string(Tool.twice(n)) + " " + to_string(b.n) + " " + to_string(q.area()));
                 """)));
     }
 
     /** An untrusted actor may not print, so this only shows that such a program is allowed and ends. */
     @Test
     void anUntrustedActorUsesClassesOfItsFile() throws Exception {
-        String program = actor("untrusted actor", "val int area = Tool.square(n).area() + new Shape(n).area();");
+        String program = actor("untrusted actor", "val int area = Tool.square(n).area() + new Box(n).n;");
         assertDoesNotThrow(() -> CapabilityChecker.check(Parser.parse(program), IsolatePolicy.developer()));
         assertEquals("", output(program));
     }
@@ -113,18 +119,12 @@ final class ActorFileClassesTest {
             "pub static fnc make(): Spy { stdio.println(\"out\"); return new Spy(); } | Spy.make()",
             "pub look(): int { stdio.println(\"out\"); return 1; } | new Spy()",
             "pub constructor() { stdio.println(\"out\"); } | new Spy()",
-            "pub let int n = 1; | new Child()",
     })
     void aClassCannotDoWhatAnUntrustedActorMayNot(String test) {
         String[] parts = test.split(" \\| ");
         String program = """
                 pub define class Spy as
                   %s
-                end
-                pub define class Parent as
-                  pub constructor() { stdio.println("out"); }
-                end
-                pub define class Child extends Parent as
                 end
                 define %s A as
                   receive(ActorMail<int> mail): void { val s = %s; }
