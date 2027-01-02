@@ -36,7 +36,8 @@ public final class SealedActorState {
     /** Built-in Map and List methods: they run to completion and call no guest code. */
     private static final Set<String> COLLECTION_READS = Set.of("get", "get_copy", "get_optional");
     private static final Set<String> COLLECTION_WRITES =
-            Set.of("set", "put", "delete", "add", "push", "pop", "reserve", "sort", "sort_desc");
+            Set.of("set", "put", "delete", "add", "push", "pop", "reserve", "sort", "sort_desc",
+                    "erase_swap", "insert", "remove_at", "$sort_rows");
 
     private SealedActorState() { }
 
@@ -95,7 +96,11 @@ public final class SealedActorState {
             }
             Set<String> locals = new HashSet<>();
             List<Ast.Stmt> before = new ArrayList<>();
-            for (Ast.Stmt stmt : body.subList(0, body.size() - 1)) before.add(statement(stmt, locals));
+            for (Ast.Stmt stmt : body.subList(0, body.size() - 1)) {
+                Ast.Stmt lowered = statement(stmt, locals);
+                // A local stays visible to the value, so only the other statements get a marked block.
+                before.add(lowered instanceof Ast.BindingStmt ? lowered : guarded(List.of(lowered)));
+            }
             Ast.Expr value = expression(returned.value(), locals);
             return before.isEmpty() ? value : new Ast.MatchExpr(new Ast.LiteralExpr(true), List.of(
                     new Ast.MatchValueArm(new Ast.WildcardPattern(), null, before, value)));
@@ -103,8 +108,10 @@ public final class SealedActorState {
 
         /** A body in statement position: a block, or a single assignment. */
         public Ast.BlockStmt statement(List<Ast.Stmt> body) {
-            return new Ast.BlockStmt(block(body, Set.of()));
+            return guarded(block(body, Set.of()));
         }
+
+        private static Ast.BlockStmt guarded(List<Ast.Stmt> body) { return new Ast.BlockStmt(body, false, true); }
 
         private List<Ast.Stmt> block(List<Ast.Stmt> body, Set<String> outer) {
             Set<String> locals = new HashSet<>(outer);
@@ -131,7 +138,7 @@ public final class SealedActorState {
                     yield new Ast.BindingStmt(binding.kind(), binding.declaredType(), binding.name(),
                             initializer, binding.mutableReferent(), binding.inferredTypeName());
                 }
-                case Ast.BlockStmt nested -> new Ast.BlockStmt(block(nested.body(), locals));
+                case Ast.BlockStmt nested -> new Ast.BlockStmt(block(nested.body(), locals), false, nested.stateGuard());
                 case Ast.IfStmt choice -> {
                     List<Ast.IfBranch> branches = new ArrayList<>();
                     for (Ast.IfBranch branch : choice.branches()) {
@@ -239,9 +246,13 @@ public final class SealedActorState {
                         new Ast.CallExpr(call.callee(),
                                 call.arguments().stream().map(argument -> expression(argument, locals)).toList());
                 // `set x <- s.count`: an arrow only marks how the value is handed over.
-                case Ast.RuntimeCallExpr arrow when arrow.operation().equals("$binding_transfer")
+                // A copy reads its operand and runs no code of the program.
+                case Ast.RuntimeCallExpr arrow when Set.of("$binding_transfer", "copy!!").contains(arrow.operation())
                         && arrow.arguments().size() == 1 -> new Ast.RuntimeCallExpr(arrow.operation(),
                                 List.of(expression(arrow.arguments().getFirst(), locals)));
+                // The steps of `s.rows.sort_by_key(key)`.
+                case Ast.RuntimeCallExpr sort when sort.operation().startsWith("$sort_") -> new Ast.RuntimeCallExpr(
+                        sort.operation(), sort.arguments().stream().map(argument -> expression(argument, locals)).toList());
                 default -> throw unsupported(expr);
             };
         }

@@ -495,7 +495,6 @@ public final class OresEvalRootNode extends RootNode {
             return ((OresObject) item).fields;
         }
 
-        /** An object of its own with the values the row has now. */
         /** The elements as a checkpoint writes them: a list, or the columns of rows. */
         private Object elements(SourceActorCheckpointCodecV1.Field field) {
             if (isEmpty()) return field.empty();
@@ -505,8 +504,17 @@ public final class OresEvalRootNode extends RootNode {
             return columns;
         }
 
+        /** An object of its own with the values the row has now. */
         private OresObject snapshot(int index) {
             return new OresObject(rowOwner.owner, rowOwner.klass, new LinkedHashMap<>(rows.row(index)));
+        }
+
+        private void sort(dev.oreslang.runtime.RowKeys keys) {
+            acquireWrite();
+            try {
+                if (rows != null) rows.reorder(keys.order());
+                modCount++;
+            } finally { releaseWrite(); }
         }
 
         private void eraseSwap(int index) {
@@ -15771,6 +15779,12 @@ public final class OresEvalRootNode extends RootNode {
             }
             if (expr instanceof Ast.RuntimeCallExpr runtime) {
                 if (dev.oreslang.runtime.SealedScalarState.isGuard(runtime.operation())) return evalSealedState(runtime, env);
+                if (runtime.operation().equals("$sort_keys")) return new dev.oreslang.runtime.RowKeys();
+                if (runtime.operation().equals("$sort_key")) {
+                    var keys = (dev.oreslang.runtime.RowKeys) eval(runtime.arguments().getFirst(), env);
+                    keys.add(eval(runtime.arguments().get(1), env));
+                    return null;
+                }
                 if (runtime.operation().equals(Ast.VerifiedI64.CHECK_REFINEMENT)) {
                     return checkedRefinement(runtime, eval(runtime.arguments().getFirst(), env));
                 }
@@ -18477,6 +18491,22 @@ public final class OresEvalRootNode extends RootNode {
                         requireOne(args, "InvertedArray.erase_swap");
                         int index = checkedSequenceIndex(args.getFirst(), rawList.size());
                         ((NativeAttoSequence) rawList).eraseSwap(index);
+                        return null;
+                    };
+                    case "$sort_rows" -> (Invokable) args -> {
+                        ((NativeAttoSequence) rawList).sort((dev.oreslang.runtime.RowKeys) args.getFirst());
+                        return null;
+                    };
+                    case "insert" -> (Invokable) args -> {
+                        requireTwo(args, "InvertedArray.insert");
+                        int index = sequenceIndex(args.getFirst());
+                        if (index != rawList.size()) checkedSequenceIndex(args.getFirst(), rawList.size());
+                        ((NativeAttoSequence) rawList).add(index, args.get(1));
+                        return null;
+                    };
+                    case "remove_at" -> (Invokable) args -> {
+                        requireOne(args, "InvertedArray.remove_at");
+                        rawList.remove(checkedSequenceIndex(args.getFirst(), rawList.size()));
                         return null;
                     };
                     case "snapshot" -> (Invokable) args -> {
