@@ -470,7 +470,7 @@
     },
     {
       "source": "stdlib/core/distributed/delivery.atto",
-      "output": "stdlib/core/distributed/delivery.atto",
+      "output": "library/core/distributed/delivery.atto",
       "source_sha256": "55ea068691fb017a0323bd35f507d3fec72f6f1e510a76ceee472f260ec1eaaf",
       "output_sha256": "55ea068691fb017a0323bd35f507d3fec72f6f1e510a76ceee472f260ec1eaaf"
     },
