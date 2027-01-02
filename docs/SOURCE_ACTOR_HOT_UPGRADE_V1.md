@@ -266,6 +266,23 @@ atto-deploy stage   --service shop --cohort Cart --image cart.image --sha256 HEX
 atto-deploy canary  --service shop --cohort Cart --steps 1,10,100 --samples 500 --step-timeout 60
 ```
 
+`scripts/atto-java` starts the same compilers for `atto-deploy`, which then builds the images
+itself and finds out what has changed:
+
+```sh
+export ATTO_JAVA=.../scripts/atto-java ATTO_JAVA_CLASSPATH=target/classes:...
+atto-deploy changed --service shop --source shop.atto --compiler atto-java
+atto-deploy release --service shop --from old/shop.atto --source shop.atto --compiler atto-java
+```
+
+- `atto-java print-actor-code-v1 SOURCE` prints a SHA-256 for the code of each actor type and
+  for the code outside the actors, and who sends what to whom. Comments and the place of the
+  file do not count.
+- `inspect` shows the same digests: `main_code`, and `stable_code` and `candidate_code` for
+  each type.
+- An `ActorRef<T>` says which messages it takes, not which actor it is. So a send counts for
+  every type that takes those messages, and `release` can be stricter than needed.
+
 - **Cohorts:** each type of actor in the program is one. It covers all its actors, now
   and later.
 - **Share:** a share of the actors. With `--key-argument` it is a share of the values of
@@ -296,6 +313,11 @@ These programs may use `int`, `bool`, `String` and references to actors as start
 and the first three as messages. Everything the compiler does not know is refused before
 it writes a file. After `main` has returned, the program runs until its actors have
 nothing left to do.
+
+A `finally` runs when a receive is cancelled too, and may wait itself. In an actor it does
+not run after a `panic!`. `await` can stand inside an expression. It is refused on the right
+of `&&` and `||`, in the guard of a `match`, in an arm of a `match` that gives a value, and
+next to an object that has no name.
 
 #### After a restart
 

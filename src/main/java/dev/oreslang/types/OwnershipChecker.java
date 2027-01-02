@@ -10715,6 +10715,45 @@ public final class OwnershipChecker {
         }
     }
 
+    /**
+     * Names that a pattern reads out of a field or an element. The value stays
+     * there, so the body may not give it away. If this function owns everything
+     * around the field it may, and then the whole owner is used up.
+     */
+    private void keepInPlace(Ast.Expr subject, Scope scope, Scope names) {
+        if (!(subject instanceof Ast.MemberExpr) && !(subject instanceof Ast.IndexExpr)) return;
+        List<VarState> parts = new ArrayList<>();
+        for (VarState name : names.locals.values()) {
+            if (name.aliasSource == null && name.kind == ValueKind.MOVE_ONLY && name.keptBy == null && name.partOf == null) {
+                parts.add(name);
+            }
+        }
+        if (parts.isEmpty()) return;
+        Ast.Expr place = subject;
+        boolean owned = true;
+        while (owned && place instanceof Ast.MemberExpr member) {
+            place = member.receiver();
+            Ast.TypeRef holder = syntacticType(place, scope);
+            // Shared<T> and other handles are copies: someone else can reach the value as well.
+            owned = holder != null && !holder.inferArguments() && !holder.isBorrow() && kindOfType(holder) == ValueKind.MOVE_ONLY
+                    && !holder.name().equals("Shared");
+        }
+        VarState owner = owned && place instanceof Ast.NameExpr named ? scope.lookup(named.name()) : null;
+        if (owner != null) owner = ownershipRoot(owner);
+        // A new object that no name holds has no other owner.
+        boolean fresh = owned && (place instanceof Ast.CallExpr || place instanceof Ast.AwaitExpr);
+        if (fresh) return;
+        boolean usable = owner != null && owner.kind == ValueKind.MOVE_ONLY && owner.keptBy == null && !owner.type.isBorrow();
+        for (VarState part : parts) {
+            if (usable) {
+                part.partOf = owner;
+                part.siblings = parts;
+            } else {
+                part.keptBy = "the field or element that it was read from still holds it";
+            }
+        }
+    }
+
     /** The variant that an expression names, unless a local binding has the first name of it. */
     private NominalEnumRegistry.Case freeVariant(Ast.Expr expression, Scope scope) {
         NominalEnumRegistry.Case variant = nominalEnums.enums().isEmpty() ? null : nominalEnums.caseOrNull(expression);
@@ -10972,45 +11011,6 @@ public final class OwnershipChecker {
             checkExpr(guard, arm, false);
         } finally {
             guardedFields = previous;
-        }
-    }
-
-    /**
-     * Names that a pattern reads out of a field or an element. The value stays
-     * there, so the body may not give it away. If this function owns everything
-     * around the field it may, and then the whole owner is used up.
-     */
-    private void keepInPlace(Ast.Expr subject, Scope scope, Scope names) {
-        if (!(subject instanceof Ast.MemberExpr) && !(subject instanceof Ast.IndexExpr)) return;
-        List<VarState> parts = new ArrayList<>();
-        for (VarState name : names.locals.values()) {
-            if (name.aliasSource == null && name.kind == ValueKind.MOVE_ONLY && name.keptBy == null && name.partOf == null) {
-                parts.add(name);
-            }
-        }
-        if (parts.isEmpty()) return;
-        Ast.Expr place = subject;
-        boolean owned = true;
-        while (owned && place instanceof Ast.MemberExpr member) {
-            place = member.receiver();
-            Ast.TypeRef holder = syntacticType(place, scope);
-            // Shared<T> and other handles are copies: someone else can reach the value as well.
-            owned = holder != null && !holder.inferArguments() && !holder.isBorrow() && kindOfType(holder) == ValueKind.MOVE_ONLY
-                    && !holder.name().equals("Shared");
-        }
-        VarState owner = owned && place instanceof Ast.NameExpr named ? scope.lookup(named.name()) : null;
-        if (owner != null) owner = ownershipRoot(owner);
-        // A new object that no name holds has no other owner.
-        boolean fresh = owned && (place instanceof Ast.CallExpr || place instanceof Ast.AwaitExpr);
-        if (fresh) return;
-        boolean usable = owner != null && owner.kind == ValueKind.MOVE_ONLY && owner.keptBy == null && !owner.type.isBorrow();
-        for (VarState part : parts) {
-            if (usable) {
-                part.partOf = owner;
-                part.siblings = parts;
-            } else {
-                part.keptBy = "the field or element that it was read from still holds it";
-            }
         }
     }
 
