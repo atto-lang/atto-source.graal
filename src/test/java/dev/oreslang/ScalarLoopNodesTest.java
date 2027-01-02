@@ -256,8 +256,8 @@ final class ScalarLoopNodesTest {
 
         private String statement(int depth, List<String> variables) {
             return switch (random.nextInt(depth == 0 ? 3 : 6)) {
-                case 0 -> "a = " + call(variables) + ";\n";
-                case 1 -> "b = " + number(2, variables) + ";\n";
+                case 0 -> "set a <- " + call(variables) + ";\n";
+                case 1 -> "set b <- " + number(2, variables) + ";\n";
                 case 2 -> {
                     String name = "v" + names++;
                     String text = "val int " + name + " = " + number(1, variables) + ";\n";
