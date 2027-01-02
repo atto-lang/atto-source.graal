@@ -874,17 +874,27 @@ public final class Parser {
         return parseStrictAtto(source, false, false).program();
     }
 
+    /** As {@link #parseStrictAtto(String)}, and keeps {@code trap!} for an offline lowerer that checks each one. */
+    public static Ast.Program parseStrictAttoForStaticAot(String source) {
+        return parseStrictAtto(source, false, false, true).program();
+    }
+
     private final List<Ast.Expr> strictValues = new ArrayList<>();
     private boolean pureConditionals;
 
     private static VerifiedConditionals parseStrictAtto(String source, boolean pureConditionals, boolean listProfile) {
+        return parseStrictAtto(source, pureConditionals, listProfile, false);
+    }
+
+    private static VerifiedConditionals parseStrictAtto(String source, boolean pureConditionals, boolean listProfile,
+                                                        boolean staticAot) {
         List<Token> scanned = pureConditionals || listProfile ? new Lexer(source).scan()
                 : ReactiveSignalLowering.scan(source);
         for (int i = 0; i < scanned.size(); i++) {
             Token token = scanned.get(i);
             // Admit only the exact terminal overflow catch mismatch rethrow.
             // The type checker independently validates the resulting catch AST.
-            if (token.type() == TRAP || token.type() == THROW && !isBoundedCaughtRethrow(scanned, i)) {
+            if (token.type() == TRAP && !staticAot || token.type() == THROW && !isBoundedCaughtRethrow(scanned, i)) {
                 throw new IllegalArgumentException("ATTO_STRICT_TYPED_TRAP_UNSUPPORTED at "
                         + token.line() + ":" + token.column()
                         + ": source trap/throw requires checked Error identity and ordinary throw lowering");
@@ -1593,8 +1603,20 @@ public final class Parser {
             }
         }
         modules = modules.stream().map(Parser::completeForwardActors).toList();
+        if (joinsFunctions) imports.add(libraryNamespace("callable", CALLABLE_LIBRARY, "atto.alloc/callable"));
+        if (originClientAlias != null && !usesHttpLibrary()) imports.removeIf(imported -> originClientAlias.equals(imported.namespace()));
         return StaticProxySynthesis.expand(
                 FunctionalLocalStreamLowering.lower(LocalStdinFlowLowering.lower(new Ast.Program(namespace, imports, modules, exports))), staticProxyTargets, staticProxyInterceptors);
+    }
+
+    /** Whether the alias names anything of std.http besides the host operations. */
+    private boolean usesHttpLibrary() {
+        for (int i = 1; i + 2 < tokens.size(); i++) {
+            if (tokens.get(i).type() != IDENT || !tokens.get(i).lexeme().equals(originClientAlias)
+                    || tokens.get(i - 1).type() == AS && tokens.get(i + 1).type() == FROM) continue;
+            if (tokens.get(i + 1).type() != DOT || !ORIGIN_CLIENT_MEMBERS.contains(tokens.get(i + 2).lexeme())) return true;
+        }
+        return false;
     }
 
     /** `export pub Foo;` and `export pub[pkg] class Bar;` are file-level declarations. */
@@ -2133,6 +2155,15 @@ public final class Parser {
     }
 
     /**
+     * Host operations that `import namespace http as client from std.http` adds to
+     * the library module. They have a receiver that no source name can spell.
+     */
+    public static final String ORIGIN_CLIENT = "$http_client";
+    private static final java.util.Set<String> ORIGIN_CLIENT_MEMBERS =
+            java.util.Set.of("configure_pool", "request", "forward");
+    private String originClientAlias;
+
+    /**
      * Reads a library name after {@code from}, as in {@code std.fs} or {@code "std.fs"}.
      * Returns null and consumes nothing when the source is a file or a package.
      */
@@ -2147,6 +2178,7 @@ public final class Parser {
         if (name == null) return null;
         String path = libraryPath(name);
         String unit = path.substring(path.lastIndexOf('/') + 1);
+        if (name.equals("std.http") && !alias.equals(unit)) originClientAlias = alias;
         if (!selected.equals(unit))
             throw error(previous(), "library '" + name + "' has no namespace '" + selected + "'");
         consume(SEMICOLON, "expected ';' after library import");
@@ -13961,6 +13993,43 @@ public final class Parser {
         return new Ast.SelectExpr(new Ast.SelectStmt(mode, policy, arms, false), values, resultTypes, payload);
     }
 
+    /** The name that {@code alloc.callable} has in a file that joins functions. No source can write it. */
+    private static final String CALLABLE_LIBRARY = "$callable";
+    private boolean joinsFunctions;
+
+    private boolean atFunctionMethod() {
+        return check(DOUBLE_COLON) && current + 1 < tokens.size() && tokens.get(current + 1).type() == IDENT
+                && java.util.Set.of("compose", "and_then").contains(tokens.get(current + 1).lexeme());
+    }
+
+    /**
+     * {@code f::compose g} is {@code compose(f, g)} of the shared file alloc/callable, and
+     * {@code f::and_then g} is {@code and_then(f, g)}. {@code f::compose(g)}, {@code f::compose::call g}
+     * and {@code f::compose::do g} mean the same (atto-spec explicit-invocation-v1).
+     */
+    private Ast.Expr parseFunctionMethod(Ast.Expr function) {
+        consume(DOUBLE_COLON, "expected '::'");
+        String method = advance().lexeme();
+        if (match(DOUBLE_COLON)) {
+            if (!java.util.Set.of("call", "do").contains(peek().lexeme()))
+                throw error(peek(), "E_INTRINSIC: ::" + method + " can only be called, as in `f::" + method + " g`");
+            advance();
+        }
+        List<Ast.Expr> second;
+        if (match(LPAREN)) {
+            second = parseCallArgumentsUntil(RPAREN);
+            consume(RPAREN, "expected ')' after arguments");
+        } else {
+            second = List.of(parseUnary());
+            if (second.getFirst() instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr inner
+                    && inner.receiver().equals(new Ast.NameExpr(CALLABLE_LIBRARY)))
+                throw error(previous(), "E_INTRINSIC: put parentheses around one of the calls of ::" + method);
+        }
+        if (second.size() != 1) throw error(previous(), "E_ARITY: ::" + method + " takes one function, found " + second.size());
+        joinsFunctions = true;
+        return new Ast.CallExpr(new Ast.MemberExpr(new Ast.NameExpr(CALLABLE_LIBRARY), method), List.of(function, second.getFirst()));
+    }
+
     private Ast.Expr parsePostfix() {
         return parsePostfixSuffix(parsePrimary());
     }
@@ -14273,6 +14342,8 @@ public final class Parser {
                         && create.member().equals("create")
                         && dev.oreslang.types.ThreadUseChecker.isNamespace(create.receiver()))
                     expr = parseThreadOptions(created, create);
+            } else if (atFunctionMethod()) {
+                expr = parseFunctionMethod(expr);
             } else if (match(DOT, DOUBLE_COLON)) {
                 Token.Type qualifier = previous().type();
                 String member = consumeMemberName();
@@ -14284,6 +14355,9 @@ public final class Parser {
                     } else {
                         expr = new Ast.MemberExpr(expr, member);
                     }
+                } else if (expr instanceof Ast.NameExpr client && client.name().equals(originClientAlias)
+                        && ORIGIN_CLIENT_MEMBERS.contains(member)) {
+                    expr = new Ast.MemberExpr(new Ast.NameExpr(ORIGIN_CLIENT), member);
                 } else {
                     expr = new Ast.MemberExpr(expr, member);
                 }
