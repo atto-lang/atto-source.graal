@@ -1150,10 +1150,12 @@ public final class OresEvalRootNode extends RootNode {
             Ast.TypeAliasDecl alias = findTypeAlias(type.name());
             if (alias != null) return alias.genericParameters().isEmpty() ? readMessage(value, alias.target(), caseOnly) : value;
             if (nominalEnums.enums().containsKey(type.name())) {
-                if (!(value instanceof NominalEnumValue made) || !made.enumName().equals(type.name())) return null;
+                NominalEnumRegistry.EnumType wanted = nominalEnums.requireEnum(type.name());
+                if (!(value instanceof NominalEnumValue made) || !made.enumName().equals(wanted.declaredName())) return null;
                 NominalEnumRegistry.Case known = nominalEnums.caseOrNull(type.name() + "." + made.variant());
                 if (known == null) return null;
-                if (made.ownerUnitId().equals(codeUnitId)) return made.tag() == known.tag() ? made : null;
+                if (isOfEnum(made, wanted)) return made.tag() == known.tag() ? made : null;
+                if (wanted.origin() != null) return null;
                 if (!(context.linkedCodeUnit(made.ownerUnitId()) instanceof Evaluator maker)
                         || !enumDefinition(made, caseOnly).equals(maker.enumDefinition(made, caseOnly))) return null;
                 return new NominalEnumValue(codeUnitId, type.name(), made.variant(), known.tag(), made.payload());
@@ -1208,7 +1210,8 @@ public final class OresEvalRootNode extends RootNode {
             NominalEnumRegistry.Case known = nominalEnums.caseOrNull(made.enumName() + "." + made.variant());
             if (known == null) return "";
             return caseOnly ? enumDefinitions.computeIfAbsent(known.qualifiedName(),
-                            name -> canonicalUpgradeType(known.payload(), java.util.Set.of(), new ArrayList<>()))
+                            name -> canonicalUpgradeType(known.payload(), java.util.Set.copyOf(
+                                    nominalEnums.requireEnum(known.owner()).parameterNames()), new ArrayList<>()))
                     : enumDefinitions.computeIfAbsent(known.owner(), name -> definition(name, new ArrayList<>()));
         }
 
@@ -1264,6 +1267,13 @@ public final class OresEvalRootNode extends RootNode {
                         "string".equals(field.type()) ? "String" : field.type(), true));
             }
             return new dev.oreslang.runtime.AttoActorStateMigratorV1.Descriptor(actorTypeName, fields).canonical();
+        }
+
+        @Override
+        public List<String> stateFieldsWithReferences(String actorTypeName) {
+            return checkpointFields(requireLocalActorClass(actorTypeName)).stream()
+                    .filter(SourceActorCheckpointCodecV1.Field::mayHoldReference)
+                    .map(SourceActorCheckpointCodecV1.Field::name).toList();
         }
 
         /** The {@code upgrade from} or {@code downgrade to} block of {@code klass} that names this schema. */
@@ -1593,7 +1603,7 @@ public final class OresEvalRootNode extends RootNode {
                 cases.put(each.name(), new SourceActorCheckpointCodecV1.Case(each.tag(), record, fields));
             }
             var shape = new SourceActorCheckpointCodecV1.EnumShape(
-                    codeUnitId, enumeration.name(), cases, ReadonlyRecordValue::new);
+                    homeUnit(enumeration), enumeration.declaredName(), cases, ReadonlyRecordValue::new);
             enumShapes.put(enumeration.name(), shape);
             return new SourceActorCheckpointCodecV1.Field(name, shape);
         }
@@ -1637,7 +1647,7 @@ public final class OresEvalRootNode extends RootNode {
             if (union != null) {
                 return nested("enum " + name, union, open, () -> union.cases().stream()
                         .map(each -> each.name() + "=" + each.tag() + ":"
-                                + canonicalUpgradeType(each.payload(), java.util.Set.of(), open) + ";")
+                                + canonicalUpgradeType(each.payload(), java.util.Set.copyOf(union.parameterNames()), open) + ";")
                         .collect(java.util.stream.Collectors.joining()));
             }
             Ast.TypeAliasDecl alias = findTypeAlias(name);
@@ -1704,6 +1714,67 @@ public final class OresEvalRootNode extends RootNode {
             return startActor(actorTypeName, actorContext, List.of(), inputs);
         }
 
+        /** The state of one incarnation between two: every value is immutable, so nothing of the old one stays reachable. */
+        private record CommittedState(Map<String, Object> fields, Map<String, Object> sealed, Map<String, Object> owned) { }
+
+        @Override
+        public Object committedState(String actorTypeName, ActorRuntime.ActorOwnedGuestState rawState) {
+            OresObject object = ((SourceActorState) rawState).object();
+            CommittedState committed = new CommittedState(new LinkedHashMap<>(object.fields),
+                    object.sealed == null ? Map.of() : object.sealed.values(),
+                    object.ownedState == null ? Map.of() : object.ownedState.values());
+            for (Map<String, Object> part : List.of(committed.fields(), committed.owned())) {
+                // A step can change the inside of any other value, and that is not undone.
+                if (!part.values().stream().allMatch(value -> immutableStateValue(value, 0))) return null;
+            }
+            return committed;
+        }
+
+        private static boolean immutableStateValue(Object value, int depth) {
+            if (value instanceof ActorRuntime.ActorRef<?>) return true;
+            if (depth < 16 && value instanceof OptionValue option)
+                return !option.present() || immutableStateValue(option.value(), depth + 1);
+            return new ActorStateValueCodec().encode(value) != null;
+        }
+
+        @Override
+        public ActorRuntime.ActorOwnedGuestState restartActor(
+                String actorTypeName, Object committed, ActorRuntime.ActorContext<Object> actorContext) {
+            CommittedState saved = (CommittedState) committed;
+            Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
+            Map<String, Object> fields = newActorStateFields(klass, actorContext);
+            saved.fields().forEach(fields::put);
+            OresObject object = new OresObject(this, klass, fields);
+            if (!saved.owned().isEmpty()) {
+                object.ownedState = dev.oreslang.runtime.SealedOwnedState.restore(
+                        klass, new OptionValue(false, null), saved.owned());
+            } else if (!klass.sealedStateFields().isEmpty()) {
+                object.sealed = dev.oreslang.runtime.SealedScalarState.restore(klass, actorContext, saved.sealed());
+            }
+            SourceActorState state = new SourceActorState(actorContext.self().id(), actorTypeName, object);
+            // init runs once per actor. on_start runs for every incarnation.
+            Ast.MethodDecl startup = dev.oreslang.runtime.ActorStartupProfile.init(klass, this::isNominalEnum) != null ? null
+                    : findMethod(klass, CallableSelector.instance("on_start", 0));
+            if (startup == null) return state;
+            try {
+                executeActorLifecycleMethod(object, startup, startup.name(), List.of(), Map.of());
+                // on_start gives these fields their first value, so a restart keeps the stored one.
+                for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
+                    if (field.initializer() == null) fields.put(field.name(), saved.fields().get(field.name()));
+                }
+                return state;
+            } catch (RuntimeException | Error failure) {
+                state.releaseState();
+                throw failure;
+            }
+        }
+
+        @Override
+        public void reportFailure(String actorTypeName, Throwable failure, boolean restarts) {
+            context.reportActorFailure("actor " + actorTypeName
+                    + (restarts ? " restarted after a failure: " : " ended after a failure: ") + failure.getMessage());
+        }
+
         private ActorRuntime.ActorOwnedGuestState startActor(
                 String actorTypeName, ActorRuntime.ActorContext<Object> actorContext,
                 List<Object> startupArguments, Map<String, Long> inputs) {
@@ -1718,8 +1789,9 @@ public final class OresEvalRootNode extends RootNode {
             }
 
             Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
-            var init = dev.oreslang.runtime.ActorStartupProfile.init(klass);
-            var parameters = dev.oreslang.runtime.ActorStartupProfile.requireArity(klass, startupArguments.size());
+            var init = dev.oreslang.runtime.ActorStartupProfile.init(klass, this::isNominalEnum);
+            var parameters = dev.oreslang.runtime.ActorStartupProfile.requireArity(
+                    klass, startupArguments.size(), this::isNominalEnum);
             for (int i = 0; i < parameters.size(); i++) {
                 if (!validOwnedStateValue(parameters.get(i).type(), startupArguments.get(i)))
                     throw new SecurityException("actor startup argument runtime type or domain mismatch");
@@ -2216,7 +2288,8 @@ public final class OresEvalRootNode extends RootNode {
             ActorSpawnTarget target = resolveActorSpawnTarget(created.type().name());
             Map<String, Long> inputs = namedStartup(selection, target.actor(),
                     values.subList(arguments.size(), values.size()));
-            dev.oreslang.runtime.ActorStartupProfile.requireArity(target.actor(), arguments.size());
+            dev.oreslang.runtime.ActorStartupProfile.requireArity(
+                    target.actor(), arguments.size(), target.owner()::isNominalEnum);
             target.owner().requireSupportedActorExecutionPolicy(target.actor());
             ActorRuntime.ActorKind kind = switch (target.actor().actorKind()) {
                 case NONE -> throw new AssertionError("non-actor spawn target");
@@ -2228,9 +2301,7 @@ public final class OresEvalRootNode extends RootNode {
                 return context.actors().spawnWorkersCodeActor(kind, target.owner(), target.runtimeName(),
                         arguments, inputs, selection.mailboxCapacity());
             }
-            if (!inputs.isEmpty())
-                return context.actors().spawnInitializedActor(kind, target.owner(), target.runtimeName(), inputs);
-            return context.actors().spawnCodeActor(kind, target.owner(), target.runtimeName(), arguments);
+            return context.actors().spawnProgramActor(kind, target.owner(), target.runtimeName(), arguments, inputs);
         }
 
         private static Map<String, Long> namedStartup(dev.oreslang.runtime.ActorStartupProfile.Selection selection,
@@ -3713,6 +3784,9 @@ public final class OresEvalRootNode extends RootNode {
 
                 OresScheduler.Step<Object> result = nextStep;
                 nextStep = null;
+                // S-67: every await commits. Handing off the carrier or waiting for output does not.
+                if (result instanceof OresScheduler.Await<?> || result instanceof OresScheduler.Sleep<?>)
+                    context.actors().commitCurrentActorStep();
                 return result;
             }
 
@@ -4560,8 +4634,10 @@ public final class OresEvalRootNode extends RootNode {
                 boolean ready,
                 Env env,
                 SourceValueCont continuation) {
-            if (ready) continuation.accept(task, value, null);
-            else suspendOnAwaitable(task, value, env, (t, result, failure) -> continuation.accept(t, result,
+            if (ready) {
+                context.actors().commitCurrentActorStep();
+                continuation.accept(task, value, null);
+            } else suspendOnAwaitable(task, value, env, (t, result, failure) -> continuation.accept(t, result,
                     // The cancellation of this task itself never arrives here, but in a cleanup turn.
                     failure != null && OresFuture.unwrap(failure).getClass()
                             == java.util.concurrent.CancellationException.class
@@ -6183,8 +6259,10 @@ public final class OresEvalRootNode extends RootNode {
 
                 if (stmt instanceof Ast.TryStmt attempted) {
                     SourceCleanupFrame pendingFinally = task.registerSourceCleanup(
-                            (owner, finished) ->
-                                    runBlock(owner, attempted.finallyBody(), env, finished));
+                            (owner, finished) -> {
+                                if (skipsGuestCleanup(owner.cancellationCause)) finished.accept(owner, SourceFlow.normal());
+                                else runBlock(owner, attempted.finallyBody(), env, finished);
+                            });
                     runBlock(
                             task,
                             attempted.body(),
@@ -7781,7 +7859,7 @@ public final class OresEvalRootNode extends RootNode {
                     evalSuspendableExpr(task, trapped.expression(), env,
                             (t, value, failure) -> {
                                 if (failure == null) {
-                                    continuation.accept(t, trapOk(value), null);
+                                    continuation.accept(t, trapOk(trapped, value), null);
                                 } else if (failure instanceof RuntimeException ordinary
                                         && isTrappableFailure(ordinary)) {
                                     continuation.accept(t, trapErr(ordinary), null);
@@ -8070,10 +8148,8 @@ public final class OresEvalRootNode extends RootNode {
                     // Nullary nominal enum variants are values even in
                     // suspendable evaluation. Resolve before evaluating the
                     // namespace name, which is compile-time-only.
-                    if (member.receiver() instanceof Ast.NameExpr enumOwner
-                            && env.lookup(enumOwner.name()) == Env.MISSING) {
-                        NominalEnumRegistry.Case enumCase = nominalEnums.caseOrNull(
-                                enumOwner.name() + "." + member.member());
+                    {
+                        NominalEnumRegistry.Case enumCase = freeVariant(member, env);
                         if (enumCase != null) {
                             try {
                                 continuation.accept(
@@ -9028,7 +9104,7 @@ public final class OresEvalRootNode extends RootNode {
             Ast.ClassDecl direct = findClass(name);
             if (direct != null) return direct;
             ImportedBinding binding = namedImports.get(name);
-            if (binding != null && binding.declaration().kind() == Ast.ImportKind.CLASS
+            if (binding != null && binding.declaration().kind().isClass()
                     && importedValue(name) instanceof ClassFacade facade) return facade.klass();
             int separator = name.indexOf('.');
             if (separator <= 0 || separator != name.lastIndexOf('.')) return null;
@@ -9143,6 +9219,11 @@ public final class OresEvalRootNode extends RootNode {
             for (Object child : children) scanGuardedOwnedGraph(child, seen, forbidden, depth + 1, visits);
         }
 
+        /** The type checker has already proven such an enum plain; every value is checked again. */
+        private boolean isNominalEnum(String name) {
+            return nominalEnums.enums().containsKey(name);
+        }
+
         private boolean validOwnedStateValue(Ast.TypeRef type, Object value) {
             if (dev.oreslang.runtime.SealedOwnedState.scalar(type))
                 return dev.oreslang.runtime.SealedOwnedState.scalarValue(type, value);
@@ -9152,6 +9233,9 @@ public final class OresEvalRootNode extends RootNode {
                 ActorSpawnTarget target = resolveActorSpawnTarget(type.arguments().getFirst().name());
                 return ref.matchesSourceActor(context.actors(), target.owner().codeImage(), target.runtimeName());
             }
+            if (value instanceof NominalEnumValue made)
+                return made.isPlainData() && type.arguments().isEmpty() && made.enumName().equals(type.name())
+                        && made.ownerUnitId().equals(codeUnitId);
             if (type.name().equals("Option"))
                 return value instanceof OptionValue option && (!option.present()
                         || validOwnedStateValue(type.arguments().getFirst(), option.value()));
@@ -9967,12 +10051,8 @@ public final class OresEvalRootNode extends RootNode {
                         });
                 return;
             }
-            if (call.callee() instanceof Ast.MemberExpr enumMember
-                    && enumMember.receiver() instanceof Ast.NameExpr enumOwner
-                    && env.lookup(enumOwner.name()) == Env.MISSING) {
-                NominalEnumRegistry.Case enumCase =
-                        nominalEnums.caseOrNull(
-                                enumOwner.name() + "." + enumMember.member());
+            if (call.callee() instanceof Ast.MemberExpr) {
+                NominalEnumRegistry.Case enumCase = freeVariant(call.callee(), env);
                 if (enumCase != null) {
                     evalSuspendableArguments(
                             task,
@@ -11401,13 +11481,15 @@ public final class OresEvalRootNode extends RootNode {
         /**
          * A panic inside an actor skips guest {@code defer} and {@code finally}:
          * the actor is torn down and its supervisor takes over. This holds in
-         * ordinary functions the actor calls. Outside an actor both still run.
+         * ordinary functions the actor calls, and for the other receives and tasks
+         * that the panic cancels. Outside an actor both still run.
          * Runtime-owned releases, such as mutex guards, happen either way.
          */
         private boolean skipsGuestCleanup(Throwable failure) {
-            return failure != null
-                    && ActorRuntime.currentActorId().isPresent()
-                    && dev.oreslang.runtime.TrapFailurePolicy.isPanic(failure, OresPanic.class);
+            if (failure == null || ActorRuntime.currentActorId().isEmpty()) return false;
+            Throwable cause = failure instanceof java.util.concurrent.CancellationException
+                    ? context.actors().currentActorFailure() : failure;
+            return cause != null && dev.oreslang.runtime.TrapFailurePolicy.isPanic(cause, OresPanic.class);
         }
 
         private boolean skipsGuestCleanup(SourceFlow flow) {
@@ -13295,12 +13377,8 @@ public final class OresEvalRootNode extends RootNode {
                 return prepareExplicitImportInvocation(
                         imported.member(), evaluateArguments(call.arguments(), env));
             }
-            if (call.callee() instanceof Ast.MemberExpr enumMember
-                    && enumMember.receiver() instanceof Ast.NameExpr enumOwner
-                    && env.lookup(enumOwner.name()) == Env.MISSING) {
-                NominalEnumRegistry.Case enumCase =
-                        nominalEnums.caseOrNull(
-                                enumOwner.name() + "." + enumMember.member());
+            if (call.callee() instanceof Ast.MemberExpr) {
+                NominalEnumRegistry.Case enumCase = freeVariant(call.callee(), env);
                 if (enumCase != null) {
                     List<Object> args =
                             evaluateArguments(call.arguments(), env);
@@ -13550,6 +13628,36 @@ public final class OresEvalRootNode extends RootNode {
             return parameterOrder(arguments, List.copyOf(values));
         }
 
+        private String homeUnit(NominalEnumRegistry.EnumType enumeration) {
+            return enumeration.origin() == null ? codeUnitId : normalizeUnitId(enumeration.origin());
+        }
+
+        private boolean isOfEnum(NominalEnumValue value, NominalEnumRegistry.EnumType enumeration) {
+            return value.enumName().equals(enumeration.declaredName())
+                    && value.ownerUnitId().equals(homeUnit(enumeration));
+        }
+
+        /** The name that this file has for the enum of a value, or null if it has none. */
+        private String localEnumName(NominalEnumValue value) {
+            NominalEnumRegistry.EnumType own = nominalEnums.enums().get(value.enumName());
+            if (own != null && isOfEnum(value, own)) return own.name();
+            return nominalEnums.enums().values().stream().filter(each -> isOfEnum(value, each))
+                    .map(NominalEnumRegistry.EnumType::name).findFirst().orElse(null);
+        }
+
+        /** The variant that an expression names, unless a local binding has the first name of it. */
+        private NominalEnumRegistry.Case freeVariant(Ast.Expr expression, Env env) {
+            NominalEnumRegistry.Case variant = nominalEnums.enums().isEmpty() ? null : nominalEnums.caseOrNull(expression);
+            return variant != null && env.lookup(NominalEnumRegistry.rootName(expression)) == Env.MISSING
+                    ? variant : null;
+        }
+
+        /** The fields of a variant in the enum {@code of}. The type checker has checked its type arguments. */
+        private Ast.TypeRef variantPayload(NominalEnumRegistry.Case variant, Ast.TypeRef of) {
+            return nominalEnums.requireEnum(variant.owner())
+                    .payload(variant, of == null ? List.of() : of.arguments());
+        }
+
         private Object constructNominalEnum(
                 NominalEnumRegistry.Case enumCase,
                 List<Object> args) {
@@ -13562,12 +13670,13 @@ public final class OresEvalRootNode extends RootNode {
             Object payload = expected == 0
                     ? null
                     : shapeReturnedValue(
-                            enumCase.payload(),
+                            variantPayload(enumCase, null),
                             args.getFirst(),
                             "enum constructor " + enumCase.qualifiedName());
+            NominalEnumRegistry.EnumType enumeration = nominalEnums.requireEnum(enumCase.owner());
             return new NominalEnumValue(
-                    codeUnitId,
-                    enumCase.owner(),
+                    homeUnit(enumeration),
+                    enumeration.declaredName(),
                     enumCase.name(),
                     enumCase.tag(),
                     payload);
@@ -14413,7 +14522,7 @@ public final class OresEvalRootNode extends RootNode {
                 try {
                     activeCatchers.get()[0]++;
                     try {
-                        return trapOk(eval(trapped.expression(), env));
+                        return trapOk(trapped, eval(trapped.expression(), env));
                     } finally {
                         activeCatchers.get()[0]--;
                     }
@@ -14557,14 +14666,8 @@ public final class OresEvalRootNode extends RootNode {
             if (expr instanceof Ast.MemberExpr member) {
                 if (isImportsMember(member)) return explicitImportValue(member.member());
                 if (isPkgRootMember(member)) return pkgRootFunctionValue(member.member());
-                if (member.receiver() instanceof Ast.NameExpr enumOwner
-                        && env.lookup(enumOwner.name()) == Env.MISSING) {
-                    NominalEnumRegistry.Case enumCase = nominalEnums.caseOrNull(
-                            enumOwner.name() + "." + member.member());
-                    if (enumCase != null) {
-                        return constructNominalEnum(enumCase, List.of());
-                    }
-                }
+                NominalEnumRegistry.Case constant = freeVariant(member, env);
+                if (constant != null) return constructNominalEnum(constant, List.of());
                 return member(eval(member.receiver(), env), member.member(), env);
             }
             if (expr instanceof Ast.IndexExpr indexed) {
@@ -15123,12 +15226,14 @@ public final class OresEvalRootNode extends RootNode {
                 return (long) text.codePointCount(0, text.length());
             }
             if (receiver instanceof NominalEnumValue nominal) {
-                Ast.FunctionDecl enumMethod = findSingleFunction(nominal.enumName() + "$" + name);
+                Evaluator home = nominal.ownerUnitId().equals(codeUnitId) ? this
+                        : context.linkedCodeUnit(nominal.ownerUnitId()) instanceof Evaluator maker ? maker : this;
+                Ast.FunctionDecl enumMethod = home.findSingleFunction(nominal.enumName() + "$" + name);
                 if (enumMethod != null) return (Invokable) args -> {
                     List<Object> bound = new ArrayList<>(args.size() + 1);
                     bound.add(receiver);
                     bound.addAll(args);
-                    return callFunction(enumMethod, bound);
+                    return home.callFunction(enumMethod, bound);
                 };
             }
             if (receiver instanceof dev.oreslang.runtime.OresJsonValue json) {
@@ -17995,7 +18100,7 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     yield namedFunctionValue(fn);
                 }
-                case CLASS -> {
+                case CLASS, STRUCT -> {
                     Ast.ClassDecl klass = findClass(name);
                     if (klass == null
                             || klass.actorKind() != Ast.ActorKind.NONE
@@ -18007,7 +18112,7 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     yield new ClassFacade(this, klass);
                 }
-                case ACTOR, INTERFACE, CONTRACT, TRAIT, STRUCT, TYPE, TYPES ->
+                case ACTOR, INTERFACE, CONTRACT, TRAIT, TYPE, TYPES ->
                         throw new IllegalArgumentException(
                                 "import " + kind.name().toLowerCase()
                                         + " is a type-only selector and cannot be evaluated as a runtime value");
@@ -18369,6 +18474,8 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.ClassDecl accessClass,
                 String kind,
                 String name) {
+            // TypeChecker lets the file that declares a struct use all its fields.
+            if (kind.equals("field") && dev.oreslang.types.TypeChecker.isStruct(owner)) return;
             if (visibility == Ast.Visibility.PRIVATE && accessClass != owner) {
                 throw new IllegalArgumentException(
                         "private " + kind + " '" + owner.name() + "." + name
@@ -18597,6 +18704,14 @@ public final class OresEvalRootNode extends RootNode {
             if (pattern instanceof Ast.LiteralPattern literal) {
                 return valueEquals(literal.value(), value);
             }
+            if (pattern instanceof Ast.TypePattern typed && typed.binding() != null
+                    && value instanceof NominalEnumValue made && !typed.type().isComplement()
+                    && typed.type().arguments().isEmpty()
+                    && nominalEnums.patternCase(typed.type().name(), localEnumName(made)) != null) {
+                // `on Ready as r` gives the fields of the variant one name.
+                return patternMatches(new Ast.ConstructorPattern(typed.type().name(),
+                        List.of(new Ast.BindingPattern(typed.binding()))), value, bindings);
+            }
             if (pattern instanceof Ast.TypePattern typed) {
                 if (!oresTypeMatches(value, typed.type())) return false;
                 if (typed.binding() != null) {
@@ -18655,12 +18770,11 @@ public final class OresEvalRootNode extends RootNode {
             }
             if (pattern instanceof Ast.ConstructorPattern constructor) {
                 String name = constructor.constructor();
-                NominalEnumRegistry.Case enumCase =
-                        nominalEnums.caseOrNull(name);
+                NominalEnumRegistry.Case enumCase = nominalEnums.patternCase(
+                        name, value instanceof NominalEnumValue made ? localEnumName(made) : null);
                 if (enumCase != null) {
                     if (!(value instanceof NominalEnumValue nominal)
-                            || !nominal.ownerUnitId().equals(codeUnitId)
-                            || !nominal.enumName().equals(enumCase.owner())
+                            || !isOfEnum(nominal, nominalEnums.requireEnum(enumCase.owner()))
                             || !nominal.variant().equals(enumCase.name())
                             || nominal.tag() != enumCase.tag()) {
                         return false;
@@ -18914,13 +19028,12 @@ public final class OresEvalRootNode extends RootNode {
                     nominalEnums.enums().get(name);
             if (enumeration != null) {
                 if (!(value instanceof NominalEnumValue nominal)
-                        || !nominal.ownerUnitId().equals(codeUnitId)
-                        || !nominal.enumName().equals(name)) {
+                        || !isOfEnum(nominal, enumeration)) {
                     return false;
                 }
                 NominalEnumRegistry.Case enumCase =
                         nominalEnums.caseOrNull(
-                                nominal.enumName() + "." + nominal.variant());
+                                enumeration.name() + "." + nominal.variant());
                 if (enumCase == null || enumCase.tag() != nominal.tag()) {
                     return false;
                 }
@@ -18930,7 +19043,7 @@ public final class OresEvalRootNode extends RootNode {
                 return nominal.payload() != null
                         && oresTypeMatches(
                                 nominal.payload(),
-                                enumCase.payload());
+                                variantPayload(enumCase, target));
             }
 
             if (value instanceof OresObject object) {
@@ -19464,13 +19577,12 @@ public final class OresEvalRootNode extends RootNode {
                     nominalEnums.enums().get(declared.name());
             if (enumType != null) {
                 if (!(value instanceof NominalEnumValue nominal)
-                        || !nominal.ownerUnitId().equals(codeUnitId)
-                        || !nominal.enumName().equals(enumType.name())) {
+                        || !isOfEnum(nominal, enumType)) {
                     throw returnTypeMismatch(callable, declared, value);
                 }
                 NominalEnumRegistry.Case enumCase =
                         nominalEnums.caseOrNull(
-                                nominal.enumName() + "." + nominal.variant());
+                                enumType.name() + "." + nominal.variant());
                 if (enumCase == null || enumCase.tag() != nominal.tag()) {
                     throw returnTypeMismatch(callable, declared, value);
                 }
@@ -19483,8 +19595,10 @@ public final class OresEvalRootNode extends RootNode {
                 if (nominal.payload() == null) {
                     throw returnTypeMismatch(callable, declared, value);
                 }
+                // A value with owned parts moves. Walking a tree at every return would copy it each time.
+                if (nominalEnums.recursive().contains(enumType.name())) return value;
                 Object payload = shapeReturnedValue(
-                        enumCase.payload(),
+                        variantPayload(enumCase, declared),
                         nominal.payload(),
                         callable + " enum payload",
                         resolving);
@@ -20345,7 +20459,7 @@ public final class OresEvalRootNode extends RootNode {
 
     private static final class ReadonlyRecordValue
             extends java.util.AbstractMap<String, Object>
-            implements OresMutex.SharedState {
+            implements OresMutex.SharedState, dev.oreslang.runtime.PlainRecordValue {
         private final Map<String, Object> fields;
         private ReadonlyRecordValue(Map<String, Object> initial) {
             // Preserve declaration/inference order deterministically for AOT
@@ -20357,6 +20471,7 @@ public final class OresEvalRootNode extends RootNode {
         @Override public Object get(Object key) { return fields.get(key); }
         @Override public boolean containsKey(Object key) { return fields.containsKey(key); }
         @Override public Iterable<?> sharedStateChildren() { return fields.values(); }
+        @Override public Map<String, Object> plainFields() { return fields; }
         @Override public String toString() { return CycleSafeDisplay.render(this); }
     }
 
@@ -20385,6 +20500,22 @@ public final class OresEvalRootNode extends RootNode {
 
         @Override public dev.oreslang.runtime.SealedScalarState sealedScalarState() { return object.sealed; }
         @Override public dev.oreslang.runtime.SealedOwnedState sealedOwnedState() { return object.ownedState; }
+        @Override public boolean trackSteps() {
+            if (object.sealed != null) object.sealed.trackSteps();
+            if (object.ownedState != null) object.ownedState.trackSteps();
+            if (object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps fields) fields.trackSteps();
+            return object.fields.isEmpty() || object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps;
+        }
+        @Override public void commitStep() {
+            if (object.sealed != null) object.sealed.commitStep();
+            if (object.ownedState != null) object.ownedState.commitStep();
+            if (object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps fields) fields.commitStep();
+        }
+        @Override public void rollbackStep() {
+            if (object.sealed != null) object.sealed.rollbackStep();
+            if (object.ownedState != null) object.ownedState.rollbackStep();
+            if (object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps fields) fields.rollbackStep();
+        }
         @Override public void releaseState() {
             if (object.sealed != null) object.sealed.close();
             if (object.ownedState != null) object.ownedState.close();
@@ -21120,6 +21251,14 @@ public final class OresEvalRootNode extends RootNode {
     private static Object trapOk(Object value) {
         return value instanceof ResultValue result ? result : new ResultValue(true, value);
     }
+    /** The checker marks the traps whose operand holds an Option: Some gives its value, None an Err. */
+    private static Object trapOk(Ast.TrapExpr trapped, Object value) {
+        Object result = trapOk(value);
+        if (trapped.option() != Ast.TrapOption.REMOVE || !(result instanceof ResultValue outcome)
+                || !outcome.ok() || !(outcome.value() instanceof OptionValue option)) return result;
+        return option.present() ? new ResultValue(true, option.value())
+                : new ResultValue(false, new TrapError("NoneError", "value is None"));
+    }
     /** A typed ordinary guest throw preserves the original Error identity;
      *  legacy host failures retain the separately documented sanitizer path.
      *  Strict source admission remains closed until typed throw lowering.
@@ -21146,6 +21285,9 @@ public final class OresEvalRootNode extends RootNode {
         if (payload instanceof OresObject object && object.fields.get("message") instanceof String text) {
             return text;
         }
+        // A caught runtime failure or a trapped one, thrown again.
+        if (payload instanceof RuntimeException failure) return TrapError.of(failure).message();
+        if (payload instanceof TrapError trapped) return trapped.message();
         return String.valueOf(payload);
     }
 

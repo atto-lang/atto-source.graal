@@ -1071,7 +1071,7 @@ interop, indexing, argument expansion, map ordering and template-string status.
 
 ## Conditionals
 
-`fi` is a real, distinct conditional terminator. It is not an alias for module/class `end`.
+`fi` ends an `if` that opened with `do` or `then`. It is not an alias for module/class `end`, and braces never take one.
 
 ```ores
 if ready, authorized | process.is_admin; do
@@ -1090,7 +1090,7 @@ Inline captures preserve their initializer value and use ordinary `let` ownershi
 ```ores
 if is_ready(some_call() as let value) {
   consume(value);
-fi
+}
 if (some_call() as let value) > 0 then
   consume(value);
 fi
@@ -1333,12 +1333,12 @@ define class Worker as
   }
 end
 
-fnc useCallbacks(Worker worker): void {
-  doWork(|int value| -> {
+fnc use_callbacks(Worker worker): void {
+  do_work(|int value| -> {
     rebuild(value);
   });
 
-  doWork(|int value| -> {
+  do_work(|int value| -> {
     worker.process(value);
   });
 }
@@ -1816,7 +1816,7 @@ Methods may also be used as first-class callbacks:
 
 ```ores
 val Fnc<int> callback = box.get;
-doWork(self.get);
+do_work(self.get);
 ```
 
 A method value is a small bound-method/fat-pointer value: receiver identity plus shared method identity/slot information. It never contains a copied method body. Calling `callback()` always uses the receiver captured at extraction time; there is no JavaScript-style dynamic `this` rebinding.
@@ -1826,7 +1826,7 @@ Direct calls allocate no bound-method carrier. First-class extraction logically 
 If a method name is overloaded by arity, an expected function type may select the slot:
 
 ```ores
-fnc doWork(Fnc<int> callback): int {
+fnc do_work(Fnc<int> callback): int {
   return callback();
 }
 
@@ -1835,7 +1835,7 @@ define class Box as
   pub get(int fallback): int { return fallback; }
 
   pub run(): int {
-    return doWork(self.get); // selects get/0
+    return do_work(self.get); // selects get/0
   }
 end
 ```
@@ -1980,7 +1980,7 @@ the lambda body is laid out across multiple lines.
 Closures are lexical. A lambda resolves free variables from the scope where the lambda is created, not from the scope where it is called.
 
 ```ores
-fnc makeCounter(): (() => int) {
+fnc make_counter(): (() => int) {
   let int count = 0;
 
   return || -> {
@@ -2128,10 +2128,18 @@ Oreslang keeps four related operations separate:
 - `match` performs proof-checked pattern partitioning, while `switch` is
   constant/equality case dispatch.
 
-Every `if` closes with `fi`. In braced conditionals, `{` replaces `then`,
-`} elif` / `} else` separate branches, and `fi` closes the final branch; there
-is no final `}` before `fi`. The historical `} fi` is accepted with a migration
-diagnostic.
+An `if` has two spellings. Braces and `do … fi` are statements; `then … else …
+fi` is a value:
+
+```ores
+if ready { serve(); } elif late { retry(); } else { reject(); }
+if ready do serve(); elif late do retry(); else reject(); fi
+val int n = if ready then 1 elif late then 2 else 3 fi;
+```
+
+Braces end an `if` on their own and take no `fi`. The old spelling `} fi` is
+still read, with a migration diagnostic. The prefix form `do if c then … fi` is
+also a statement.
 Executable match/switch arms use `->`; `=>` remains type-level syntax.
 
 Plain `match` is exclusive-by-default. The checker proves every pair of
