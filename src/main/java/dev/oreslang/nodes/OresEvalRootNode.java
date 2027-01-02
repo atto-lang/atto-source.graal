@@ -11362,7 +11362,6 @@ public final class OresEvalRootNode extends RootNode {
                 return instantiateHost(hostClass, args);
             }
             Ast.ClassDecl klass = findClass(created.type().name());
-            if (klass != null) requireLexicalClassAccess(env, klass);
             Evaluator owner = this;
             boolean externalConstruction = false;
             if (klass == null) {
@@ -13452,19 +13451,6 @@ public final class OresEvalRootNode extends RootNode {
                             + "'; same-file placement does not grant actor dependency authority");
         }
 
-        private void requireLexicalClassAccess(Env env, Ast.ClassDecl target) {
-            Ast.ClassDecl lexicalClass = env.lexicalContainerClass();
-            if (!isActorLexicalBoundary(lexicalClass) || lexicalClass == target
-                    || target.actorKind() != Ast.ActorKind.NONE // sibling actors: isolated mailboxes
-                    || dev.oreslang.types.TypeChecker.isPreludeClass(target)) return;
-            throw new IllegalArgumentException(
-                    "actor '" + lexicalClass.name()
-                            + "' cannot implicitly access sibling "
-                            + (target.actorKind() == Ast.ActorKind.NONE ? "class '" : "actor '")
-                            + target.name()
-                            + "'; move the dependency to another source unit and import it explicitly");
-        }
-
         private String classOwner(Ast.ClassDecl target) {
             for (Map.Entry<String, Ast.ClassDecl> entry : classes.entrySet()) {
                 if (entry.getValue() != target) continue;
@@ -14712,7 +14698,6 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 Ast.ClassDecl klass = findClass(name.name());
                 if (klass != null) {
-                    requireLexicalClassAccess(env, klass);
                     return new ClassFacade(this, klass);
                 }
                 Object imported = importedValue(name.name());
