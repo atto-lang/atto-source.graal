@@ -288,6 +288,9 @@ atto-deploy release --service shop --from old/shop.atto --source shop.atto --com
   The next version is tried with other ones.
 - **State and messages:** an actor keeps its state, its references and its queued
   messages. It switches once the messages it has begun are finished.
+- **Other state fields:** a new field starts from its literal. `upgrade from` and
+  `downgrade to` blocks say how to rename, retype or compute fields of type `int`, `bool`
+  and `String`. If a block fails, the actor keeps its version and its state.
 - **Old work that takes too long:** after `--actor-drain-ms=30000` the actor stays on its
   version and is tried again. With `--actor-drain-policy=cancel`, or
   `stage --drain-policy cancel` for one deploy, the old work is cancelled instead.
@@ -405,9 +408,10 @@ incarnations using the committed image and the normal actor initializer.
 
 ## Follow-up scope
 
-- **Schema changes of directly compiled actors** beyond a new field. These
-  actors do not run `upgrade from` and `downgrade to` blocks yet. Other compiled
-  actors do, see [ACTOR_STATE_MIGRATION_BLOCKS_V1](ACTOR_STATE_MIGRATION_BLOCKS_V1.md).
+- **Schema changes of directly compiled HTTP workers** beyond a new field. They
+  do not run `upgrade from` and `downgrade to` blocks yet, and the compiler refuses
+  such an actor. Ordinary actors of compiled programs do, and so do other compiled
+  actors, see [ACTOR_STATE_MIGRATION_BLOCKS_V1](ACTOR_STATE_MIGRATION_BLOCKS_V1.md).
 - **Canary rollouts of actors under a Director.** `AttoActorCohortV1` has
   traffic shares and operation receipts, but only for the actors it started
   itself. A Director source slot has one committed version per incarnation.
