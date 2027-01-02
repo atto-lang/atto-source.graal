@@ -153,7 +153,8 @@ public final class OwnershipChecker {
     /** Only this exact expression may discard a freshly staged response receipt. */
     private Ast.Expr discardedExpression;
     private int lambdaBodyDepth;
-    private boolean inSuspendingLambda;
+    /** In the body of a suspending lambda or a task: a wait there is not a wait of the callable around it. */
+    private boolean waitsElsewhere;
     // Conservative stand-in only for unproved call targets in the staged typed lane.
     private final Object unresolvedParkingTarget = new Object();
     // Check-only provenance from the exact expanded/type-checked AST; null for legacy passes.
@@ -598,7 +599,9 @@ public final class OwnershipChecker {
             if (imported.wildcard()) continue;
             for (String source : imported.names()) {
                 String local = dev.oreslang.imports.ImportRules.localName(imported, source);
-                if (AutomaticPrelude.protectedIdentity(local)) {
+                boolean moduleBesideScalar = imported.kind() == Ast.ImportKind.MODULE
+                        && CoreTypeRegistry.scalarType(local);
+                if (AutomaticPrelude.protectedIdentity(local) && !moduleBesideScalar) {
                     deferPreludeSpoof(error(E_PRELUDE_SPOOF, "imported "
                             + imported.kind().name().toLowerCase(java.util.Locale.ROOT)
                             + " cannot replace core identity " + local));
@@ -3413,10 +3416,13 @@ public final class OwnershipChecker {
             loopScope.define(loop.bindingName(), item);
             LoopMoves moves = new LoopMoves(before);
             openLoops.push(moves);
+            LentPlace walked = walkedArray(loop, concreteIterable, elementType, scope);
+            if (walked != null) lentPlaces.add(walked);
             try {
                 checkLoopBody(loop.body(), loopScope, returnType);
             } finally {
                 openLoops.pop();
+                if (walked != null) lentPlaces.removeLast();
             }
             loopScope.close();
             rejectLoopMoves(before);
@@ -3601,7 +3607,7 @@ public final class OwnershipChecker {
      * it does not mark the callable that contains it.
      */
     private void checkExplicitSuspension(Scope scope, String operation) {
-        if (lambdaBodyDepth == 0) runtimeParking.markParking(currentParkingCallable);
+        if (lambdaBodyDepth == 0 && !waitsElsewhere) runtimeParking.markParking(currentParkingCallable);
         checkSuspensionBorrows(scope, operation);
     }
 
@@ -3613,7 +3619,7 @@ public final class OwnershipChecker {
 
     private void recordRuntimeParkingCall(Object target, Scope scope, String label) {
         // What a suspending lambda calls makes the lambda wait, not the callable that creates it.
-        runtimeParking.edge(inSuspendingLambda ? null : currentParkingCallable, target,
+        runtimeParking.edge(waitsElsewhere ? null : currentParkingCallable, target,
                 suspensionLoanViolation(scope, "call potentially runtime-parking " + label));
     }
 
@@ -3701,7 +3707,7 @@ public final class OwnershipChecker {
 
     private boolean directSourceRequest(Ast.Expr value, Scope scope) {
         return value instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr member
-                && member.member().equals("request") && isVerifiedActorReference(syntacticType(member.receiver(), scope));
+                && (member.member().equals("request") || member.member().equals("ask")) && isVerifiedActorReference(syntacticType(member.receiver(), scope));
     }
 
     // Deliberately restricted effect proof: exactly one direct scalar field
@@ -5946,11 +5952,15 @@ public final class OwnershipChecker {
                     ? Ast.TypeRef.simple("void") : Ast.TypeRef.inferred();
             int savedLoopDepth = loopDepth;
             boolean savedDiscard = discardingSelectReturn;
+            boolean enclosingWait = waitsElsewhere;
             loopDepth = 0;
             discardingSelectReturn = false;
+            // The task waits, not the callable that starts it.
+            waitsElsewhere = true;
             try {
                 checkBlock(task.body(), taskScope, taskPayload);
             } finally {
+                waitsElsewhere = enclosingWait;
                 loopDepth = savedLoopDepth;
                 discardingSelectReturn = savedDiscard;
                 taskScope.close();
@@ -6583,15 +6593,21 @@ public final class OwnershipChecker {
             }
             if (receiver != null) requireNoLinePlanAlias(receiver, scope);
         }
-        if (call.callee() instanceof Ast.MemberExpr member && call.arguments().size() == 1) {
+        if (call.callee() instanceof Ast.MemberExpr member && (call.arguments().size() == 1
+                || (member.member().equals("ask") && call.arguments().size() == 2))) {
             Ast.TypeRef owner = syntacticType(member.receiver(), scope);
-            if (member.member().equals("request") && isVerifiedActorReference(owner)) {
+            if ((member.member().equals("request") || member.member().equals("ask")) && isVerifiedActorReference(owner)) {
                 if (admittedRequestCall != call || !(member.receiver() instanceof Ast.NameExpr))
                     throw error(E_LIFETIME, "typed request: directly await a request or retain one task-local pending val");
                 checkExpr(member.receiver(), scope, false);
                 if (call.arguments().getFirst() instanceof Ast.NameExpr)
                     throw error(E_MOVE_UNPROVEN, "typed request: transfer a named request owner with take!");
                 ValueInfo message = checkExpr(call.arguments().getFirst(), scope, true);
+                if (call.arguments().size() == 2) {
+                    if (!(call.arguments().getLast() instanceof Ast.NamedArgExpr timeout) || !timeout.name().equals("timeout_ms"))
+                        throw error(E_UNSUPPORTED, "typed request: expected named timeout_ms");
+                    checkExpr(timeout.value(), scope, false);
+                }
                 if (isBorrowValue(message) || containsBorrowType(message.type))
                     throw error(E_BORROW, "typed request: request requires the owned message");
                 Ast.TypeRef reply = requestReply(message.type);
@@ -6599,7 +6615,7 @@ public final class OwnershipChecker {
                 Ast.TypeRef result = new Ast.TypeRef("Result", List.of(reply, Ast.TypeRef.simple("RequestError")), false);
                 return new ValueInfo(new Ast.TypeRef("Future", List.of(result), false), ValueKind.MOVE_ONLY, null);
             }
-            if (member.member().equals("respond_with") && owner != null && owner.name().equals("ActorMail")
+            if ((member.member().equals("respond_with") || member.member().equals("reply")) && owner != null && owner.name().equals("ActorMail")
                     && owner.arguments().size() == 1 && isRequestPayload(owner.arguments().getFirst())) {
                 if (!(member.receiver() instanceof Ast.NameExpr name) || directRequestMail(
                         new Ast.MemberExpr(name, "value"), scope) == null)
@@ -6661,7 +6677,7 @@ public final class OwnershipChecker {
                 String violation = suspensionLoanViolation(scope, "call imports::" + qualified.member());
                 if (violation != null && crossFile == null) throw error(E_LOAN_SUSPEND, violation);
                 // This function's own callers wait too when the imported one does.
-                runtimeParking.edge(inSuspendingLambda ? null : currentParkingCallable, linked, null);
+                runtimeParking.edge(waitsElsewhere ? null : currentParkingCallable, linked, null);
                 if (violation != null) crossFile.calls.add(new ImportedCallUnderLoan(
                         qualified.member(), call.arguments().size(), error(E_LOAN_SUSPEND, violation).getMessage()));
                 checkArguments(call.arguments(), linked.parameters(), scope,
@@ -7072,7 +7088,8 @@ public final class OwnershipChecker {
             }
         }
 
-        // A call result of unknown type has unknown members. Checking that receiver
+        // A call result of unknown type has unknown members, and a string has no
+        // member that an owner could be read from. Checking that receiver
         // a second time would use whatever its arguments moved twice.
         boolean opaqueCallReceiver = false;
         if (call.callee() instanceof Ast.MemberExpr member) {
@@ -7538,6 +7555,7 @@ public final class OwnershipChecker {
             // `t.get_ready().map(f)` would take the one result of `t` two times.
             opaqueCallReceiver = member.receiver() instanceof Ast.CallExpr
                     && (concreteReceiver.name().equals(Ast.TypeRef.inferred().name())
+                            || isTextType(concreteReceiver)
                             || concreteReceiver.name().equals("Future") || isTaskFuture(concreteReceiver));
             if (borrowedHttpResponseReceiver(member, receiverValue, concreteReceiver, scope)) {
                 // Staging the response is synchronous. Its affine receipt can
@@ -9879,13 +9897,13 @@ public final class OwnershipChecker {
             Ast.TypeRef expectedCallback,
             boolean immediatePipelineStage) {
         lambdaBodyDepth++;
-        boolean enclosing = inSuspendingLambda;
-        inSuspendingLambda |= lambda.suspends() && !(lambda.expressionBody() instanceof Ast.TaskExpr);
+        boolean enclosing = waitsElsewhere;
+        waitsElsewhere |= lambda.suspends() && !(lambda.expressionBody() instanceof Ast.TaskExpr);
         try {
             return checkLambdaBody(lambda, outer, recursiveBinding, allowActorSelfCapture,
                     deferredCleanup, expectedCallback, immediatePipelineStage);
         } finally {
-            inSuspendingLambda = enclosing;
+            waitsElsewhere = enclosing;
             lambdaBodyDepth--;
         }
     }
@@ -10708,8 +10726,11 @@ public final class OwnershipChecker {
                 && projectionBase(subject) instanceof Ast.NameExpr base ? scope.lookup(base.name()) : null;
     }
 
-    /** The place that an arm reads from, which nothing may replace or move until the arm ends. */
-    private record LentPlace(VarState root, String path) { }
+    /**
+     * The place that an arm reads from, which nothing may replace or move until
+     * the arm ends, or the array that a loop runs over ({@code walked} names its owner).
+     */
+    private record LentPlace(VarState root, String path, String walked) { }
     private final List<LentPlace> lentPlaces = new ArrayList<>();
     /** The fields that the guard of a taking match reads. A later arm may still need them. */
     private Set<VarState> guardedFields = Set.of();
@@ -10722,6 +10743,8 @@ public final class OwnershipChecker {
     private void requireNotLent(VarState root, String path, String action) {
         for (LentPlace lent : lentPlaces) {
             if (lent.root == root && ((lent.path + ".").startsWith(path + ".") || (path + ".").startsWith(lent.path + "."))) {
+                if (lent.walked != null) throw error(E_BORROW, "cannot " + action + " '" + lent.walked + path
+                        + "' while a loop runs over '" + lent.walked + lent.path + "'");
                 throw error(E_BORROW, "cannot " + action + " '" + root.debugName + path
                         + "' while a match reads its fields; use `match take!` to take them");
             }
@@ -10755,7 +10778,7 @@ public final class OwnershipChecker {
             field.kind = ValueKind.IMM_BORROW;
         }
         // A scalar or an ActorRef was copied out, so the arm no longer needs the value.
-        if (reads) lentPlaces.add(new LentPlace(ownershipRoot(source), placePath(subject)));
+        if (reads) lentPlaces.add(new LentPlace(ownershipRoot(source), placePath(subject), null));
         return reads;
     }
 
@@ -12177,6 +12200,18 @@ public final class OwnershipChecker {
         Set<VarState> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         while (current.aliasSource != null && seen.add(current)) current = current.aliasSource;
         return current;
+    }
+
+    /**
+     * The array that {@code loop} lends to its body, or null. Elements that are
+     * plain data are copied out, so a loop over them lends nothing.
+     */
+    private LentPlace walkedArray(Ast.ForOfStmt loop, Ast.TypeRef source, Ast.TypeRef element, Scope scope) {
+        if (loop.asyncIteration() || !Set.of("Array", "List").contains(source.name())
+                || kindOfType(element) == ValueKind.COPY
+                || !(projectionBase(loop.iterable()) instanceof Ast.NameExpr base)) return null;
+        VarState state = scope.lookup(base.name());
+        return state == null ? null : new LentPlace(ownershipRoot(state), placePath(loop.iterable()), base.name());
     }
 
     private void requireUsable(VarState state, String name, boolean write) {

@@ -54,6 +54,10 @@ final class ActorFrameArena {
     private record Frame(FrameRef ref, Block block, Frame previous) { }
     private static final class Stack {
         Frame top;
+        // Non-addressable continuation charges. A suspended function retains
+        // its caller's scalar slots and shares the same execution identity.
+        Stack inline;
+        int inlineDepth;
         boolean suspended;
         boolean denied;
     }
@@ -188,7 +192,10 @@ final class ActorFrameArena {
     }
     /** Reserve before payload allocation; publish only fully initialized frames. */
     synchronized FrameRef pushInitialized(ExecutionContext e, int size, byte[] prefix) {
-        Stack s = stack(e); requireExecutable();
+        return allocate(e, stack(e), size, prefix);
+    }
+    private FrameRef allocate(ExecutionContext e, Stack s, int size, byte[] prefix) {
+        requireExecutable();
         if (s.suspended) throw protocol();
         if (size <= 0 || (prefix != null && prefix.length > size))
             throw new IllegalArgumentException("invalid frame size or prefix");
@@ -253,15 +260,40 @@ final class ActorFrameArena {
         frames--; usedBytes -= f.block.size();
         f.block.free();
     }
+    synchronized void pushInline(ExecutionContext e, int depth) {
+        Stack s = stack(e);
+        requireExecutable();
+        if (s.suspended || s.top == null || depth != s.inlineDepth + 1) throw protocol();
+        int size = ActorSourceTaskFrame.FRAME_CHARGE_BYTES;
+        if (frames == maxFrames || size > maxBytes - usedBytes)
+            throw new LogicalStackOverflowException("actor-inline-call", frames, frames, false);
+        if (s.inline == null) s.inline = new Stack();
+        allocate(e, s.inline, size, null);
+        s.inlineDepth++;
+    }
+    synchronized void popInline(ExecutionContext e, int depth) {
+        Stack s = stack(e);
+        if (s.suspended || depth < 1 || s.inlineDepth != depth) throw protocol();
+        clearTop(s.inline);
+        s.inlineDepth--;
+    }
+    private void clearStack(Stack s) {
+        while (s.inlineDepth > 0) {
+            clearTop(s.inline);
+            s.inlineDepth--;
+        }
+        while (s.top != null) clearTop(s);
+    }
     synchronized void pop(ExecutionContext e, FrameRef f) {
         Stack s = top(e, f); if (s.suspended) throw protocol();
+        if (s.top.previous == null && s.inlineDepth != 0) throw protocol();
         clearTop(s); if (s.top == null) issued.remove(e);
     }
     /** Trusted quiesced cleanup only; numeric lookalikes cannot settle issued executions. */
     synchronized void cancel(ExecutionContext e) {
         domain(e); Stack s = issued.get(e); if (s == null) return;
         if (pendingOwner == e) refundPending();
-        while (s.top != null) clearTop(s);
+        clearStack(s);
         issued.remove(e);
     }
     /** Caller must establish physical scheduler quiescence before invoking. */
@@ -269,7 +301,7 @@ final class ActorFrameArena {
         if (retired) return;
         poisoned = true;
         refundPending();
-        for (Stack s : issued.values()) while (s.top != null) clearTop(s);
+        for (Stack s : issued.values()) clearStack(s);
         issued.clear(); poisoned = true; retired = true;
     }
     synchronized int usedBytes() { return usedBytes; }
