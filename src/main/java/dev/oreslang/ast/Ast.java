@@ -343,6 +343,9 @@ public final class Ast {
             arguments = List.copyOf(arguments);
         }
         public static TypeRef simple(String name) { return new TypeRef(name, List.of(), false); }
+        /** The result {@code : this}: the method gives back the object it was called on. */
+        public static TypeRef receiver() { return simple("$this"); }
+        public boolean isReceiver() { return name.equals("$this"); }
         /** A compile-time, binding-derived type; never a runtime typeof call. */
         public static TypeRef typeQuery(String binding) {
             if (binding == null || binding.isBlank()) {
@@ -544,12 +547,17 @@ public final class Ast {
      * <p>{@code receives} is the modifier of a parameter that a caller may give a
      * value with {@code take!}, or null. It does not make the parameter an owner.
      */
+    /** @param defaultValue the constant a call may leave out, or null when the argument is required */
     public record Param(TypeRef type, String name, boolean structural, boolean mutable, boolean consuming,
-                        Receives receives) {
+                        Receives receives, Expr defaultValue) {
         public enum Receives {
             REBIND, MUT, REBIND_MUT;
             public boolean writes() { return this != REBIND; }
             public boolean rebinds() { return this != MUT; }
+        }
+        public Param(TypeRef type, String name, boolean structural, boolean mutable, boolean consuming,
+                     Receives receives) {
+            this(type, name, structural, mutable, consuming, receives, null);
         }
         public Param(TypeRef type, String name, boolean structural, boolean mutable, boolean consuming) {
             this(type, name, structural, mutable, consuming, null);
@@ -561,10 +569,13 @@ public final class Ast {
         }
         /** The same parameter with another type. */
         public Param withType(TypeRef other) {
-            return new Param(other, name, structural, mutable, consuming, receives);
+            return new Param(other, name, structural, mutable, consuming, receives, defaultValue);
         }
         public Param withReceives(Receives marker) {
-            return new Param(type, name, structural, mutable, consuming, marker);
+            return new Param(type, name, structural, mutable, consuming, marker, defaultValue);
+        }
+        public Param withDefault(Expr value) {
+            return new Param(type, name, structural, mutable, consuming, receives, value);
         }
     }
 
@@ -3130,8 +3141,20 @@ public final class Ast {
         }
     }
 
+    /** What a trap does with an operand whose static type holds an Option. */
+    public enum TrapOption {
+        /** As the parser leaves it: the checker looks at the type of the operand. */
+        BY_TYPE,
+        /** {@code trap!?}: the Option stays. */
+        KEEP,
+        /** Set by the checker: one Option layer goes away, and None is an Err. */
+        REMOVE
+    }
+
     /** Caller-side capture of ordinary failure as a Result. */
-    public record TrapExpr(Expr expression) implements Expr { }
+    public record TrapExpr(Expr expression, TrapOption option) implements Expr {
+        public TrapExpr(Expr expression) { this(expression, TrapOption.BY_TYPE); }
+    }
 
     public record ChannelOpExpr(
             ChannelOperation operation,
