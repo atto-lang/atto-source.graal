@@ -307,7 +307,8 @@ accept, one when it has run, and one per output delivered, and each save waits f
 Saves that wait at the same moment share one transaction, up to 64 of them, so many keys
 at once are much faster than one key. If one of them is refused, the others are still saved.
 If the transaction itself fails, as with a full disk, all of them fail and none is saved.
-A shard saves one thing at a time, so more shards can share more.
+A save holds its thread and its shard, so no more of them share than there are
+threads and shards.
 
 Payloads are dropped once a message is consumed or an output is acknowledged.
 Their IDs stay for 7 days after the message was accepted, because they are what
