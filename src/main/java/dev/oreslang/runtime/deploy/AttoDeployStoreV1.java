@@ -30,6 +30,7 @@ import java.util.regex.Pattern;
  * writes them (AttoDeployStoreV1.h):
  *
  * <p>{@code COHORT.record} says which image the cohort was promoted to.
+ * {@code COHORT+SHA256.record} names one that is being tried and may have saved state.
  * {@code SHA256.image} is a copy of each image that is staged, current or
  * recorded. {@code +image} and {@code +record} are being written, and a crash
  * may leave them; no cohort has a name with a plus sign. {@code +lock} is
@@ -214,6 +215,20 @@ final class AttoDeployStoreV1 implements AutoCloseable {
             }
         }
         for (String name : unused) if (!recorded.contains(name)) Files.deleteIfExists(image(name));
+    }
+
+    /** The name to read and write the record of a version that is being tried. */
+    static String triedName(String cohort, String sha256) { return cohort + "+" + sha256; }
+
+    /** The images that the cohort was trying, by their records. */
+    synchronized List<String> tried(String cohort) throws IOException {
+        return names(RECORD).stream().filter(name -> name.startsWith(cohort + "+")).map(name -> name.substring(cohort.length() + 1))
+                .filter(AttoDeployStoreV1::digest).sorted().toList();
+    }
+
+    /** Removes a record. It is gone for good before its image may go. */
+    synchronized void forget(String name) throws IOException {
+        if (Files.deleteIfExists(directory.resolve(name + RECORD))) flush();
     }
 
     private List<String> names(String extension) throws IOException {
