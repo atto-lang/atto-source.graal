@@ -2340,7 +2340,7 @@ public final class StaticNominalAotCompiler {
                 if (actorDemand != null && name.name().equals(dev.oreslang.parser.Parser.ORIGIN_CLIENT)) {
                     if (!member.member().equals("configure_pool") || callable.function != rootEntry)
                         throw unsupported("the root configures origin pools only");
-                    return copy(result(VOID, ERROR), "Outcome.settled(host.configurePool("
+                    return copy(StaticNominalAotCompiler.result(VOID, ERROR), "Outcome.settled(host.configurePool("
                             + join(exactArguments(call, depth, TEXT, INT, INT, INT, INT, INT)) + "))");
                 }
                 if (actorDemand != null && name.name().equals("stdio") && member.member().equals("log")
