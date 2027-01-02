@@ -1902,6 +1902,21 @@ public final class OwnershipChecker {
         return isBuiltin(type, "Option") || isBuiltin(type, "Result");
     }
 
+    /**
+     * An Option or Result whose value a plain {@code match} only reads. One that holds
+     * something that has to be awaited, joined or closed is still taken by its name.
+     */
+    private boolean lendsToArms(Ast.TypeRef type) {
+        return isSum(type) && !hasToEnd(type);
+    }
+
+    private static boolean hasToEnd(Ast.TypeRef type) {
+        return HAS_TO_END.contains(type.name()) || type.arguments().stream().anyMatch(OwnershipChecker::hasToEnd);
+    }
+
+    private static final Set<String> HAS_TO_END = Set.of("Future", "TaskFuture", "Generator", "Iterator",
+            "AsyncIterator", "MutexGuard", "$Thread", "$ThreadHandle");
+
     private boolean isLentSum(Ast.Expr subject, Map<String, Ast.TypeRef> lent) {
         return subject instanceof Ast.NameExpr name && isSum(lent.get(name.name()));
     }
@@ -3764,7 +3779,8 @@ public final class OwnershipChecker {
                 && !("self".equals(state.debugName) && (isActorConfinedBorrow(state)
                         || isSnapshotDispatcherSelf(state) || isReadOnlySuspendingSelf(state)) && state.immutableBorrows == 0 && !state.mutableBorrowed)
                 && !(state.lentFunction && state.immutableBorrows == 0 && !state.mutableBorrowed)
-                && !(state.lentAcrossWaits && lambdaBodyDepth == 0 && !state.mutableBorrowed
+                && !((state.lentAcrossWaits && lambdaBodyDepth == 0 || state.waitsInLambda == lambdaBodyDepth)
+                        && !state.mutableBorrowed
                         && state.immutableBorrows == state.waitingBorrows)
                 && (state.kind == ValueKind.IMM_BORROW || state.kind == ValueKind.MUT_BORROW
                     || state.immutableBorrows > state.waitingBorrows || state.mutableBorrowed
@@ -4356,8 +4372,30 @@ public final class OwnershipChecker {
             return node instanceof Record record && parts(record).stream().anyMatch(this::namesPart);
         }
 
+        /** The try value that is the whole value of a statement, so that nothing is evaluated before it. */
+        private static Ast.TryExpr wholeTryValue(Ast.Stmt stmt) {
+            Ast.Expr value = switch (stmt) {
+                case Ast.BindingStmt bound -> bound.initializer();
+                case Ast.ReturnStmt returned -> returned.value();
+                case Ast.ExprStmt only when only.expression() instanceof Ast.AssignExpr assignment -> assignment.value();
+                case Ast.ExprStmt only -> only.expression();
+                default -> null;
+            };
+            return (arrowOperand(value) instanceof Ast.Expr source ? source : value) instanceof Ast.TryExpr tried
+                    ? tried : null;
+        }
+
         private boolean before(Ast.Stmt stmt, boolean after, Exits exits) {
             if (usedWhileRunning(stmt)) return true;
+            if (wholeTryValue(stmt) instanceof Ast.TryExpr tried) {
+                boolean next = after;
+                if (stmt instanceof Ast.ExprStmt only && only.expression() instanceof Ast.AssignExpr assignment) {
+                    boolean replaced = setsReplace && assignment.target() instanceof Ast.NameExpr target
+                            && target.name().equals(name);
+                    next = !replaced && (after || names(assignment.target()));
+                }
+                return before(tried.attempt(), next, exits);
+            }
             return switch (stmt) {
                 case Ast.BreakStmt ignored -> after;
                 case Ast.ContinueStmt ignored -> after;
@@ -5104,8 +5142,8 @@ public final class OwnershipChecker {
             ValueInfo value = checkExpr(trapped.expression(), scope, true);
             if (isBorrowValue(value) || containsBorrowType(value.type) || containsMutexGuardType(value.type))
                 throw error(E_LIFETIME, "trap cannot package a borrow or MutexGuard without proven scoped lifetime");
-            Ast.TypeRef option = new Ast.TypeRef("Option", List.of(value.type), false);
-            return new ValueInfo(option, kindOfType(option), null);
+            Ast.TypeRef result = trappedType(trapped, value.type);
+            return new ValueInfo(result, kindOfType(result), null);
         }
         if (expr instanceof Ast.UnaryExpr unary) {
             if (unary.operator().equals("&") || unary.operator().equals("&mut")) {
@@ -11017,7 +11055,7 @@ public final class OwnershipChecker {
     /** The owner that a match on a name or a field reads from, or null if the match owns its subject. */
     private VarState matchedOwner(Ast.Expr subject, Ast.TypeRef type, Scope scope) {
         if (subject instanceof Ast.NameExpr name) return scope.lookup(name.name());
-        return isEnum(type) && (subject instanceof Ast.MemberExpr || subject instanceof Ast.IndexExpr)
+        return (isEnum(type) || lendsToArms(type)) && (subject instanceof Ast.MemberExpr || subject instanceof Ast.IndexExpr)
                 && freeVariant(subject, scope) == null
                 && projectionBase(subject) instanceof Ast.NameExpr base ? scope.lookup(base.name()) : null;
     }
@@ -11106,22 +11144,30 @@ public final class OwnershipChecker {
     private boolean openArm(Ast.Pattern pattern, Ast.Expr subject, Ast.TypeRef type, VarState source, Scope arm) {
         Ast.TypeRef matched = type != null && type.isBorrow() ? type.borrowedTarget() : type;
         boolean lends = source != null && !isCopyType(matched) && (isEnum(type) || source.lentField
-                || isSum(matched) && ownershipRoot(source).kind == ValueKind.IMM_BORROW);
+                || isSum(matched) && ownershipRoot(source).kind == ValueKind.IMM_BORROW || lendsToArms(matched));
         definePatternAliases(pattern, lends ? matched : type, source, arm);
         if (!lends) {
             keepInPlace(subject, arm.parent, arm);
             return false;
         }
         VarState owner = source.lentField ? source.borrowSource : ownershipRoot(source);
+        // The function can wait in an arm that reads its own local: the local waits with it,
+        // and nothing can change or take it before the arm ends.
+        boolean ownLocal = !source.lentField && owner.kind == ValueKind.MOVE_ONLY
+                && owner.keptBy == null && owner.origin != Origin.CAPTURE;
         boolean reads = false;
         for (VarState field : arm.locals.values()) {
             if (field.aliasSource == null) continue;
+            // This checker does not know every type, and a value of an unknown type may be
+            // a copy, such as the text that a host function returns. So it can be taken.
+            if (!isEnum(type) && (field.type == null || field.type.name().equals("$infer$")) && owner.kind != ValueKind.IMM_BORROW) continue;
             reads = true;
             field.lentField = true;
             field.aliasSource = null;
             field.borrowSource = owner;
             field.type = loanType(field.type, false);
             field.kind = ValueKind.IMM_BORROW;
+            field.waitsInLambda = ownLocal ? lambdaBodyDepth : source.waitsInLambda;
         }
         // A scalar or an ActorRef was copied out, so the arm no longer needs the value.
         if (reads) lentPlaces.add(new LentPlace(ownershipRoot(source), placePath(subject), null, null));
@@ -11309,6 +11355,20 @@ public final class OwnershipChecker {
         NominalEnumRegistry.Case made = nominalEnums.caseOrNull(type.name());
         return !type.isBorrow()
                 && (made == null ? type.name() : made.owner()).equals(enumName);
+    }
+
+    /** `trap!` gives a Result. One layer of Option goes away if the type checker said so. */
+    private static Ast.TypeRef trappedType(Ast.TrapExpr trapped, Ast.TypeRef inner) {
+        Ast.TypeRef value = inner, error = Ast.TypeRef.simple("Error");
+        if (inner.name().equals("Result") && inner.arguments().size() == 2) {
+            value = inner.arguments().get(0);
+            // Any other error type is joined with Error, and this checker needs no name for that.
+            error = Set.of("Error", "Any", "Object").contains(inner.arguments().get(1).name())
+                    ? inner.arguments().get(1) : Ast.TypeRef.inferred();
+        }
+        if (trapped.option() == Ast.TrapOption.REMOVE && value.name().equals("Option") && value.arguments().size() == 1)
+            value = value.arguments().getFirst();
+        return new Ast.TypeRef("Result", List.of(value, error), false);
     }
 
     private static boolean isTryWriteResult(Ast.TypeRef type) {
@@ -11955,10 +12015,7 @@ public final class OwnershipChecker {
             return syntacticType(intrinsic.arguments().getFirst(), scope);
         }
         if (expr instanceof Ast.TrapExpr trapped) {
-            // Preserve the Option wrapper during generic call inference, even
-            // when the operand is a local or literal rather than a CallExpr.
-            return new Ast.TypeRef("Option", List.of(
-                    syntacticType(trapped.expression(), scope)), false);
+            return trappedType(trapped, syntacticType(trapped.expression(), scope));
         }
         if (expr instanceof Ast.UnaryExpr unary) {
             Ast.TypeRef operand = syntacticType(unary.operand(), scope);
@@ -14551,6 +14608,8 @@ public final class OwnershipChecker {
         private boolean lentFunction;
         /** A plain parameter of a suspending callable; its loan may cross a wait. */
         private boolean lentAcrossWaits;
+        /** An arm reads it out of a local, and may wait at this lambda depth; -1 if it may not. */
+        private int waitsInLambda = -1;
         /** How many of {@code immutableBorrows} are such loans, for calls that are being made. */
         private int waitingBorrows;
         /** Narrowing/pattern alias: ownership operations are forwarded to this root place. */
