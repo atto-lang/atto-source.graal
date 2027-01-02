@@ -81,9 +81,10 @@ final class SharedFileProgramsTest {
             List<String> command = new ArrayList<>(image != null ? List.of(Path.of(image).toAbsolutePath().toString()) : List.of(
                     Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                     "--enable-native-access=ALL-UNNAMED", "-Dpolyglot.engine.WarnInterpreterOnly=false",
-                    "-Djava.library.path=" + Path.of("target", "native").toAbsolutePath(),
                     "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                     "dev.oreslang.launcher.OresMain"));
+            // Both look for the thread library here, and a native executable takes -D options too.
+            command.add(1, "-Djava.library.path=" + Path.of("target", "native").toAbsolutePath());
             if (!flags.isEmpty()) command.addAll(List.of(flags.split(" ")));
             command.add(program.toString());
             Process process = new ProcessBuilder(command).directory(folder.toFile())
