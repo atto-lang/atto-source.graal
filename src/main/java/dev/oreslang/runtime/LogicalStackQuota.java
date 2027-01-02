@@ -190,6 +190,7 @@ public final class LogicalStackQuota {
         private final int maxFrames;
         private final int syncBase;
         private final HeapTurn previous;
+        private int inlineDepth;
         private boolean tailPending;
 
         private HeapTurn(int depth, int maxFrames, int syncBase, HeapTurn previous) {
@@ -230,7 +231,7 @@ public final class LogicalStackQuota {
         Carrier carrier = CARRIER.get();
         HeapTurn turn = HEAP_TURN.get();
         int synchronous = Math.max(carrier.depth - (turn == null ? 0 : turn.syncBase), 1);
-        int base = turn == null ? 0 : turn.depth;
+        int base = turn == null ? 0 : turn.depth + turn.inlineDepth;
         boolean tail;
         if (turn != null) {
             tail = turn.tailPending;
@@ -254,11 +255,33 @@ public final class LogicalStackQuota {
      * {@link #exitHeapTurn} in a {@code finally} on the same thread.
      */
     public static HeapTurn enterHeapTurn(int depth, int maxFrames) {
+        return enterHeapTurn(depth, maxFrames, 0);
+    }
+
+    /** Restore the live inline calls of this task when its carrier changes. */
+    public static HeapTurn enterHeapTurn(int depth, int maxFrames, int inlineDepth) {
+        if (inlineDepth < 0 || (inlineDepth > 0 && (long) depth + inlineDepth > maxFrames))
+            throw new IllegalArgumentException("invalid inline call depth");
         if (depth < 0 || maxFrames < 1) throw new IllegalArgumentException("heap frame depth must be non-negative and the quota positive");
         HeapTurn previous = HEAP_TURN.get();
         HeapTurn turn = new HeapTurn(depth, maxFrames, CARRIER.get().depth, previous);
+        turn.inlineDepth = inlineDepth;
         HEAP_TURN.set(turn);
         return turn;
+    }
+
+    // A child call inherits all live callers. Publish the depth only after
+    // physical admission succeeds, and keep it on failure to settle a charge.
+    static void changeInlineDepth(int before, int after, Runnable commit) {
+        HeapTurn turn = HEAP_TURN.get();
+        if (turn == null || before != turn.inlineDepth || after < 0
+                || (after != before + 1 && after != before - 1))
+            throw new IllegalStateException("invalid inline call transition");
+        if (after > turn.maxFrames - turn.depth)
+            throw new LogicalStackOverflowException("actor-inline-call",
+                    turn.depth + before, turn.maxFrames, false);
+        commit.run();
+        turn.inlineDepth = after;
     }
 
     public static void exitHeapTurn(HeapTurn turn) {
