@@ -372,7 +372,8 @@ public final class StaticNominalAotCompiler {
 
         /** Compiles a method of the actor and gives the Java call of it. */
         String call(Ast.MethodDecl method, String... arguments) {
-            StringJoiner all = new StringJoiner(", ").add("state");
+            StringJoiner all = new StringJoiner(", ");
+            if (!method.isStatic()) all.add("state");
             for (String argument : arguments) all.add(argument);
             Callable callable = new Callable(module, actor, null, method, null);
             if (method.suspends()) return compiler.frameCode(compiler.lowerWaiting(callable), all.toString());
@@ -2201,6 +2202,9 @@ public final class StaticNominalAotCompiler {
                 if (value instanceof Boolean b) return copy(BOOL, b.toString());
             }
             if (expr instanceof Ast.RuntimeCallExpr op && op.arguments().size() == 1) {
+                // A compiled program has no list of permitted names yet, so it may not read one.
+                if (op.operation().equals(FileConstants.ENVIRONMENT))
+                    throw unsupported("a constant that reads the environment");
                 // `set a <- b`. What the arrow does with b follows from its type.
                 if (op.operation().equals("$binding_transfer"))
                     return expression(op.arguments().getFirst(), false, depth + 1, expected);
@@ -2459,6 +2463,16 @@ public final class StaticNominalAotCompiler {
                     if (!scalar(value.type)) throw unsupported("only int, bool and String can be printed");
                     return copy(VOID, "host.println(String.valueOf(" + value.code + "))");
                 }
+                if (name.name().equals("Integer") && !declares("Integer")) {
+                    List<Value> both = exactArguments(call, depth, INT, INT);
+                    String left = both.get(0).code, right = both.get(1).code;
+                    return copy(INT, switch (member.member()) {
+                        case "div_trunc" -> ARITHMETIC + "divTrunc(" + left + ", " + right + ")";
+                        case "rem", "mod" -> ARITHMETIC + member.member() + "(" + left + ", " + right + ")";
+                        case "bit_xor" -> "(" + left + " ^ " + right + ")";
+                        default -> throw unsupported("Integer." + member.member());
+                    });
+                }
                 ClassId klass = classByName(callable.module, name.name(), false);
                 if (klass != null) return invoke(method(klass, member.member(), call.arguments().size(), true), null, call.arguments(), tail, depth);
             }
@@ -2638,10 +2652,15 @@ public final class StaticNominalAotCompiler {
             Map<String, String> copies = new LinkedHashMap<>();
             int id = nextLocal++;
             var lowered = HttpScalarGuardAotCompiler.lower(callable.owner.ast, op, name -> {
-                Local local = locals.get(name);
-                if (local == null || !scalar(local.type)) return null;
-                String copy = copies.computeIfAbsent(local.code, code -> "c" + id + "_" + copies.size());
-                return new HttpScalarGuardAotCompiler.Scalar(local.type == TEXT ? "String" : local.type == INT ? "int" : "bool", copy);
+                String mail = SealedScalarState.mailName(name);
+                Local local = locals.get(mail == null ? name : mail);
+                if (local == null || mail != null && local.type.kind != Kind.MAIL) return null;
+                Type type = mail == null ? local.type : local.type.element;
+                if (!scalar(type)) return null;
+                String from = mail == null ? local.code
+                        : expression(new Ast.MemberExpr(new Ast.NameExpr(mail), "value"), false, 0).code;
+                String copy = copies.computeIfAbsent(from, code -> "c" + id + "_" + copies.size());
+                return new HttpScalarGuardAotCompiler.Scalar(type == TEXT ? "String" : type == INT ? "int" : "bool", copy);
             });
             Type type = switch (lowered.type()) {
                 case "String" -> TEXT;

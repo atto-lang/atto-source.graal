@@ -65,7 +65,8 @@ begins.
   that only the new code can read, and they are counted.
 - **Going back on request:** while nothing has changed, the kept state is installed. No way
   back has to be declared. Later, `ActorUpgrade.orKeptState(n)` takes the kept state if the
-  present one cannot be carried back and at most `n` changes are lost.
+  present one cannot be carried back and at most `n` changes are lost. `toKeptState(n)` takes
+  it in any case, unless more than `n` changes would be lost.
 - **Another upgrade during a trial:** the actor still keeps its oldest state.
 - **A third version that waits while the new code fails for good:** it comes before the old
   code. The actor starts again on it, with its last committed state, and the trial goes on.
@@ -287,6 +288,10 @@ atto-deploy release --service shop --from old/shop.atto --source shop.atto --com
   file do not count.
 - `inspect` shows the same digests: `main_code`, and `stable_code` and `candidate_code` for
   each type.
+- `inspect` also shows `runtime_code`, a SHA-256 of the class files of the Atto runtime that
+  the process has. No image changes that. `atto-deploy changed --runtime "$(atto-java
+  print-runtime-code-v1)"` says whether the processes have the runtime of this compiler. It
+  does not cover the JVM, and a native image has no such line.
 - An `ActorRef<T>` says which messages it takes, not which actor it is. So a send counts for
   every type that takes those messages, and `release` can be stricter than needed.
 
@@ -297,6 +302,9 @@ atto-deploy release --service shop --from old/shop.atto --source shop.atto --com
   The next version is tried with other ones.
 - **State and messages:** an actor keeps its state, its references and its queued
   messages. It switches once the messages it has begun are finished.
+- **Other state fields:** a new field starts from its literal. `upgrade from` and
+  `downgrade to` blocks say how to rename, retype or compute fields of type `int`, `bool`
+  and `String`. If a block fails, the actor keeps its version and its state.
 - **Old work that takes too long:** after `--actor-drain-ms=30000` the actor stays on its
   version and is tried again. With `--actor-drain-policy=cancel`, or
   `stage --drain-policy cancel` for one deploy, the old work is cancelled instead.
@@ -308,7 +316,13 @@ atto-deploy release --service shop --from old/shop.atto --source shop.atto --com
   version again only when the traffic changes, and counts as `candidate_unhealthy` until
   then. `--actor-trial-receives=100` and `--actor-trial-ms=60000` say when a version has
   proven itself. With both 0 there is no trial, and such an actor ends.
-- **Actors that started on the new version:** they have no earlier code to go back to.
+- **Back to the state from before the upgrade:** `atto-deploy rollback --lose-changes N` gives
+  every actor exactly that state, also if the version declares no way back. If one of them has
+  changed its state more than `N` times since, or is switching at that moment, nothing
+  changes. It also works after a plain `rollback`, until the old version has proven itself.
+  Ordinary actors of compiled programs only; saved actors and HTTP workers refuse it.
+- **Actors that started on the new version:** they have no earlier code to go back to, unless
+  the operator moves them. Then they keep their present state.
 - **Refused by `stage`:** an actor with other start values, a state that cannot be carried
   over, and a version that uses an actor which the program does not have or has with other
   messages or start values.
@@ -346,6 +360,11 @@ endpoint.keepPromoted(Path.of("/var/lib/shop/deploy"), BUILD_COMMIT, 10_000, log
 - **What is kept:** `stage` copies the image, and `promote` (or a canary that
   succeeds) records its SHA-256. Versions that were only staged are not kept, and
   neither is the state of actors. The files are the same as on LLVM and .NET.
+- **One receipt is kept:** that of the `promote` or `canary-start` behind the
+  recorded version. After a restart `receipt` still answers for its ID, with
+  `before_restart 1`, and the same `promote` sent again runs nothing. All other
+  old IDs are `OUTCOME_UNKNOWN`. A runtime built before this existed reports such
+  a record as damaged and runs the version that it was built with.
 - **Good starts:** each start with a stored version is counted before its code is
   loaded. Ten seconds later, or when the program returns 0, the count goes back to
   zero. After three starts without that, the program uses the version it was built
@@ -360,6 +379,8 @@ endpoint.keepPromoted(Path.of("/var/lib/shop/deploy"), BUILD_COMMIT, 10_000, log
   of one service need one directory each.
 - **Saved actors** (`AttoDurableDeployTargetV1`) take part too. What they saved
   survives anyway, see [DURABLE_KEYED_ACTORS_V1](runtime/DURABLE_KEYED_ACTORS_V1.md).
+  So for them `stage` also records the version that is being tried, as
+  `COHORT+SHA256.record`, until it has left or its promotion is recorded.
 
 The path has not been run in a Native Image.
 
@@ -414,9 +435,10 @@ incarnations using the committed image and the normal actor initializer.
 
 ## Follow-up scope
 
-- **Schema changes of directly compiled actors** beyond a new field. These
-  actors do not run `upgrade from` and `downgrade to` blocks yet. Other compiled
-  actors do, see [ACTOR_STATE_MIGRATION_BLOCKS_V1](ACTOR_STATE_MIGRATION_BLOCKS_V1.md).
+- **Schema changes of directly compiled HTTP workers** beyond a new field. They
+  do not run `upgrade from` and `downgrade to` blocks yet, and the compiler refuses
+  such an actor. Ordinary actors of compiled programs do, and so do other compiled
+  actors, see [ACTOR_STATE_MIGRATION_BLOCKS_V1](ACTOR_STATE_MIGRATION_BLOCKS_V1.md).
 - **Canary rollouts of actors under a Director.** `AttoActorCohortV1` has
   traffic shares and operation receipts, but only for the actors it started
   itself. A Director source slot has one committed version per incarnation.

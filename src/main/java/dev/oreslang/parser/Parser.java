@@ -236,6 +236,42 @@ public final class Parser {
     private record ForwardType(Token.Type kind, String name, Ast.Visibility visibility,
                                List<String> generics) { }
     // Identity-bound parser provenance, not a spelling-based name allowlist.
+    private final List<Ast.ConstDecl> constants = new ArrayList<>();
+    /** Names of `export pub const name;`, which may stand before the constant. */
+    private final java.util.Map<String, Token> exportedConstants = new java.util.LinkedHashMap<>();
+    /** The module whose members are read now; null is the file. */
+    private String constantHome;
+
+    private void publishExportedConstants() {
+        exportedConstants.forEach((name, at) -> {
+            for (int i = 0; i < constants.size(); i++) {
+                Ast.ConstDecl each = constants.get(i);
+                if (each.module() != null || !each.name().equals(name)) continue;
+                if (each.fileOnly()) throw error(at, "E_EXPORT: const " + name + " is internal");
+                constants.set(i, new Ast.ConstDecl(null, name, each.type(), each.value(), Ast.Visibility.PUBLIC, false));
+                return;
+            }
+            throw error(at, "E_EXPORT: this file declares no const " + name);
+        });
+    }
+
+    /** {@code const int limit = 5;} after {@code define}; also with `as`, `limit: int` or no type. */
+    private void parseConstant(List<Ast.Annotation> annotations, Modifiers modifiers) {
+        consume(CONST, "expected const");
+        validateOnlyVisibilityModifiers(modifiers, "constants");
+        rejectDiscardedDeclarationAnnotations(annotations, "constants");
+        if (check(MUT)) throw error(peek(), "E_GLOBAL_MUTABLE: a top-level constant cannot be `mut`");
+        Ast.TypeRef type = null;
+        if (!(check(IDENT) && (checkNext(COLON) || checkNext(EQUAL) || checkNext(AS)))) type = parseTypeRef();
+        String name = consume(IDENT, "expected a name for the constant").lexeme();
+        if (type == null && match(COLON)) type = parseTypeRef();
+        if (!match(AS)) consume(EQUAL, "expected '=' or 'as' and a value for the constant");
+        Ast.Expr value = parseExpression();
+        consume(SEMICOLON, "expected ';' after the constant");
+        constants.add(new Ast.ConstDecl(constantHome, name, type, value, modifiers.visibility,
+                modifiers.visibilitySeen && modifiers.visibility == Ast.Visibility.PRIVATE));
+    }
+
     private final java.util.Set<Ast.Decl> explicitlyPrivate =
             java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private <T extends Ast.Decl> T recordVisibility(T declaration, Modifiers modifiers) {
@@ -521,8 +557,11 @@ public final class Parser {
     private final java.util.Set<String> importedNames = new java.util.HashSet<>();
 
     /** Out-of-line `mtd (self: Owner)` methods by owner class, in source order. */
-    private final java.util.LinkedHashMap<String, List<Ast.MethodDecl>> outOfLineMethods =
+    private final java.util.LinkedHashMap<String, List<OutsideMethod>> outOfLineMethods =
             new java.util.LinkedHashMap<>();
+    /** The same for the module that is being read, or null outside a module. */
+    private List<OutsideMethod> moduleOutsideMethods;
+    private int moduleStart;
     private final java.util.LinkedHashMap<String, Token> outOfLineHeads = new java.util.LinkedHashMap<>();
     private final java.util.Set<String> attachedOutOfLineOwners = new java.util.HashSet<>();
 
@@ -564,11 +603,67 @@ public final class Parser {
             "receive", "on_start", "tear_down", "handle_state", "handle_state_ro", "handle_state_w",
             "state_ro", "state_w", "on_panic", "on_throw", "on_throws", "on_raise", "on_recover");
 
+    /**
+     * A method written outside its class or actor. {@code typeParameters} are those of the
+     * receiver, such as {@code T} in {@code mtd (Box<T> self)}, or null when they are not checked.
+     */
+    private record OutsideMethod(String owner, List<String> typeParameters, Ast.MethodDecl method, Token head) { }
+
+    /** Adds the methods to those of the class. */
+    private static void attach(List<OutsideMethod> outOfLine, Ast.ClassDecl klass, List<Ast.MethodDecl> methods) {
+        for (OutsideMethod outside : outOfLine) {
+            Ast.MethodDecl attached = outside.method();
+            if (outside.typeParameters() != null && !outside.typeParameters().equals(klass.genericParameters())) {
+                throw new IllegalArgumentException("E_GENERIC: the receiver of '" + attached.name()
+                        + "' must repeat the type parameters of class " + klass.name());
+            }
+            if (klass.actorKind() != Ast.ActorKind.NONE && RESERVED_ACTOR_METHODS.contains(attached.name())) {
+                throw new IllegalArgumentException("actor method '" + attached.name()
+                        + "' is reserved and must be declared inside actor " + klass.name());
+            }
+            boolean duplicate = methods.stream().anyMatch(own ->
+                    own.name().equals(attached.name())
+                            && own.parameters().size() == attached.parameters().size());
+            if (duplicate) {
+                throw new IllegalArgumentException("out-of-line method '" + attached.name()
+                        + "' duplicates a method already declared in class " + klass.name());
+            }
+            methods.add(attached);
+        }
+    }
+
+    /** Adds the methods that a module writes outside its classes. */
+    private Ast.ModuleDecl withOutsideMethods(Ast.ModuleDecl module, List<OutsideMethod> outside) {
+        List<Ast.Decl> declarations = new ArrayList<>(module.declarations());
+        for (OutsideMethod each : outside) {
+            int at = 0;
+            while (at < declarations.size() && !(declarations.get(at) instanceof Ast.ClassDecl klass
+                    && klass.name().equals(each.owner()))) at++;
+            if (at == declarations.size()) {
+                throw error(each.head(), "out-of-line method receiver '" + each.owner()
+                        + "' does not name a class declared in module " + module.name());
+            }
+            Ast.ClassDecl klass = (Ast.ClassDecl) declarations.get(at);
+            List<Ast.MethodDecl> methods = new ArrayList<>(klass.methods());
+            attach(List.of(each), klass, methods);
+            declarations.set(at, withMethods(klass, methods));
+        }
+        return new Ast.ModuleDecl(module.name(), module.annotations(), module.contracts(), declarations, module.visibility());
+    }
+
+    private static Ast.ClassDecl withMethods(Ast.ClassDecl klass, List<Ast.MethodDecl> methods) {
+        return new Ast.ClassDecl(klass.name(), klass.visibility(), klass.isAbstract(),
+                klass.actorKind(), klass.genericParameters(), klass.parents(), klass.interfaces(),
+                klass.fields(), klass.constructor(), methods, klass.actorConcurrency(),
+                klass.sealedStateFields(), klass.annotations(), klass.actorMessageContract(),
+                klass.migrations());
+    }
+
     private Ast.ModuleDecl applyTraitDefaults(Ast.ModuleDecl module) {
         List<Ast.Decl> declarations = new ArrayList<>(module.declarations().size());
         boolean changed = false;
         for (Ast.Decl declaration : module.declarations()) {
-            List<Ast.MethodDecl> outOfLine = declaration instanceof Ast.ClassDecl owner
+            List<OutsideMethod> outOfLine = declaration instanceof Ast.ClassDecl owner
                     ? outOfLineMethods.getOrDefault(owner.name(), List.of()) : List.of();
             if (!(declaration instanceof Ast.ClassDecl klass)
                     || (klass.interfaces().isEmpty() && outOfLine.isEmpty())) {
@@ -576,20 +671,7 @@ public final class Parser {
                 continue;
             }
             List<Ast.MethodDecl> methods = new ArrayList<>(klass.methods());
-            for (Ast.MethodDecl attached : outOfLine) {
-                if (klass.actorKind() != Ast.ActorKind.NONE && RESERVED_ACTOR_METHODS.contains(attached.name())) {
-                    throw new IllegalArgumentException("actor method '" + attached.name()
-                            + "' is reserved and must be declared inside actor " + klass.name());
-                }
-                boolean duplicate = methods.stream().anyMatch(own ->
-                        own.name().equals(attached.name())
-                                && own.parameters().size() == attached.parameters().size());
-                if (duplicate) {
-                    throw new IllegalArgumentException("out-of-line method '" + attached.name()
-                            + "' duplicates a method already declared in class " + klass.name());
-                }
-                methods.add(attached);
-            }
+            attach(outOfLine, klass, methods);
             if (!outOfLine.isEmpty()) attachedOutOfLineOwners.add(klass.name());
             java.util.Map<String, String> inheritedFrom = new java.util.HashMap<>();
             for (Ast.TypeRef implemented : klass.interfaces()) {
@@ -613,14 +695,10 @@ public final class Parser {
                 continue;
             }
             changed = true;
-            declarations.add(new Ast.ClassDecl(klass.name(), klass.visibility(), klass.isAbstract(),
-                    klass.actorKind(), klass.genericParameters(), klass.parents(), klass.interfaces(),
-                    klass.fields(), klass.constructor(), methods, klass.actorConcurrency(),
-                    klass.sealedStateFields(), klass.annotations(), klass.actorMessageContract(),
-                    klass.migrations()));
+            declarations.add(withMethods(klass, methods));
         }
         return changed
-                ? new Ast.ModuleDecl(module.name(), module.annotations(), module.contracts(), declarations)
+                ? new Ast.ModuleDecl(module.name(), module.annotations(), module.contracts(), declarations, module.visibility())
                 : module;
     }
 
@@ -1207,7 +1285,8 @@ public final class Parser {
                     if (check(LPAREN)) throw error(peek(), "E_IMPL: the impl block already names the receiver type");
                     // As in the class itself, the body decides whether the method writes the object.
                     Ast.MethodDecl method = parseMethod(List.of(), member);
-                    outOfLineMethods.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(method);
+                    outOfLineMethods.computeIfAbsent(owner, ignored -> new ArrayList<>())
+                            .add(new OutsideMethod(owner, null, method, null));
                     outOfLineHeads.putIfAbsent(owner, head);
                 } while (!match(END));
                 continue;
@@ -1478,6 +1557,10 @@ public final class Parser {
                     pendingEnumMethods.clear();
                     continue;
                 }
+                if (check(CONST)) {
+                    parseConstant(annotations, modifiers);
+                    continue;
+                }
                 rejectUnimplementedInvertedAggregate();
                 throw error(previous(), "expected module, class, enum, interface, trait, type, fnc, or routine after 'define'");
             }
@@ -1511,44 +1594,10 @@ public final class Parser {
                 rootDeclarations.add(parseExtension(annotations, modifiers));
                 continue;
             }
-            if (isContextualIdentifier("mtd") && checkNext(LPAREN) && current + 2 < tokens.size()
-                    && (tokens.get(current + 2).type() == SELF
-                        || (tokens.get(current + 2).type() == MUT && current + 3 < tokens.size()
-                            && tokens.get(current + 3).type() == SELF)
-                        || typeFirstReceiverAhead())) {
-                // Out-of-line receiver method: `mtd (self: Owner) name(...) ...`
-                // or `mtd (Owner self) name(...) ...` attaches an ordinary
-                // instance method to the nominal class or actor Owner. With `mut` it may
-                // write the object, without it may not, and `mtd (Owner)` leaves that to
-                // the body, as a method without a written receiver does.
-                Token head = advance(); // contextual mtd
-                consume(LPAREN, "expected '(' before out-of-line method receiver");
-                String owner;
-                boolean writable = match(MUT);
-                boolean readonly = !writable;
-                if (check(IDENT)) {
-                    owner = consumeTypeDeclarationName("expected receiver class name");
-                    if (!writable && check(RPAREN)) readonly = false;
-                    else consume(SELF, "out-of-line method receiver must be named 'self'");
-                } else {
-                    if (!match(SELF)) {
-                        throw error(peek(), "out-of-line method receiver must be named 'self'");
-                    }
-                    consume(COLON, "expected ':' after receiver name");
-                    owner = consumeTypeDeclarationName("expected receiver class name");
-                }
-                consume(RPAREN, "expected ')' after out-of-line method receiver");
-                Ast.MethodDecl method = parseMethod(annotations, modifiers);
-                if (readonly && method.annotations().stream().noneMatch(a -> a.name().equals("$ReadonlySelf"))) {
-                    List<Ast.Annotation> promised = new ArrayList<>(method.annotations());
-                    promised.add(new Ast.Annotation("$ReadonlySelf", List.of()));
-                    method = new Ast.MethodDecl(method.name(), method.visibility(), method.isStatic(), method.isAbstract(),
-                            method.async(), method.suspends(), method.structural(), method.explicitReceiverType(),
-                            method.genericParameters(), method.parameters(), method.returnType(), promised,
-                            method.body(), method.effects(), method.critical());
-                }
-                outOfLineMethods.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(method);
-                outOfLineHeads.putIfAbsent(owner, head);
+            if (outsideMethodAhead(1, tokens.size(), true)) {
+                OutsideMethod outside = parseOutsideMethod(annotations, modifiers);
+                outOfLineMethods.computeIfAbsent(outside.owner(), ignored -> new ArrayList<>()).add(outside);
+                outOfLineHeads.putIfAbsent(outside.owner(), outside.head());
                 continue;
             }
             Ast.Decl declaration = parseDeclarationAfterModifiers(annotations, modifiers);
@@ -1572,11 +1621,13 @@ public final class Parser {
                 throw error(t, "compile-time Pattern name cannot escape or be shadowed");
         }
         validateExports(exports, rootDeclarations);
+        publishExportedConstants();
         if (!rootDeclarations.isEmpty()) {
             modules.add(new Ast.ModuleDecl(ROOT_MODULE, rootMarkers, List.of(), rootDeclarations));
         }
-        if (modules.isEmpty() && imports.stream().anyMatch(dev.oreslang.imports.ImportRules::isReexport)) {
-            // A facade file may do nothing but publish other files' declarations.
+        if (modules.isEmpty() && (!constants.isEmpty()
+                || imports.stream().anyMatch(dev.oreslang.imports.ImportRules::isReexport))) {
+            // A file may hold only constants, or only publish other files' declarations.
             modules.add(new Ast.ModuleDecl(ROOT_MODULE, List.of(), List.of(), List.of()));
         }
         if (modules.isEmpty()) throw error(peek(), "a source file must define at least one module or top-level declaration");
@@ -1606,7 +1657,8 @@ public final class Parser {
         if (joinsFunctions) imports.add(libraryNamespace("callable", CALLABLE_LIBRARY, "atto.alloc/callable"));
         if (originClientAlias != null && !usesHttpLibrary()) imports.removeIf(imported -> originClientAlias.equals(imported.namespace()));
         return StaticProxySynthesis.expand(
-                FunctionalLocalStreamLowering.lower(LocalStdinFlowLowering.lower(new Ast.Program(namespace, imports, modules, exports))), staticProxyTargets, staticProxyInterceptors);
+                FunctionalLocalStreamLowering.lower(LocalStdinFlowLowering.lower(new Ast.Program(namespace, imports, modules, exports,
+                        constants))), staticProxyTargets, staticProxyInterceptors);
     }
 
     /** Whether the alias names anything of std.http besides the host operations. */
@@ -1639,12 +1691,18 @@ public final class Parser {
         else if (match(INTERFACE)) kind = Ast.ExportKind.INTERFACE;
         else if (match(TRAIT)) kind = Ast.ExportKind.TRAIT;
         else if (match(TYPE)) kind = Ast.ExportKind.TYPE;
+        else if (match(CONST)) kind = Ast.ExportKind.CONST;
         String name = consume(IDENT, "expected a declaration name after export").lexeme();
         if (check(AS) || check(COMMA) || check(FROM)) {
             parseReexport(name, scope, kind, at, imports);
             return;
         }
         consume(SEMICOLON, "export declaration requires ';'");
+        if (kind == Ast.ExportKind.CONST) {
+            if (scope != Ast.ExportScope.PUBLIC) throw error(at, "this compiler cannot export a const with pub[pkg] yet");
+            exportedConstants.put(name, at);
+            return;
+        }
         exports.add(new Ast.ExportDecl(name, scope, kind));
     }
 
@@ -1653,8 +1711,8 @@ public final class Parser {
                                List<Ast.ImportDecl> imports) {
         if (kind == null) throw error(at, "a re-export names its kind: export pub fnc " + name + " from ...");
         if (scope != Ast.ExportScope.PUBLIC) throw error(at, "this compiler cannot re-export with pub[pkg] yet");
-        if (kind != Ast.ExportKind.FNC && kind != Ast.ExportKind.CLASS) {
-            throw error(at, "this compiler re-exports only fnc and class declarations");
+        if (kind != Ast.ExportKind.FNC && kind != Ast.ExportKind.CLASS && kind != Ast.ExportKind.CONST) {
+            throw error(at, "this compiler re-exports only fnc, class and const declarations");
         }
         java.util.LinkedHashMap<String, String> published = new java.util.LinkedHashMap<>();
         while (true) {
@@ -1671,7 +1729,11 @@ public final class Parser {
         String path = consume(STRING, "expected a quoted file path in re-export").lexeme();
         if (!isFileSource(path)) throw error(previous(), "a re-export names a file of the same package");
         consume(SEMICOLON, "re-export requires ';'");
-        Ast.ImportKind imported = kind == Ast.ExportKind.FNC ? Ast.ImportKind.FUNCTION : Ast.ImportKind.CLASS;
+        Ast.ImportKind imported = switch (kind) {
+            case FNC -> Ast.ImportKind.FUNCTION;
+            case CONST -> Ast.ImportKind.CONST;
+            default -> Ast.ImportKind.CLASS;
+        };
         published.forEach((as, source) -> {
             var reexport = new Ast.ImportDecl(imported, List.of(source), false,
                     dev.oreslang.imports.ImportRules.REEXPORT_PREFIX + as, path);
@@ -1845,7 +1907,7 @@ public final class Parser {
      * {@code extension} remains an ordinary selected name after another kind.
      */
     private boolean extensionImportAhead() {
-        if (typeAt(current) == LPAREN) return true;
+        if (typeAt(current) == LPAREN || constKindAt(current)) return true;
         for (int at = current; ; at++) {
             Token.Type type = typeAt(at);
             if (type == FROM || type == STRING || type == SEMICOLON || type == EOF) return false;
@@ -1857,6 +1919,12 @@ public final class Parser {
         Token.Type next = typeAt(at + 1);
         return typeAt(at) == IDENT && tokens.get(at).lexeme().equals("extension")
                 && (next == IDENT || next == LPAREN || next == LBRACKET);
+    }
+
+    /** {@code const} or, for several names, {@code consts}. */
+    private boolean constKindAt(int at) {
+        return typeAt(at) == CONST
+                || typeAt(at) == IDENT && tokens.get(at).lexeme().equals("consts") && typeAt(at + 1) == IDENT;
     }
 
     /** The kind that starts a clause at the cursor, which moves past it; null when a name follows instead. */
@@ -1871,6 +1939,7 @@ public final class Parser {
         if (match(TYPE)) return Ast.ImportKind.TYPE;
         if (match(TYPES)) return Ast.ImportKind.TYPES;
         if (match(MODULE)) return Ast.ImportKind.MODULE;
+        if (constKindAt(current) && advance() != null) return Ast.ImportKind.CONST;
         return null;
     }
 
@@ -1907,12 +1976,12 @@ public final class Parser {
         if (grouped) consume(RPAREN, "expected ')' after grouped imports");
         Token from = consume(FROM, "expected 'from' in import");
         String library = matchLibraryName();
-        if (library == null && !check(STRING)) throw error(from, "E_UNSUPPORTED: this compiler imports extensions and grouped names from files only");
+        if (library == null && !check(STRING)) throw error(from, "E_UNSUPPORTED: this compiler imports extensions, constants and grouped names from files only");
         String path = library == null ? advance().lexeme() : libraryPath(library);
         if (path.isBlank()) throw error(previous(), "import path cannot be empty");
         if (path.startsWith(dev.oreslang.imports.ImportRules.JAVA_PREFIX)
                 || path.startsWith(dev.oreslang.imports.ImportRules.PACKAGE_PREFIX)) {
-            throw error(previous(), "E_UNSUPPORTED: this compiler imports extensions and grouped names from files only");
+            throw error(previous(), "E_UNSUPPORTED: this compiler imports extensions, constants and grouped names from files only");
         }
         consume(SEMICOLON, "expected ';' after import");
         List<Ast.ImportDecl> result = new ArrayList<>();
@@ -1935,7 +2004,7 @@ public final class Parser {
     }
 
     private boolean importClauseAt(int at) {
-        return extensionKindAt(at) || switch (typeAt(at)) {
+        return extensionKindAt(at) || constKindAt(at) || switch (typeAt(at)) {
             case FNC, CLASS, ACTOR, INTERFACE, CONTRACT, TRAIT, STRUCT, TYPE, TYPES, MODULE, NAMESPACE -> true;
             default -> false;
         };
@@ -2291,6 +2360,7 @@ public final class Parser {
      */
     private Ast.ModuleDecl parseModule(List<Ast.Annotation> annotations, Ast.Visibility visibility) {
         int start = current;
+        int earlier = constants.size();
         List<Token> written = new ArrayList<>(tokens);
         Ast.ModuleDecl module = parseModuleOnce(annotations, visibility);
         java.util.Map<String, String> names = new java.util.HashMap<>();
@@ -2305,6 +2375,7 @@ public final class Parser {
         tokens.addAll(written);
         nameModuleEnums(tokens.subList(start, end), names);
         current = start;
+        constants.subList(earlier, constants.size()).clear();
         moduleEnums = names;
         try {
             return parseModuleOnce(annotations, visibility);
@@ -2355,9 +2426,13 @@ public final class Parser {
         List<ForwardType> enclosing = moduleForwards;
         List<ForwardType> forwards = new ArrayList<>();
         moduleForwards = forwards;
+        List<OutsideMethod> outside = new ArrayList<>();
+        moduleOutsideMethods = outside;
+        moduleStart = current;
         // Resolve forward references against the completed module before
         // requesting any file-root Pair, Entry or Error prelude declarations.
         var outerProducts = usedPreludeProducts;
+        constantHome = name;
         usedPreludeProducts = new java.util.LinkedHashSet<>();
         try {
             while (!check(closing) && !check(EOF)) {
@@ -2372,8 +2447,10 @@ public final class Parser {
         } finally {
             usedPreludeProducts = outerProducts;
             moduleForwards = enclosing;
+            moduleOutsideMethods = null;
+            constantHome = null;
         }
-        return new Ast.ModuleDecl(name, annotations, contracts, declarations, visibility);
+        return withOutsideMethods(new Ast.ModuleDecl(name, annotations, contracts, declarations, visibility), outside);
     }
 
     private void rejectUnsupportedAcceleratorSyntax() {
@@ -2476,6 +2553,10 @@ public final class Parser {
             return parseDefinedInterface(modifiers.visibility, INTERFACE);
         }
 
+        if (moduleOutsideMethods != null && outsideMethodAhead(moduleStart, moduleEnd(), false)) {
+            moduleOutsideMethods.add(parseOutsideMethod(annotations, modifiers));
+            return null;
+        }
         if (isContextualIdentifier("extension") && checkNextLexeme("mtd")) {
             throw error(peek(), "E_UNSUPPORTED: this compiler supports extensions at file level only, not in a module");
         }
@@ -2571,6 +2652,10 @@ public final class Parser {
             // scope or changes the callable's public symbol identity.
             if (check(FNC) || check(ROUTINE) || looksLikeReturnFirstCallableHead(true) || looksLikeReceiverlessReturnFirstMethodHead()) {
                 return parseDeclarationAfterModifiers(annotations, modifiers);
+            }
+            if (check(CONST)) {
+                parseConstant(annotations, modifiers);
+                return null;
             }
             rejectUnimplementedInvertedAggregate();
             throw error(previous(), "expected class, interface, trait, type, fnc, or routine after 'define'");
@@ -3113,21 +3198,35 @@ public final class Parser {
         return false;
     }
 
+    /** True before {@code mtd (self: Owner)} and before a receiver that {@link #typeFirstReceiverAhead} accepts. */
+    private boolean outsideMethodAhead(int from, int to, boolean actors) {
+        if (!isContextualIdentifier("mtd") || !checkNext(LPAREN) || current + 3 >= tokens.size()) return false;
+        int at = current + 2;
+        return tokens.get(at).type() == SELF || tokens.get(at).type() == MUT && tokens.get(at + 1).type() == SELF
+                || typeFirstReceiverAhead(from, to, actors);
+    }
+
     /**
-     * `mtd (Owner self)`, `mtd (mut Owner self)` or `mtd (Owner)` whose Owner this file
-     * defines. With an Owner from another file the method stays on the cross-file binding path.
+     * `mtd (Owner self)`, `mtd (mut Owner self)` or `mtd (Owner)` whose Owner is defined
+     * between the two tokens. With an Owner from another file the method stays on the
+     * cross-file binding path, and so does a method of an actor in a module.
      */
-    private boolean typeFirstReceiverAhead() {
+    private boolean typeFirstReceiverAhead(int from, int to, boolean actors) {
         int at = current + 2;
         boolean writable = tokens.get(at).type() == MUT;
         if (writable) at++;
         if (at + 2 >= tokens.size() || tokens.get(at).type() != IDENT) return false;
+        String owner = tokens.get(at).lexeme();
+        if (tokens.get(at + 1).type() == LT) {
+            do at += 2; while (at + 1 < tokens.size() && tokens.get(at).type() == IDENT && tokens.get(at + 1).type() == COMMA);
+            if (at + 3 >= tokens.size() || tokens.get(at).type() != IDENT || tokens.get(at + 1).type() != GT) return false;
+            at++;
+        }
         boolean named = tokens.get(at + 1).type() == SELF && tokens.get(at + 2).type() == RPAREN;
         if (!named && (writable || tokens.get(at + 1).type() != RPAREN)) return false;
-        String owner = tokens.get(at).lexeme();
-        for (int i = 1; i + 1 < tokens.size(); i++) {
+        for (int i = Math.max(from, 1); i + 1 < to; i++) {
             Token.Type kind = tokens.get(i).type();
-            if ((kind != CLASS && kind != ACTOR) || !tokens.get(i + 1).lexeme().equals(owner)) continue;
+            if ((kind != CLASS && (kind != ACTOR || !actors)) || !tokens.get(i + 1).lexeme().equals(owner)) continue;
             if (tokens.get(i - 1).lexeme().equals("on")) continue; // define state on actor Owner
             int end = i + 2;
             while (end < tokens.size() && tokens.get(end).type() != SEMICOLON
@@ -3137,6 +3236,53 @@ public final class Parser {
                         && tokens.get(end + 1).type() == IDENT && tokens.get(end + 2).type() == SEMICOLON)) return true;
         }
         return false;
+    }
+
+    /** The first token after the module that is being read, or an earlier one that starts another module. */
+    private int moduleEnd() {
+        int at = current;
+        while (at < tokens.size() && tokens.get(at).type() != MODULE) at++;
+        return at;
+    }
+
+    /**
+     * {@code mtd (self: Owner) name(...)} or {@code mtd (Owner self) name(...)}: an ordinary
+     * instance method of the class or actor Owner. With {@code mut} it may write the object,
+     * without it may not, and {@code mtd (Owner)} leaves that to the body, as a method without
+     * a written receiver does. A receiver of a generic class repeats its type parameters.
+     */
+    private OutsideMethod parseOutsideMethod(List<Ast.Annotation> annotations, Modifiers modifiers) {
+        Token head = advance(); // contextual mtd
+        consume(LPAREN, "expected '(' before out-of-line method receiver");
+        boolean writable = match(MUT);
+        boolean readonly = !writable;
+        boolean typeFirst = check(IDENT);
+        if (!typeFirst) {
+            if (!match(SELF)) throw error(peek(), "out-of-line method receiver must be named 'self'");
+            consume(COLON, "expected ':' after receiver name");
+        }
+        String owner = consumeTypeDeclarationName("expected receiver class name");
+        List<String> typeParameters = new ArrayList<>();
+        if (match(LT)) {
+            do typeParameters.add(consumeTypeDeclarationName("expected a type parameter of the receiver class"));
+            while (match(COMMA));
+            consume(GT, "expected '>' after the type parameters of the receiver class");
+        }
+        if (typeFirst) {
+            if (!writable && check(RPAREN)) readonly = false;
+            else consume(SELF, "out-of-line method receiver must be named 'self'");
+        }
+        consume(RPAREN, "expected ')' after out-of-line method receiver");
+        Ast.MethodDecl method = parseMethod(annotations, modifiers);
+        if (readonly && method.annotations().stream().noneMatch(a -> a.name().equals("$ReadonlySelf"))) {
+            List<Ast.Annotation> promised = new ArrayList<>(method.annotations());
+            promised.add(new Ast.Annotation("$ReadonlySelf", List.of()));
+            method = new Ast.MethodDecl(method.name(), method.visibility(), method.isStatic(), method.isAbstract(),
+                    method.async(), method.suspends(), method.structural(), method.explicitReceiverType(),
+                    method.genericParameters(), method.parameters(), method.returnType(), promised,
+                    method.body(), method.effects(), method.critical());
+        }
+        return new OutsideMethod(owner, typeParameters, method, head);
     }
 
     private boolean isExternalActorMethodHead() {
@@ -12907,6 +13053,9 @@ public final class Parser {
             if (first == null && (check(RETURN) || check(CARET) || check(DO) || check(FI)
                     || check(ELSE) || check(ELSEIF))) {
                 throw error(peek(), "E_VALUE_ARM: expected implicit final expression");
+            }
+            if (first == null && explicitLocalUpdateHere()) {
+                throw error(peek(), "E_IF_EFFECT: a value branch cannot change a variable with 'set'");
             }
             Ast.Expr value = first == null ? parseExpression() : first;
             first = null;
