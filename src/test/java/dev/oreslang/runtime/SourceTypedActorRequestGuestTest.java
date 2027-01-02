@@ -47,6 +47,30 @@ final class SourceTypedActorRequestGuestTest {
             }
             """;
 
+    @Test @Timeout(20)
+    void namedDeadlineIsCheckedAndZeroSettlesWithoutAdmission() throws Exception {
+        String timed = SOURCE.replace("reader.request(new Ping(42))", "reader.ask(new Ping(42), timeout_ms: 5000)")
+                .replace("reader.request(new Probe(true))", "reader.ask(new Probe(true), timeout_ms: 0)")
+                .replace("!second.unwrap()", "!second.is_err()");
+        assertEquals(42, run(timed));
+        for (String invalid : new String[]{"timeout_ms: true", "5000", "timeout: 5000"})
+            assertThrows(IllegalArgumentException.class, () ->
+                    LinkedProgramRunner.validate(write(timed.replace("timeout_ms: 5000", invalid)), Map.of()));
+    }
+
+    @Test @Timeout(45)
+    void mailboxReportsAdmissionAndRejectsInvalidPolicies() throws Exception {
+        String guest = fixture("mailbox");
+        assertEquals(42, run(guest.replace("!accepted.is_ok()", "accepted.unwrap().sequence != 0")));
+        for (String invalid : new String[]{"capacity: 0", "capacity: 1, capacity: 2", "unknown: 2",
+                "capacity: 1, overflow: #reject"}) {
+            assertThrows(IllegalArgumentException.class, () ->
+                    LinkedProgramRunner.validate(write(guest.replace("capacity: 2", invalid)), Map.of()));
+        }
+        assertThrows(IllegalArgumentException.class, () ->
+                LinkedProgramRunner.validate(write(guest.replace("#reject", "#drop")), Map.of()));
+    }
+
     private Path write(String source) throws Exception {
         return Files.writeString(temporary.resolve("main.atto"), source);
     }
@@ -203,5 +227,30 @@ final class SourceTypedActorRequestGuestTest {
                 GRAPH.replace("val first = await first_pending;", "val first = await first_pending; val duplicate = await first_pending;"),
                 GRAPH.replace("val response = data.rows(request.ids.get(0));", "val stolen = take! request.ids; val response = data.rows(stolen.get(0));")
         }) assertThrows(IllegalArgumentException.class, () -> LinkedProgramRunner.validate(write(code), Map.of()), code);
+    }
+
+    private static String fixture(String name) throws Exception {
+        return Files.readString(Path.of("src/test/resources/actor-api-v1", name + ".atto"));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest(name = "askAndReplyUseCorrelatedOwnedRequests {0}")
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"typed-ask", "correlated", "stopped", "deadline", "mailbox"})
+    @Timeout(45)
+    void askAndReplyUseCorrelatedOwnedRequests(String name) throws Exception {
+        assertEquals(42, run(fixture(name)));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest(name = "refuseInvalidMail {0}")
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"reject-bare-handler", "reject-request-type", "reject-reply-type",
+            "reject-timeout-type", "reject-timeout-positional", "reject-mailbox-zero", "reject-mailbox-drop",
+            "reject-mailbox-duplicate", "reject-mailbox-type"})
+    void refuseInvalidMail(String name) throws Exception {
+        var file = write(fixture(name));
+        assertThrows(IllegalArgumentException.class, () -> LinkedProgramRunner.validate(file, Map.of()));
+    }
+
+    @Test @Timeout(45)
+    void aliasesPreserveUnionCorrelation() throws Exception {
+        assertEquals(42, run(SOURCE.replace(".request(", ".ask(").replace(".respond_with(", ".reply(")));
     }
 }
