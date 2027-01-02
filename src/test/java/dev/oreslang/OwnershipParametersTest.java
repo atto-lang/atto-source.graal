@@ -1,5 +1,6 @@
 package dev.oreslang;
 
+import dev.oreslang.ast.Ast;
 import dev.oreslang.parser.Parser;
 import dev.oreslang.types.TypeChecker;
 import dev.oreslang.runtime.ExecutionProfile;
@@ -30,6 +31,88 @@ final class OwnershipParametersTest {
     Path temp;
 
     private static final String PARCEL = "define class P as\n  pub let int v = 42;\nend\n";
+
+    // atto-platform-conformance call-site-ownership-v1, transfer_across_suspension
+    // and mut_lent_across_suspension share the very same callee.
+    private static final String PARKED = """
+            define class Item as
+              pub let int x;
+            end
+            susp fnc later(%s Item item): int { await process.sleep_async(5); return item.x; }
+            pub susp fnc main(): int {
+              let mut Item a = new Item(42);
+              val int n = await later(%s);
+              return %s;
+            }
+            """;
+
+    @Test void aSuspendedWritableParameterNeedsAnOwnedArgument() {
+        for (String mode : new String[]{"mut", "rebind mut"}) {
+            TypeChecker.check(Parser.parse(PARKED.formatted(mode, "take! a", "n")));
+            for (String loan : new String[]{"borrow! a", "a"}) {
+                var failure = assertThrows(IllegalArgumentException.class,
+                        () -> TypeChecker.check(Parser.parse(PARKED.formatted(mode, loan, "n"))));
+                assertTrue(failure.getMessage().contains("E_OWNERSHIP"), failure::getMessage);
+            }
+            var moved = assertThrows(IllegalArgumentException.class,
+                    () -> TypeChecker.check(Parser.parse(PARKED.formatted(mode, "take! a", "a.x"))));
+            assertTrue(moved.getMessage().contains("E_MOVED"), moved::getMessage);
+        }
+    }
+
+    @Test void aSynchronousCallerCannotStartASuspendedFunctionByTransferringAnOwner() {
+        String source = PARKED.formatted("mut", "take! a", "n")
+                .replace("pub susp fnc main(): int", "pub fnc main(): Future<int>")
+                .replace("val int n = await later(take! a);", "val n = later(take! a);");
+        var failure = assertThrows(IllegalArgumentException.class, () -> TypeChecker.check(Parser.parse(source)));
+        assertTrue(failure.getMessage().contains("requires an async or suspends caller"), failure::getMessage);
+    }
+
+    @Test void ownedWritableMethodArgumentsSurviveIndirectSuspension() {
+        String source = """
+                define class Item as
+                  pub let int x;
+                end
+                susp fnc pause(): int { await process.sleep_async(5); return 1; }
+                define class Worker as
+                  pub %s later(mut Item item): int { val int n = pause(); return n + item.x; }
+                end
+                pub susp fnc main(): int {
+                  val Worker worker = new Worker();
+                  let mut Item a = new Item(42);
+                  return %s.later(%s a);
+                }
+                """;
+        for (String method : new String[]{"susp mtd", "static async fnc"}) {
+            String receiver = method.startsWith("static") ? "Worker" : "worker";
+            TypeChecker.check(Parser.parse(source.formatted(method, receiver, "take!")));
+            var failure = assertThrows(IllegalArgumentException.class,
+                    () -> TypeChecker.check(Parser.parse(source.formatted(method, receiver, "borrow!"))));
+            assertTrue(failure.getMessage().contains("E_OWNERSHIP"), failure::getMessage);
+        }
+    }
+
+    @Test void aWrittenLoanRemainsALoanInAContinuation() {
+        var failure = assertThrows(IllegalArgumentException.class,
+                () -> TypeChecker.check(Parser.parse(PARKED.formatted("borrow", "borrow! a", "n"))));
+        assertTrue(failure.getMessage().contains("borrow"), failure::getMessage);
+    }
+
+    @Test void rebindDoesNotTurnAnExplicitBorrowIntoAnOwner() {
+        for (String access : new String[]{"borrow", "borrow mut"}) {
+            var program = Parser.parse(PARKED.formatted("rebind " + access, "take! a", "n"));
+            var later = program.modules().getFirst().declarations().stream()
+                    .filter(Ast.FunctionDecl.class::isInstance).map(Ast.FunctionDecl.class::cast)
+                    .filter(f -> f.name().equals("later")).findFirst().orElseThrow();
+            var item = later.parameters().getFirst();
+            assertEquals(Ast.Param.Receives.REBIND, item.receives());
+            assertTrue(item.type().isBorrow());
+            assertEquals(access.equals("borrow mut"), item.type().mutableBorrow());
+            assertThrows(IllegalArgumentException.class, () -> TypeChecker.check(program));
+        }
+    }
+
+
     private static final String KEEPER = """
             define class H as
               let P p;

@@ -2861,7 +2861,7 @@ public final class Parser {
             Ast.EffectSpec effects = parseCheckedEffects();
             List<Ast.Stmt> body = parseBlock();
             return recordVisibility(new Ast.FunctionDecl(name, kind, modifiers.visibility, modifiers.async, modifiers.suspends, modifiers.generator, structural.enabled(), modifiers.nonLexical, modifiers.trapped, actorKind,
-                    generics, settleMutParameters(params, body), returnType, annotations, body, specs, effects), modifiers);
+                    generics, settleMutParameters(params, body, modifiers.suspends), returnType, annotations, body, specs, effects), modifiers);
         }
 
         consume(LPAREN, "expected '(' after callable name or '=' for lambda-style declaration");
@@ -2956,7 +2956,7 @@ public final class Parser {
                 body = List.of(new Ast.ReturnStmt(new Ast.RuntimeCallExpr("borrow", List.of(field))));
             }
         }
-        return recordVisibility(new Ast.FunctionDecl(name, kind, modifiers.visibility, modifiers.async, modifiers.suspends, modifiers.generator, structural.enabled(), modifiers.nonLexical, modifiers.trapped, actorKind, generics, settleMutParameters(params, body),
+        return recordVisibility(new Ast.FunctionDecl(name, kind, modifiers.visibility, modifiers.async, modifiers.suspends, modifiers.generator, structural.enabled(), modifiers.nonLexical, modifiers.trapped, actorKind, generics, settleMutParameters(params, body, modifiers.suspends),
                 returnType, annotations, body, specs, effects, lifetimeContract), modifiers);
     }
 
@@ -3526,7 +3526,7 @@ public final class Parser {
             throw error(peek(), "constructors do not declare a return type");
         }
         List<Ast.Stmt> body = parseBlock();
-        return new Ast.ConstructorDecl(mods.visibility, settleMutParameters(params, body), annotations, body);
+        return new Ast.ConstructorDecl(mods.visibility, settleMutParameters(params, body, false), annotations, body);
     }
 
     private boolean defineFollowsAfterVisibilityModifiers() {
@@ -5555,7 +5555,8 @@ public final class Parser {
             body = List.of(new Ast.ReturnStmt(new Ast.RuntimeCallExpr("borrow", List.of(field))));
         }
         return new Ast.MethodDecl(name, mods.visibility, mods.isStatic, mods.isAbstract || implicitAbstract, mods.async, mods.suspends, structural.enabled(),
-                receiverType, generics, settleMutParameters(params, body), returnType, annotations, body, effects);
+                receiverType, generics, settleMutParameters(params, body, mods.suspends && !mods.isAbstract && !implicitAbstract),
+                returnType, annotations, body, effects);
     }
 
     private String parseMethodName() {
@@ -6810,14 +6811,16 @@ public final class Parser {
 
     /**
      * `mut T x` is an exclusive loan unless the body gives the value away with
-     * `return x` or `take! x`, or keeps an HTTP exchange through its response. Then
-     * the parameter owns it, and calls must give it up.
+     * `return x` or `take! x`, keeps an HTTP exchange through its response,
+     * or receives it in a continuation frame. The frame needs an owner even
+     * when suspension is indirect. Each caller must supply an owned value.
      */
-    private static List<Ast.Param> settleMutParameters(List<Ast.Param> params, List<Ast.Stmt> body) {
+    private static List<Ast.Param> settleMutParameters(List<Ast.Param> params, List<Ast.Stmt> body,
+                                                       boolean continuation) {
         if (params.stream().noneMatch(p -> p.receives() != null && p.type().isBorrow())) return params;
-        return params.stream().map(p -> p.receives() != null && p.type().isBorrow()
-                        && dev.oreslang.types.OwnershipChecker.givesAway(body, p)
-                ? new Ast.Param(p.type().borrowedTarget(), p.name(), false, false, false, p.receives()) : p).toList();
+        return params.stream().map(p -> p.receives() != null && p.receives().writes() && p.type().isBorrow()
+                        && (continuation || OwnershipChecker.givesAway(body, p))
+                ? p.withType(p.type().borrowedTarget()) : p).toList();
     }
 
     private List<Ast.Param> applyStructuralAnnotations(List<Ast.Param> params, List<Ast.Annotation> annotations) {
