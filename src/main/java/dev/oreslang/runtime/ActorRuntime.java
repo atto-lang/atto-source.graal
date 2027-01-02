@@ -14442,6 +14442,8 @@ public final class ActorRuntime implements AutoCloseable {
         private boolean programActor;
         /** Its state can undo a failed step, so that it can restart. Own turn only. */
         private boolean restartable;
+        /** What {@link #restartable} is once the start is over. */
+        private boolean mayRestart;
         /** A panic on its way out of this incarnation, before the restart or the end begins. */
         private Throwable unwindingPanic;
         /** What {@link #restartable} is once the start is over. */
