@@ -664,6 +664,10 @@ final class AttoDurableDeployGuestTest {
         }
         assertEquals("host", field(ask("inspect"), "stable"));
         assertEquals("none", field(ask("inspect"), "candidate"));
+        // What no saved actor keeps cannot come back. Nothing changes, and the operator learns why.
+        String epoch = field(ask("inspect"), "epoch"), refusal = operate(1, "rollback", "--lose-changes", "5");
+        assertTrue(refusal.contains("saved actors keep no state from before an upgrade"), refusal);
+        assertEquals(epoch, field(ask("inspect"), "epoch"));
     }
 
     @Test void onlyAnUnusedPathInAPrivateFolderIsTaken() throws Exception {

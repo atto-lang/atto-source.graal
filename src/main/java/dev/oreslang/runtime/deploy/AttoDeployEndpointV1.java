@@ -677,6 +677,9 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
             case "promote" -> { if (fields.length == 6) change = new AttoDeployTargetV1.Change.Promote(); }
             case "abort" -> { if (fields.length == 6) change = new AttoDeployTargetV1.Change.Abort(); }
             case "canary-continue" -> { if (fields.length == 6) change = new AttoDeployTargetV1.Change.ContinueCanary(); }
+            case "restore" -> {
+                if (fields.length == 7 && number(fields[6])) change = new AttoDeployTargetV1.Change.Restore(capped(fields[6]));
+            }
             case "canary-start" -> {
                 AttoDeployTargetV1.CanaryPolicy policy = fields.length == 8 ? policy(fields[6], fields[7]) : null;
                 if (policy != null) change = new AttoDeployTargetV1.Change.StartCanary(policy);
@@ -823,6 +826,7 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
                 + "\nepoch\t" + after.epoch() + "\ncandidate_bps\t" + after.candidateBps()
                 + "\nmembers\t" + (after.stableMembers() + after.candidateMembers()) + "\non_candidate\t" + after.candidateMembers()
                 + "\nmoved_to_candidate\t" + outcome.movedToCandidate() + "\nmoved_to_stable\t" + outcome.movedToStable() + "\n";
+        if (receipt.kind().equals("restore")) text += "restored\t" + outcome.restored() + "\ncarried\t" + outcome.carried() + "\n";
         if (outcome.reason() != null) text += "reason\t" + oneLine(outcome.reason()) + "\n";
         return text;
     }
@@ -851,6 +855,7 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
         put(text, "held_canary", 1);
         put(text, "rollout_key", 1);
         put(text, "drain_policy", 1);
+        put(text, "restore", 1);
         put(text, "images", entries.stream().mapToInt(entry -> entry.images.size()).sum());
         for (Entry entry : entries) {
             AttoDeployTargetV1.State state = entry.target.state();
