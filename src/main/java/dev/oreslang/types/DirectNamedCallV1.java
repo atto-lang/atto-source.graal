@@ -27,7 +27,7 @@ public final class DirectNamedCallV1 {
         if (depth > 32 || type == null || type.inferArguments() || type.isBorrow()) return false;
         if (type.isTupleType()) return type.arguments().size() <= 64
                 && type.arguments().stream().allMatch(t -> copyType(t, depth + 1));
-        return type.arguments().isEmpty() && (type.name().equals("int") || type.name().equals("bool"));
+        return type.arguments().isEmpty() && (type.name().equals("int") || type.name().equals("i32") || type.name().equals("bool"));
     }
     public static boolean supportsLexicalPunType(Ast.TypeRef type) {
         return copyType(type, 0);
