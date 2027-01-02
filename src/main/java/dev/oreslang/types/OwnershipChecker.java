@@ -7674,7 +7674,7 @@ public final class OwnershipChecker {
                 if (!lentPlaces.isEmpty() && target.owner().actorKind() == Ast.ActorKind.NONE
                         && mayWriteReceiver(target.owner(), method)) {
                     // An override of a reading method may still write.
-                    requirePlaceNotLent(member.receiver(), scope, "change");
+                    requirePlaceNotLent(receiverPlace(member.receiver(), scope), scope, "change");
                 }
                 boolean protectedReceiver = false;
                 if (member.receiver() instanceof Ast.NameExpr receiverName) {
@@ -9138,6 +9138,12 @@ public final class OwnershipChecker {
             throw error(E_MUTABILITY, (socket ? "reading from or writing to the socket '" : "appending to or truncating the file '")
                     + name.name() + "' changes it; declare the parameter `mut`");
         }
+    }
+
+    /** The receiver of a call that may change all of it, so no match may be reading its fields. */
+    private void requireChangeableReceiver(Ast.Expr receiver, Scope scope, String what) {
+        ensureMutableReceiver(receiver, scope, what);
+        if (!lentPlaces.isEmpty()) requirePlaceNotLent(receiverPlace(receiver, scope), scope, "change");
     }
 
     private static boolean givesBackReceiver(Ast.TypeRef result) {

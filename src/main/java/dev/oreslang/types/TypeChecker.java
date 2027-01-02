@@ -9952,7 +9952,7 @@ public final class TypeChecker {
             Ast.ClassDecl made = findClass(created.type().name());
             List<Ast.Expr> spreadOut = made == null ? null : spreadOut(created.arguments(), env, generics, self);
             if (spreadOut != null) {
-                Ast.NewExpr whole = new Ast.NewExpr(created.type(), spreadOut);
+                Ast.NewExpr whole = created.with(spreadOut);
                 extensionCalls.put(created, whole);
                 return typeOf(whole, env, generics, self);
             }
@@ -9960,7 +9960,7 @@ public final class TypeChecker {
                 List<Ast.Expr> complete = completeArguments(created.arguments(),
                         List.of(made.constructor().parameters()), "constructor for " + made.name(), env, generics, self);
                 if (complete != null) {
-                    Ast.NewExpr whole = new Ast.NewExpr(created.type(), complete);
+                    Ast.NewExpr whole = created.with(complete);
                     extensionCalls.put(created, whole);
                     return typeOf(whole, env, generics, self);
                 }
@@ -18545,6 +18545,8 @@ public final class TypeChecker {
 
     /** Marks a class whose arrays keep one column per field (atto-spec chapter 27). */
     public static final String INVERTED = "$Inverted";
+    /** Marks a struct that is checked and run as a class with only fields. */
+    public static final String STRUCT = "$Struct";
     /** Marks an actor whose state and messages the runtime stores (atto-spec chapter 22). */
     public static final String DURABLE = "$Durable";
     /** Marks a struct that is checked and run as a class with only fields. */
@@ -18557,6 +18559,35 @@ public final class TypeChecker {
 
     public static boolean isInverted(Ast.ClassDecl klass) {
         return !klass.annotations().isEmpty() && hasClassMarker(klass, INVERTED);
+    }
+
+    public static boolean isStruct(Ast.ClassDecl klass) {
+        return !klass.annotations().isEmpty() && hasClassMarker(klass, STRUCT);
+    }
+
+    /** `P{x: 1}` builds a struct and `new C(...)` a class. A literal gives every field once. */
+    private void checkStructConstruction(Ast.NewExpr created, Ast.ClassDecl klass) {
+        if (!isStruct(klass)) {
+            if (!created.struct()) return;
+            throw new IllegalArgumentException("E_STRUCT: " + klass.name() + " is a class; build it with new "
+                    + klass.name() + "(...)");
+        }
+        if (!created.struct()) {
+            throw new IllegalArgumentException("E_STRUCT: " + klass.name() + " is a struct; build it with "
+                    + klass.name() + "{field: value}");
+        }
+        Map<String, Ast.FieldDecl> missing = new LinkedHashMap<>();
+        for (Ast.FieldDecl field : klass.fields()) missing.put(field.name(), field);
+        for (Ast.Expr argument : created.arguments()) {
+            String name = ((Ast.NamedArgExpr) argument).name();
+            Ast.FieldDecl field = missing.remove(name);
+            if (field == null) throw new IllegalArgumentException("E_STRUCT: " + klass.name() + " has no field " + name);
+            requireClassMemberVisible(field.visibility(), klass, "field", name);
+        }
+        if (!missing.isEmpty()) {
+            throw new IllegalArgumentException("E_STRUCT: field " + missing.keySet().iterator().next() + " of "
+                    + klass.name() + " has no value");
+        }
     }
 
     public static boolean isDurable(Ast.ClassDecl klass) {
