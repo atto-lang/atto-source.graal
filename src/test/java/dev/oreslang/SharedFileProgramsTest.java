@@ -67,7 +67,7 @@ final class SharedFileProgramsTest {
                 }
             }
         }
-        assertEquals(13, tests.size());
+        assertEquals(15, tests.size());
         return tests.stream();
     }
 
@@ -79,6 +79,7 @@ final class SharedFileProgramsTest {
             List<String> command = new ArrayList<>(List.of(
                     Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                     "--enable-native-access=ALL-UNNAMED", "-Dpolyglot.engine.WarnInterpreterOnly=false",
+                    "-Djava.library.path=" + Path.of("target", "native").toAbsolutePath(),
                     "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                     "dev.oreslang.launcher.OresMain"));
             if (!flags.isEmpty()) command.addAll(List.of(flags.split(" ")));

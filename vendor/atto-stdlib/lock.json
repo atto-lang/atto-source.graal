@@ -882,9 +882,11 @@
     },
     {
       "source": "stdlib/std/fs.atto",
-      "output": "library/std/fs.atto",
+      "output": "stdlib/fs.atto",
       "source_sha256": "c774f82d433431f0f49a34749f4477ca4d428629292a0fc3bfef120c0010b5d7",
-      "output_sha256": "c774f82d433431f0f49a34749f4477ca4d428629292a0fc3bfef120c0010b5d7"
+      "extension": "vendor/atto-stdlib/extensions/std/fs.atto.inc",
+      "extension_sha256": "26ca9381e98e13e83662221daab22f34cad597320f63633b3b399d2d213d7edc",
+      "output_sha256": "3a457499f67afc6de25553f2a95abb8ee8aeb10cea5cbb8d5e4b0ae5df2944be"
     },
     {
       "source": "stdlib/std/fs_api_policy.atto",

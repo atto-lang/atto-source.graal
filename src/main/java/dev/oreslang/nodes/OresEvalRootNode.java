@@ -7783,7 +7783,7 @@ public final class OresEvalRootNode extends RootNode {
                         context.actors().commitCurrentActorStep();
                         Object chosen;
                         try {
-                            chosen = future.join();
+                            chosen = finished(future);
                         } catch (RuntimeException | Error failure) {
                             continuation.accept(task, null, failure);
                             return;
@@ -7857,7 +7857,7 @@ public final class OresEvalRootNode extends RootNode {
                                                 t,
                                                 new OptionValue(
                                                         true,
-                                                        future.join()),
+                                                        finished(future)),
                                                 null);
                                         return;
                                     }
@@ -8732,6 +8732,21 @@ public final class OresEvalRootNode extends RootNode {
             return future;
         }
 
+        /**
+         * The result of a Future that is done. Its failure is thrown as it is,
+         * like a suspended await receives it; join() alone would wrap it, and
+         * then trap and a typed catch do not recognise the error.
+         */
+        private static Object finished(OresFuture<?> future) {
+            try {
+                return future.join();
+            } catch (java.util.concurrent.CompletionException wrapped) {
+                if (wrapped.getCause() instanceof RuntimeException failure) throw failure;
+                if (wrapped.getCause() instanceof Error failure) throw failure;
+                throw wrapped;
+            }
+        }
+
         private void suspendOnAwaitable(
                 SourceTask task,
                 Object value,
@@ -8791,7 +8806,7 @@ public final class OresEvalRootNode extends RootNode {
             PendingSourceRequest request = task.pendingRequests.get(future);
             if (future.isDone()) {
                 try {
-                    Object result = future.join();
+                    Object result = finished(future);
                     continuation.accept(task,
                             request == null ? result : request.consume(task, result), null);
                 } catch (RuntimeException | Error failure) {
@@ -8966,7 +8981,7 @@ public final class OresEvalRootNode extends RootNode {
                                 try {
                                     continuation.accept(
                                             t,
-                                            future.join(),
+                                            finished(future),
                                             null);
                                 } catch (RuntimeException | Error failure) {
                                     continuation.accept(t, null, failure);
@@ -9079,7 +9094,7 @@ public final class OresEvalRootNode extends RootNode {
                                     if (future.isDone()) {
                                         context.actors().commitCurrentActorStep();
                                         try {
-                                            future.join();
+                                            finished(future);
                                             continuation.accept(
                                                     t2,
                                                     null,
@@ -10465,7 +10480,7 @@ public final class OresEvalRootNode extends RootNode {
                 if (future.isDone()) {
                     Object completed;
                     try {
-                        completed = future.join();
+                        completed = finished(future);
                     } catch (RuntimeException | Error completedFailure) {
                         task.dispatchImmediateSourceCallback(
                                 () -> continuation.accept(task, null, completedFailure));
@@ -19093,6 +19108,8 @@ public final class OresEvalRootNode extends RootNode {
 
             if (value instanceof OresObject object) {
                 Ast.ClassDecl targetClass = findClass(name);
+                if (targetClass == null && importedConstructibleClass(name) instanceof ClassFacade imported)
+                    targetClass = imported.klass();
                 if (targetClass != null) return object.owner.classIsA(object.klass, targetClass, classVisitSet());
                 Ast.InterfaceDecl targetInterface = findInterface(name);
                 if (targetInterface != null) {

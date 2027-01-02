@@ -28,8 +28,8 @@ pub susp fnc main(): int {
     try {
       task scope {
         for (let int i = 0; i < 9; set i <- i + 1) {
-          val id = round * 9 + i;
-          val each = text;
+          val int id = round * 9 + i;
+          val String each = text;
           val one = task<int> { return await churn(id, each); };
         }
         await process.sleep_async(round);
