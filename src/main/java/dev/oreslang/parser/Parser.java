@@ -4385,9 +4385,10 @@ public final class Parser {
                             wide = true;
                         }
                     } else {
-                        // init or on_start sets it. Only private fields can start without a value.
+                        // Keep serial slots in the sealed store when the handler declares
+                        // state effects. Their checked startup transfer precedes READY.
                         if (scalar && !prefix.durable()) {
-                            wide = true;
+                            wide |= !prefix.serial();
                             if (unsetState == null) unsetState = peek();
                         }
                         initializer = new Ast.LiteralExpr(null);
