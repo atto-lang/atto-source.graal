@@ -1559,6 +1559,13 @@ public final class OwnershipChecker {
 
     /** The parameters of suspending functions and methods, by identity. */
     private final Set<Ast.Param> waitingFormals = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+    /** The argument lists, by identity, of calls that are awaited where they are made. Only these lend across a wait. */
+    private final Set<List<Ast.Expr>> awaitedArguments = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+
+    private void noteAwaitedCall(Ast.AwaitExpr awaited) {
+        if (awaited.expression() instanceof Ast.CallExpr call) awaitedArguments.add(call.arguments());
+    }
+
     /** The class of the suspending method being looked at, or null. */
     private Ast.ClassDecl waitingClass;
     /** The read loans that such a callable holds while it waits. */
@@ -1897,6 +1904,8 @@ public final class OwnershipChecker {
         if (!inLambda && node instanceof Ast.CallExpr call) {
             if (!onlyReads(call.callee(), name, reads, false, forwards)) return false;
             Ast.FunctionDecl callee = directCallee(call);
+            boolean awaited = awaitedArguments.contains(call.arguments());
+            if (callee != null && callee.suspends() && !awaited) callee = null;
             List<Ast.Expr> arguments = callee == null ? null
                     : DirectNamedCallV1.parameterOrder(callee.parameters(), call.arguments());
             if (arguments == null) {
@@ -1904,7 +1913,7 @@ public final class OwnershipChecker {
                 arguments = DirectNamedCallV1.sourceArguments(call);
             }
             // self.method(name) in a suspending method, whose class is known.
-            Ast.MethodDecl own = callee == null && waitingClass != null && !DirectNamedCallV1.hasNamed(call.arguments())
+            Ast.MethodDecl own = callee == null && awaited && waitingClass != null && !DirectNamedCallV1.hasNamed(call.arguments())
                     && call.callee() instanceof Ast.MemberExpr method && isName(method.receiver(), "self")
                     ? findInstanceMethod(waitingClass, method.member(), arguments.size(), new LinkedHashSet<>()) : null;
             for (int i = 0; i < arguments.size(); i++) {
@@ -1917,6 +1926,7 @@ public final class OwnershipChecker {
             }
             return true;
         }
+        if (node instanceof Ast.AwaitExpr awaited) noteAwaitedCall(awaited);
         // for (x of values) copies each element out of an Array of Copy elements.
         if (!inLambda && reads == ARRAY_READS && node instanceof Ast.ForOfStmt loop
                 && !loop.asyncIteration() && isName(loop.iterable(), name)
@@ -6018,6 +6028,7 @@ public final class OwnershipChecker {
             return new ValueInfo(result, kindOfType(result), null);
         }
         if (expr instanceof Ast.AwaitExpr awaited) {
+            noteAwaitedCall(awaited);
             if (!awaited.coreAdapter() && awaited.expression() instanceof Ast.CallExpr done
                     && done.callee() instanceof Ast.MemberExpr member && member.member().equals("get_done")
                     && member.receiver() instanceof Ast.NameExpr handle && scope.lookup(handle.name()) != null
@@ -8647,6 +8658,7 @@ public final class OwnershipChecker {
     }
 
     private void checkArguments(List<Ast.Expr> arguments, List<Ast.Param> params, Scope scope, String callable, boolean suspends) {
+        boolean awaited = awaitedArguments.contains(arguments);
         if (DirectNamedCallV1.hasNamed(arguments)) {
             // Values are moved and lent in the order they are written, each under its own parameter.
             params = DirectNamedCallV1.sourceParameters(params,
@@ -8702,6 +8714,10 @@ public final class OwnershipChecker {
 
                 if (parameterIndex >= params.size()) return; // TypeChecker reports arity.
                 Ast.Param param = effectiveParam(params.get(parameterIndex));
+                if (suspends && !awaited && isImplicitBorrowParam(param)) {
+                    // The call may run later, and keeps its arguments until then.
+                    param = param.withType(param.type().borrowedTarget());
+                }
                 boolean structuralRead = param.structural() && !param.type().isBorrow();
                 VarState loanOwner = structuralRead ? readonlyInvocationRoot(argument, scope)
                         : isImplicitProjectedLoan(argument, param, scope)
