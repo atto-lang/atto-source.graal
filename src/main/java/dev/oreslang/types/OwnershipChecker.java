@@ -124,9 +124,6 @@ public final class OwnershipChecker {
 
     /** Null when the caller cannot settle anything, so each such call is refused here. */
     private CrossFileLoans crossFile;
-    /** By identity: a local parameter that looks the same must not lend its inferred loan. */
-    private final Set<Ast.Param> foreignParams =
-            java.util.Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<String> ambiguousFunctions = new HashSet<>();
     private final Set<String> ambiguousClasses = new HashSet<>();
     /** Only bindings admitted as new short aliases by the type checker. */
@@ -1262,28 +1259,18 @@ public final class OwnershipChecker {
 
     /** Declared parameter (by identity) to its effective implicit-borrow parameter. */
     private Map<Ast.Param, Ast.Param> implicitBorrowParams;
-    /** Every candidate declaration, by identity (owned formals map to themselves). */
-    private Map<Ast.Param, Ast.Param> implicitBorrowDeclared;
-    /**
-     * Value-keyed fallback for re-created but equal Params (e.g. resolved call
-     * signatures). Two unrelated callables may declare equal Params with
-     * different decisions; such values are ambiguous and fall back to the
-     * declared (owned) formal, which is the strict choice at a call site.
-     */
-    private Map<Ast.Param, Ast.Param> implicitBorrowByValue;
-    private Set<Ast.Param> implicitBorrowAmbiguous;
     private Set<Ast.Param> implicitBorrowEffective;
     /** Effective loans of methods that some subclass overrides with an owned formal. */
     private Set<Ast.Param> implicitBorrowOwnedByOverride;
 
+    /**
+     * What a call does with the parameter: its loan, or the parameter itself. Only the
+     * declaration counts. Another function may have a parameter that looks the same and
+     * borrows, while this one keeps its argument.
+     */
     private Ast.Param effectiveParam(Ast.Param param) {
         if (implicitBorrowParams == null) computeImplicitBorrowParams();
-        Ast.Param byIdentity = implicitBorrowParams.get(param);
-        if (byIdentity != null) return byIdentity;
-        if (foreignParams.contains(param)) return param;
-        if (implicitBorrowDeclared.containsKey(param)) return param;
-        if (implicitBorrowAmbiguous.contains(param)) return param;
-        return implicitBorrowByValue.getOrDefault(param, param);
+        return implicitBorrowParams.getOrDefault(param, param);
     }
 
     private boolean isImplicitBorrowParam(Ast.Param effective) {
@@ -1293,7 +1280,6 @@ public final class OwnershipChecker {
 
     private void computeImplicitBorrowParams() {
         implicitBorrowParams = new IdentityHashMap<>();
-        implicitBorrowDeclared = new IdentityHashMap<>();
         readForwards.clear();
         waitingFormals.clear();
         Map<Ast.Param, Ast.ClassDecl> waitingClasses = new IdentityHashMap<>();
@@ -1331,7 +1317,6 @@ public final class OwnershipChecker {
             }
         }
         for (Map.Entry<Ast.Param, List<Ast.Stmt>> candidate : candidates) {
-            implicitBorrowDeclared.put(candidate.getKey(), candidate.getKey());
             lendingFunctions = functionFormals.getOrDefault(candidate.getKey(), Set.of());
             waitingClass = waitingClasses.get(candidate.getKey());
             implicitBorrow(candidate.getKey(), candidate.getValue());
@@ -1362,16 +1347,9 @@ public final class OwnershipChecker {
             }
         }
         restrictOverriddenBorrows();
-        implicitBorrowByValue = new HashMap<>();
-        implicitBorrowAmbiguous = new HashSet<>();
         implicitBorrowEffective = new HashSet<>(implicitBorrowParams.values());
         lentAcrossWaits.clear();
         implicitBorrowParams.forEach((declared, loan) -> { if (waitingFormals.contains(declared)) lentAcrossWaits.add(loan); });
-        for (Ast.Param declared : implicitBorrowDeclared.keySet()) {
-            Ast.Param decision = implicitBorrowParams.getOrDefault(declared, declared);
-            Ast.Param prior = implicitBorrowByValue.putIfAbsent(declared, decision);
-            if (prior != null && !prior.equals(decision)) implicitBorrowAmbiguous.add(declared);
-        }
     }
 
     /**
@@ -6839,9 +6817,6 @@ public final class OwnershipChecker {
             Ast.FunctionDecl linked = linkedImportedFunctions.get(qualified.member());
             if (linked != null && linked.parameters().size() == call.arguments().size()
                     && call.arguments().stream().noneMatch(Ast.SpreadExpr.class::isInstance)) {
-                // The other unit's own check proves that a borrowed parameter
-                // does not outlive the call, so the declared loans are enough.
-                foreignParams.addAll(linked.parameters());
                 // Its body may still park the caller, which the signature does
                 // not say, so a live loan or guard needs a proof from its own file.
                 String violation = suspensionLoanViolation(scope, "call imports::" + qualified.member());
