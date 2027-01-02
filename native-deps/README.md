@@ -1,4 +1,32 @@
-# Linux native session guest
+# Linux native sessions on Graal
+
+## Truffle interpreter
+
+The regular host compiles archive/ArchiveRoot.java against truffle-api
+and the three SDK dependencies plus polyglot. The independent Truffle
+path accepts a trusted digest and the exact plan from the shared LLVM
+checker, then the nine runtime arguments below. The compiler host must
+keep this plan immutable. Guest code never supplies command arguments.
+Run the class atto.archive.ArchiveRoot in a fresh private directory.
+The conformance harness builds and invokes the class directly.
+
+The root validates the full sequence before spawning a worker. It creates
+one Truffle node per operation, retains scalar results in invocation-local
+slots and owns one statement generation at a time. No handle leaves the
+session. Recoverable call failures close child before parent. A broken
+stream is discarded. Cleanup never retries a consumed close. A 15-second
+budget covers input and the worker exchange. Results are published only
+after a clean EOF and successful worker exit. A timeout cannot roll back
+an already committed append. The manager and helper must be trusted.
+Never expose this entry in a tenant.
+
+Set ATTO_SESSION_GRAAL to this checkout and ATTO_TRUFFLE_CP to the pinned
+absolute classpath from atto-platform-conformance/native-buffer-v1.
+Run native-session-v1/check.mjs as described there with the shared checker.
+The reported mode is JVM interpreter only. No optimizing JIT, Native Image
+or whole-compiler coverage is implied.
+
+## Inherited Java adapter (separate compatibility check)
 
 This opt-in Java backend emits a Java class from a checked archive session
 plan. The trusted host sets ATTO_SESSION_CHECKER to the absolute executable
