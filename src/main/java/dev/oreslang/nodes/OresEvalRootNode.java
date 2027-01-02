@@ -3992,14 +3992,21 @@ public final class OresEvalRootNode extends RootNode {
             private boolean typedActorParameters;
 
             // Direct suspends calls share this Task's continuation and identity.
-            // Keep the conservative limit outside an authenticated actor frame.
-            private static final int MAX_UNCHARGED_SUSPENDS_DEPTH = 64;
+            // Each is one frame of its logical stack. In an actor it is also
+            // charged to the actor's own memory.
             private int inlineSuspendsDepth;
             private boolean chargedInlineCalls;
 
             private void leaveInlineCall() {
-                if (chargedInlineCalls) OresScheduler.popInlineActorCall(inlineSuspendsDepth);
-                inlineSuspendsDepth--;
+                if (chargedInlineCalls) {
+                    OresScheduler.popInlineActorCall(inlineSuspendsDepth);
+                    inlineSuspendsDepth--;
+                } else holdUnchargedCalls(inlineSuspendsDepth - 1);
+            }
+
+            private void holdUnchargedCalls(int depth) {
+                dev.oreslang.runtime.LogicalStackQuota.holdInlineCalls(logicalDepth, depth, logicalQuota);
+                inlineSuspendsDepth = depth;
             }
 
             private SourceValueCont awaitingContinuation;
@@ -4115,6 +4122,7 @@ public final class OresEvalRootNode extends RootNode {
             // charged at launch; a `task {}` block starts a new stack at 0.
             private int logicalDepth;
             private int logicalQuota = dev.oreslang.runtime.LogicalStackQuota.heapFrames();
+
             // Routines active in the logical caller. The thread-local state is
             // released when the launching invoke returns its future, so a
             // call-launched task must carry it to keep routines non-reentrant.
@@ -4134,7 +4142,7 @@ public final class OresEvalRootNode extends RootNode {
                         dev.oreslang.runtime.TaskContext.install(taskContext);
                 dev.oreslang.runtime.LogicalStackQuota.HeapTurn heapTurn =
                         dev.oreslang.runtime.LogicalStackQuota.enterHeapTurn(
-                                logicalDepth, logicalQuota, chargedInlineCalls ? inlineSuspendsDepth : 0);
+                                logicalDepth, logicalQuota, inlineSuspendsDepth);
                 RoutineFrameState previousRoutines = ACTIVE_ROUTINES.get();
                 if (routineAncestry.isEmpty()) ACTIVE_ROUTINES.set(null);
                 else ACTIVE_ROUTINES.set(RoutineFrameState.inheriting(routineAncestry));
@@ -4325,7 +4333,9 @@ public final class OresEvalRootNode extends RootNode {
                 OresScheduler.Step<Object> result = nextStep;
                 nextStep = null;
                 // S-67: every await commits. Handing off the carrier or waiting for output does not.
-                if (result instanceof OresScheduler.Await<?> || result instanceof OresScheduler.Sleep<?>)
+                // A task that ends commits too: nothing else may run in the actor until someone answers its mail.
+                if (result instanceof OresScheduler.Await<?> || result instanceof OresScheduler.Sleep<?>
+                        || result instanceof OresScheduler.Done<?>)
                     context.actors().commitCurrentActorStep();
                 return result;
             }
@@ -10621,11 +10631,9 @@ public final class OresEvalRootNode extends RootNode {
                 boolean charged = OresScheduler.pushInlineActorCall(task.inlineSuspendsDepth + 1);
                 if (task.inlineSuspendsDepth != 0 && charged != task.chargedInlineCalls)
                     throw new SecurityException("inline call changed its owning execution");
-                if (!charged && task.inlineSuspendsDepth >= SourceTask.MAX_UNCHARGED_SUSPENDS_DEPTH)
-                    throw new IllegalStateException("suspends function continuation nesting exceeds "
-                            + SourceTask.MAX_UNCHARGED_SUSPENDS_DEPTH);
                 task.chargedInlineCalls = charged;
-                task.inlineSuspendsDepth++;
+                if (charged) task.inlineSuspendsDepth++;
+                else task.holdUnchargedCalls(task.inlineSuspendsDepth + 1);
             } catch (RuntimeException | Error failure) {
                 continuation.accept(task, null, failure);
                 return;
@@ -22566,7 +22574,7 @@ public final class OresEvalRootNode extends RootNode {
         @Override public String toString(){return "OptionUnwrapError(" + reason + ")";}
     }
     private static final class OresPanic extends RuntimeException
-            implements dev.oreslang.runtime.UntrappableTaskFailure {
+            implements dev.oreslang.runtime.UntrappableTaskFailure, dev.oreslang.runtime.GuestErrorCause {
         private OresPanic(String message) { super(message, null, true, false); }
     }
 
@@ -22582,7 +22590,8 @@ public final class OresEvalRootNode extends RootNode {
     }
 
     /** Ordinary source `throw`: visits catch and trap boundaries; carries its Error. */
-    private static final class GuestThrow extends RuntimeException {
+    private static final class GuestThrow extends RuntimeException
+            implements dev.oreslang.runtime.GuestErrorCause {
         private final Object payload;
         private GuestThrow(Object payload) {
             super(guestErrorMessage(payload), null, true, false);
@@ -22592,7 +22601,7 @@ public final class OresEvalRootNode extends RootNode {
 
     /** Source `raise`: bypasses catch and trap; only a registered `recover` handles it. */
     private static final class GuestRaise extends RuntimeException
-            implements dev.oreslang.runtime.UntrappableTaskFailure {
+            implements dev.oreslang.runtime.UntrappableTaskFailure, dev.oreslang.runtime.GuestErrorCause {
         private final Object payload;
         private GuestRaise(Object payload) {
             super(guestErrorMessage(payload), null, true, false);
