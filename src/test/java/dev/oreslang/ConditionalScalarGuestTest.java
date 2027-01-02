@@ -23,7 +23,8 @@ final class ConditionalScalarGuestTest {
             assertTrue(seen.add(columns[0]));
             for (int x = -12; x <= 20; x++) {
                 String name = columns[0] + "-" + x + ".atto";
-                String source = columns[1].replace("main(int x): int {", "main(): int { const int x = " + x + ";");
+                String source = columns[1].replace("pub fnc main(int x)", "fnc scalar_case(int x)")
+                        + "\n pub fnc main(): int { return scalar_case(" + x + "); }";
                 assertNotEquals(columns[1], source);
                 var checked = OresCompiler.parseAndTypeCheckStrictAtto(source);
                 String expected = columns[x + 14];
