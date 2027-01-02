@@ -16,7 +16,7 @@ import java.util.stream.Stream;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
-/** Interface methods declared with susp: a caller waits for an object that it knows only by its interface. */
+/** A plain object parameter of a function or method that waits is lent: its caller keeps the object. */
 final class LentAcrossWaitsTest {
     private static final Path ROOT = Path.of("src/test/resources/lent-across-waits-v1");
 
