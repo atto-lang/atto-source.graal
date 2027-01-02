@@ -5773,6 +5773,9 @@ public final class OresEvalRootNode extends RootNode {
             if (finallyFlow.kind() == SourceFlowKind.NORMAL) return pending;
             if (pending.kind() == SourceFlowKind.THROW) {
                 Throwable earlier = pending.failure();
+                if (finallyFlow.kind() == SourceFlowKind.THROW && secondErrorPanics(earlier, finallyFlow.failure())) {
+                    return SourceFlow.throwing(secondErrorPanic(earlier, finallyFlow.failure()));
+                }
                 if (isUnmaskableFailure(earlier)) {
                     if (finallyFlow.kind() == SourceFlowKind.THROW
                             && earlier != finallyFlow.failure()) {
@@ -10173,7 +10176,6 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 Ast.FunctionDecl direct = findFunction(name.name(), call.arguments().size());
                 if (direct != null) {
-                    requireExplicitClassCallableImport(env, name.name());
                     evalSuspendableArguments(
                             task,
                             call.arguments(),
@@ -11559,6 +11561,27 @@ public final class OresEvalRootNode extends RootNode {
             return flow.kind() == SourceFlowKind.THROW && skipsGuestCleanup(flow.failure());
         }
 
+        /** An error from {@code finally} while another is on its way is a panic inside an actor. */
+        private boolean secondErrorPanics(Throwable pending, Throwable second) {
+            return pending != second && isGuestError(pending) && isGuestError(second)
+                    && ActorRuntime.currentActorId().isPresent();
+        }
+
+        private static OresPanic secondErrorPanic(Throwable pending, Throwable second) {
+            OresPanic panic = new OresPanic(dev.oreslang.runtime.GuestFinally.SECOND_ERROR + second.getMessage());
+            suppressCleanupFailure(panic, pending);
+            suppressCleanupFailure(panic, second);
+            return panic;
+        }
+
+        /** A throw, a raise or a fault that {@code catch} can take, and no exit, panic or cancellation. */
+        private boolean isGuestError(Throwable failure) {
+            if (failure == null || failure instanceof ReturnSignal || failure instanceof BreakSignal
+                    || failure instanceof ContinueSignal || failure instanceof TailCallSignal
+                    || failure instanceof ProcessExitSignal) return false;
+            return failure instanceof GuestRaise || isGuestCatchableFailure(failure);
+        }
+
         // Cleanup may add suppressed diagnostics but must not replace a
         // process exit, panic, cancellation, authority failure, or host error.
         // Use the same bounded classifier as trap, including wrapped failures.
@@ -12320,6 +12343,9 @@ public final class OresEvalRootNode extends RootNode {
                             executeBlock(tried.finallyBody(), env, true);
                         }
                     } catch (RuntimeException | Error cleanupFailure) {
+                        if (secondErrorPanics(pendingTryFailure, cleanupFailure)) {
+                            throw secondErrorPanic(pendingTryFailure, cleanupFailure);
+                        }
                         if (pendingTryFailure != null
                                 && (isUnmaskableFailure(pendingTryFailure)
                                         || cleanupFailure instanceof ProcessExitSignal)) {
@@ -13206,15 +13232,6 @@ public final class OresEvalRootNode extends RootNode {
                     && lexicalClass.actorKind() != Ast.ActorKind.NONE;
         }
 
-        private void requireExplicitClassCallableImport(Env env, String name) {
-            Ast.ClassDecl lexicalClass = env.lexicalContainerClass();
-            if (!isActorLexicalBoundary(lexicalClass)) return;
-            throw new IllegalArgumentException(
-                    "actor '" + lexicalClass.name()
-                            + "' cannot implicitly access file/module callable '"
-                            + name + "'; move the dependency to another source unit and import it explicitly");
-        }
-
         private void requireLexicalNamespaceAccess(Env env, String namespace, String kind) {
             Ast.ClassDecl lexicalClass = env.lexicalContainerClass();
             if (!isActorLexicalBoundary(lexicalClass)) return;
@@ -13354,7 +13371,6 @@ public final class OresEvalRootNode extends RootNode {
             if (name.equals("init")) {
                 throw new IllegalArgumentException("pkg::init is a runtime lifecycle hook");
             }
-            requireExplicitClassCallableImport(env, name);
             Ast.FunctionDecl fn = findQualifiedFunction(Parser.ROOT_MODULE + "." + name, arity);
             if (fn == null || fn.actorKind() != Ast.ActorKind.NONE) {
                 throw new IllegalArgumentException(
@@ -13464,7 +13480,6 @@ public final class OresEvalRootNode extends RootNode {
                         ? plan.function()
                         : findFunction(directName.name(), call.arguments().size());
                 if (direct != null) {
-                    requireExplicitClassCallableImport(env, directName.name());
                     List<Object> args = evaluateArguments(call.arguments(), env);
                     return functionInvocation(direct, args);
                 }
@@ -14493,7 +14508,6 @@ public final class OresEvalRootNode extends RootNode {
                 if (imported != Env.MISSING) return imported;
                 Ast.FunctionDecl fn = findSingleFunction(name.name());
                 if (fn != null) {
-                    requireExplicitClassCallableImport(env, name.name());
                     if (fn.actorKind() != Ast.ActorKind.NONE) {
                         throw new IllegalArgumentException("actor callable " + fn.name()
                                 + " is an actor entry point, not a first-class callable value");
