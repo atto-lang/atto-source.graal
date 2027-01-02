@@ -1,0 +1,14 @@
+// expect: E_MOVED: use of moved value 'payload'
+import class Cell from "../types.atto";
+
+define actor Receiver as
+  receive(ActorMail<Cell<int>> mail): void { stdio.println(to_string(mail.value.item)); }
+end
+
+pub susp fnc main(): int {
+  val receiver = await spawn Receiver();
+  val payload = new Cell<int>(6);
+  val receipt = receiver.try_send_result(take! payload);
+  if receipt.is_ok() do stdio.println(to_string(payload.item)); fi
+  return 0;
+}

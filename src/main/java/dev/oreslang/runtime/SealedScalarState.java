@@ -56,6 +56,10 @@ public final class SealedScalarState implements AutoCloseable {
         });
     }
     SealedActorStateRegion region() { return region; }
+    /** See {@link AttoSealedStateCells#trackSteps}. */
+    public void trackSteps() { region.trackSteps(); }
+    public void commitStep() { region.commitStep(); }
+    public void rollbackStep() { region.rollbackStep(); }
     public void sealOnStop() { region.sealOnStop(); }
     @Override public void close() { region.close(); }
     public static boolean isGuard(String operation) { return READ.equals(operation) || WRITE.equals(operation); }
@@ -91,9 +95,8 @@ public final class SealedScalarState implements AutoCloseable {
             boolean read = method.annotations().stream().anyMatch(a -> a.name().equals(READ_AUTHORITY));
             boolean write = method.annotations().stream().anyMatch(a -> a.name().equals(WRITE_AUTHORITY));
             if ((read || write) && (!schema || method.isStatic()
-                    || method.name().equals("tear_down") && (!SealedOwnedState.selected(actor)
-                            || method.async() || method.suspends())))
-                throw denied("state authority requires an owning instance method or synchronous serial teardown");
+                    || method.name().equals("tear_down") && (method.async() || method.suspends())))
+                throw denied("state authority requires an owning instance method or a synchronous tear_down");
             if (schema) guardedCalls += verifySites(method.body(), read && !method.isStatic(), write && !method.isStatic(), fieldNames, 0);
         }
         if (schema && guardedCalls == 0) throw denied("sealed state requires a checked critical-state operation");
