@@ -10037,6 +10037,9 @@ public final class OwnershipChecker {
             if (capture.write) {
                 if (!source.mutable && !source.rebindable) throw error(E_MUTABILITY, "closure cannot write read-only capture '" + capture.name + "'");
                 if (source.immutableBorrows > 0 || source.mutableBorrowed) throw error(E_BORROW, "closure cannot capture '" + capture.name + "' mutably while borrowed");
+                if (!deferredCleanup && ownershipRoot(source).keptBy != null) {
+                    throw error(E_BORROW, "a lambda inside cannot set '" + capture.name + "': " + ownershipRoot(source).keptBy);
+                }
                 if (!deferredCleanup) move(source, capture.name);
                 VarState kept = capturedState(source, source.mutable, source.rebindable, source.kind);
                 if (!runsOnce) kept.keptBy = KEPT_BY_LAMBDA;
@@ -12496,8 +12499,8 @@ public final class OwnershipChecker {
 
     private void rejectLoopMoves(Map<VarState,Boolean> before) {
         for (Map.Entry<VarState,Boolean> entry : before.entrySet()) {
-            if (!entry.getValue() && (entry.getKey().moved && !entry.getKey().arrowEnded || entry.getKey().taskResultTaken)
-                    && entry.getKey().kind != ValueKind.COPY) {
+            // A copyable variable moves too: into a lambda that sets it.
+            if (!entry.getValue() && (entry.getKey().moved && !entry.getKey().arrowEnded || entry.getKey().taskResultTaken)) {
                 throw error(E_MOVED, "cannot move outer value '" + entry.getKey().debugName + "' from a repeating loop; borrow it or move it before entering the loop");
             }
         }
