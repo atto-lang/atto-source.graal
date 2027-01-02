@@ -29,7 +29,7 @@ final class StartingATaskIsNotWaitingTest {
     @Test void aFunctionWithALentObjectMayStartATask() {
         assertEquals(42, run(CONFIG + """
                 fnc direct(int n): Future<int> { return task { await sleep(1); return n; }; }
-                fnc nested(int n): Future<int> { return task { val inner = task { await sleep(1); return n; }; return await inner; }; }
+                fnc nested(int n): Future<int> { return task { let Future<int> inner = task { await sleep(1); return n; }; return await inner; }; }
                 fnc start(Config c): Future<int> { return direct(c.n); }
                 fnc start_nested(Config c): Future<int> { return nested(c.n); }
                 pub susp fnc main(): int { val c = new Config(21); return await start(c) + await start_nested(c); }
@@ -38,9 +38,13 @@ final class StartingATaskIsNotWaitingTest {
 
     @Test void aFunctionThatWaitsAfterStartingATaskStillWaits() {
         String message = assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck(CONFIG + """
-                susp fnc waits(int n): int { val started = task { return n; }; return await started; }
-                susp fnc start(Config c): int { return waits(c.n) + c.n; }
-                pub susp fnc main(): int { val c = new Config(21); return start(c); }
+                susp fnc waits(int n): int { let Future<int> started = task { return n; }; return await started; }
+                pub susp fnc main(): int {
+                  let mut Config c = new Config(21);
+                  val lent = borrow! c;
+                  val int a = waits(1);
+                  return lent.n + a;
+                }
                 """)).getMessage();
         assertTrue(message.contains("E_LOAN_SUSPEND"), message);
     }
