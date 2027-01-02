@@ -423,7 +423,9 @@ final class NioReadinessGroupTest {
             long end = in(5_000);
             while (group.hasWork() && System.nanoTime() < end) Thread.sleep(1);
             assertFalse(group.hasWork(), "a closed channel must not keep the reactor busy");
-            assertFalse(server.isRegistered());
+            // The poll that clears the flag gives up the key in the select right after.
+            while (server.isRegistered() && System.nanoTime() < end) Thread.sleep(1);
+            assertFalse(server.isRegistered(), "a closed channel must give up its key");
             group.closed(server);
         });
     }
