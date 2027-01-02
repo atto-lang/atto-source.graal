@@ -1995,8 +1995,7 @@ public final class Parser {
             String unit = path.substring(path.lastIndexOf('/') + 1);
             String alias = match(AS) ? consumeImportAlias("expected namespace alias") : unit;
             consume(SEMICOLON, "expected ';' after library import");
-            return new Ast.ImportDecl(Ast.ImportKind.MODULE, List.of(unit), false,
-                    alias.equals(unit) ? null : alias, path);
+            return libraryNamespace(unit, alias, path);
         }
 
         // Canonical compact static namespace import:
@@ -2133,6 +2132,17 @@ public final class Parser {
         if (!selected.equals(unit))
             throw error(previous(), "library '" + name + "' has no namespace '" + selected + "'");
         consume(SEMICOLON, "expected ';' after library import");
+        return libraryNamespace(unit, alias, path);
+    }
+
+    /**
+     * A bare name binds the unit as a namespace. Most units have one module of
+     * their own name, and the import selects it. std.task and a few others call
+     * their module something else; those bind like {@code import * as task}.
+     */
+    private static Ast.ImportDecl libraryNamespace(String unit, String alias, String path) {
+        if (dev.oreslang.stdlib.CoreLibrarySources.namesItsModuleDifferently(path))
+            return new Ast.ImportDecl(Ast.ImportKind.ALL, List.of(), true, alias, path);
         return new Ast.ImportDecl(Ast.ImportKind.MODULE, List.of(unit), false,
                 alias.equals(unit) ? null : alias, path);
     }

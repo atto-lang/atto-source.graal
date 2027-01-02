@@ -5361,8 +5361,7 @@ public final class TypeChecker {
                         if (!(source instanceof Named future)
                                 || !future.name().equals("Future")
                                 || future.arguments().size() != 1) {
-                            throw new IllegalArgumentException(
-                                    "when await requires Future<T>, got " + source);
+                            throw new IllegalArgumentException(selectAwaitOperand(source));
                         }
                         element = future.arguments().getFirst();
                     } else {
@@ -7896,8 +7895,10 @@ public final class TypeChecker {
                 // explicitly invoked compose/flat_map removes that inner layer.
                 // The old synthetic Future<Unknown> member signature allowed an
                 // incompatible callback result to masquerade as any Future<T>.
+                // A task handle composes like the Future of its result: the
+                // call hands over the handle's one result and keeps control.
                 if (receiver instanceof Named typedFuture
-                        && typedFuture.name().equals("Future")
+                        && (typedFuture.name().equals("Future") || typedFuture.name().equals("TaskFuture"))
                         && typedFuture.arguments().size() == 1
                         && Set.of("map", "compose", "flat_map", "on_success")
                                 .contains(member.member())) {
@@ -7941,7 +7942,7 @@ public final class TypeChecker {
                             throw new IllegalArgumentException(
                                     "Future.on_success callback must return void");
                         }
-                        return typedFuture;
+                        return new Named("Future", typedFuture.arguments());
                     }
                     // Unknown generic results cannot prove either wrapper
                     // identity or the callback's declared future layer count.
@@ -7953,14 +7954,14 @@ public final class TypeChecker {
                         return new Named("Future", List.of(mapped));
                     }
                     if (!(mapped instanceof Named nested)
-                            || !nested.name().equals("Future")
+                            || !(nested.name().equals("Future") || nested.name().equals("TaskFuture"))
                             || nested.arguments().size() != 1) {
                         throw new IllegalArgumentException(
                                 operation + " callback must return Future<T>");
                     }
                     // Flatten exactly the Future layer explicitly returned by
                     // this callback; deeper Future layers remain intact.
-                    return mapped;
+                    return new Named("Future", nested.arguments());
                 }
 
                 boolean actorSelf = currentActorKind != Ast.ActorKind.NONE
@@ -10321,7 +10322,7 @@ public final class TypeChecker {
                         if (!(deref(source) instanceof Named future)
                                 || !future.name().equals("Future")
                                 || future.arguments().size() != 1) {
-                            throw new IllegalArgumentException("when await requires Future<T>, got " + source);
+                            throw new IllegalArgumentException(selectAwaitOperand(source));
                         }
                         element = future.arguments().getFirst();
                     } else {
@@ -15466,14 +15467,23 @@ public final class TypeChecker {
         return type;
     }
 
+    /**
+     * A select can lose, so it waits on a task's result receipt: the receipt
+     * of a losing task stays usable, which a whole task handle cannot show.
+     */
+    private static String selectAwaitOperand(Type source) {
+        return source instanceof Named task && task.name().equals("TaskFuture")
+                ? "when await requires Future<T>: wait for a task's result with `when await t.get_ready()`, "
+                        + "or keep the receipt first with `val r = t.get_ready();`"
+                : "when await requires Future<T>, got " + source;
+    }
+
     private Type builtinFutureMember(Type receiver, String member) {
         if (!(receiver instanceof Named named)
                 || !(named.name().equals("Future") || named.name().equals("TaskFuture"))
                 || named.arguments().size() != 1) return null;
         if (Set.of("get_ready", "cancel_task").contains(member))
             throw new IllegalArgumentException("E_TASK_CONTROL_TARGET: TaskFuture control must be directly invoked");
-        if (named.name().equals("TaskFuture") && !Set.of("cancel", "cancel_with", "cancel_after",
-                "is_cancel_requested", "get_done").contains(member)) return null;
         Type element = named.arguments().getFirst();
         Type unknownFuture = new Named("Future", List.of(Unknown.INSTANCE));
         return switch (member) {
@@ -15485,7 +15495,7 @@ public final class TypeChecker {
                     unknownFuture);
             case "on_success" -> new Function(
                     List.of(new Function(List.of(element), Primitive.VOID)),
-                    named);
+                    new Named("Future", named.arguments()));
             // Task-handle members. Valid only on a Future produced by a
             // `task { }` block; the runtime rejects borrowed producers.
             case "cancel" -> new Function(List.of(), named.name().equals("TaskFuture") ? Primitive.VOID : Primitive.BOOL);
@@ -15505,7 +15515,10 @@ public final class TypeChecker {
                 }
                 yield new Function(List.of(), element);
             }
-            default -> null;
+            // Returning no type here let a misspelled member compile and then
+            // fail while the program ran.
+            default -> throw new IllegalArgumentException(
+                    "unknown " + named.name() + " member '" + member + "'");
         };
     }
 

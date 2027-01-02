@@ -335,6 +335,38 @@ public final class CoreLibrarySources {
         return readPackagedSource(unit.resource(), unit.layer().label() + "/" + unit.name());
     }
 
+    private static final java.util.regex.Pattern MODULE_HEADER =
+            java.util.regex.Pattern.compile("(?m)^\\s*(?:pub\\s+)?define\\s+(?:pub\\s+)?module\\s+([A-Za-z0-9_.]+)");
+
+    private static final java.util.Map<String, Boolean> OTHER_MODULE_NAME = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * Whether a registered unit calls its modules something other than the unit,
+     * as std.task does with {@code task_api}. Such a unit has no module that
+     * {@code import task from std.task;} could select, only a namespace.
+     */
+    public static boolean namesItsModuleDifferently(String importPath) {
+        return OTHER_MODULE_NAME.computeIfAbsent(importPath, path -> {
+            String source;
+            try {
+                if (isLayeredLibraryImport(path)) source = linkedLibrarySource(libraryUnit(path));
+                else if (isStdImport(path)) source = source(path);
+                else if (isOresCoreImport(path)) source = oresCoreSource(path);
+                else return false;
+            } catch (IllegalArgumentException | IOException unknown) {
+                return false; // the linker reports an unknown unit
+            }
+            String unit = path.substring(path.lastIndexOf('/') + 1);
+            var modules = MODULE_HEADER.matcher(source);
+            boolean any = false;
+            while (modules.find()) {
+                if (modules.group(1).equals(unit)) return false;
+                any = true;
+            }
+            return any;
+        });
+    }
+
     /** Extensions and methods outside their class must stay at the top of the file. */
     private static final java.util.regex.Pattern STAYS_A_FILE =
             java.util.regex.Pattern.compile("(?m)^\\s*(pub )?(define (pub )?module|extension|mtd \\()");
