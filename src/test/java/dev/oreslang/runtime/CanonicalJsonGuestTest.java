@@ -71,8 +71,7 @@ final class CanonicalJsonGuestTest {
 
     @Test
     void anActorUsesItsOwnJsonClassAndNotTheLinkedOne() throws Exception {
-        Path entry = root.resolve("ambient.atto");
-        Files.writeString(entry, """
+        assertEquals("{not json", run("""
                 define class Json as
                   pub static fnc parse(string source): string { return source; }
                 end
@@ -89,8 +88,7 @@ final class CanonicalJsonGuestTest {
                   await w.get_done();
                   return;
                 }
-                """);
-        assertEquals("{not json", run(entry).strip());
+                """).strip());
     }
 
     @Test
