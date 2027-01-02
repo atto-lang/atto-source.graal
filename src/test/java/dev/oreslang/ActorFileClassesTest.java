@@ -30,16 +30,16 @@ final class ActorFileClassesTest {
     }
 
     private static final String CLASSES = """
-            define class Shape as
+            pub define class Shape as
               pub let int size;
               pub constructor(int size) { self.size = size; }
               pub area(): int { return self.size; }
             end
-            define class Square extends Shape as
+            pub define class Square extends Shape as
               pub constructor(int size) { super(size); }
               pub area(): int { return self.size * self.size; }
             end
-            define class Tool as
+            pub define class Tool as
               pub static fnc twice(int n): int { return n + n; }
               pub static fnc square(int n): Square { return new Square(n); }
             end
@@ -64,13 +64,21 @@ final class ActorFileClassesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"actor", "serial actor", "untrusted actor", "isoactor"})
-    void everyKindOfActorUsesClassesOfItsFile(String kind) throws Exception {
+    @ValueSource(strings = {"actor", "serial actor", "isoactor"})
+    void anActorUsesClassesOfItsFile(String kind) throws Exception {
         assertEquals("6 3 9", output(actor(kind, """
                 val s = new Shape(n);
                 val q = Tool.square(n);
                 stdio.println(to_string(Tool.twice(n)) + " " + to_string(s.area()) + " " + to_string(q.area()));
                 """)));
+    }
+
+    /** An untrusted actor may not print, so this only shows that such a program is allowed and ends. */
+    @Test
+    void anUntrustedActorUsesClassesOfItsFile() throws Exception {
+        String program = actor("untrusted actor", "val int area = Tool.square(n).area() + new Shape(n).area();");
+        assertDoesNotThrow(() -> CapabilityChecker.check(Parser.parse(program), IsolatePolicy.developer()));
+        assertEquals("", output(program));
     }
 
     @Test
@@ -91,7 +99,7 @@ final class ActorFileClassesTest {
                   await a.get_done();
                   return;
                 }
-                define class Counter as
+                pub define class Counter as
                   pub let int n;
                   pub constructor(int n) { self.n = n; }
                   pub more(): void { set self.n <- self.n + 1; }
@@ -102,29 +110,33 @@ final class ActorFileClassesTest {
     /** What the class does counts as done by the actor, wherever in the class it stands. */
     @ParameterizedTest
     @ValueSource(strings = {
-            "pub static fnc make(): Spy { val id = process.context_id; return new Spy(); }",
-            "pub look(): void { val id = process.context_id; return; }",
-            "pub constructor() { val id = process.context_id; }",
-            "pub let int seen = peek();",
+            "pub static fnc make(): Spy { stdio.println(\"out\"); return new Spy(); } | Spy.make()",
+            "pub look(): int { stdio.println(\"out\"); return 1; } | new Spy()",
+            "pub constructor() { stdio.println(\"out\"); } | new Spy()",
+            "pub let int n = 1; | new Child()",
     })
-    void aClassCannotDoWhatAnUntrustedActorMayNot(String member) {
-        String make = member.contains("make") ? "Spy.make()" : "new Spy()";
+    void aClassCannotDoWhatAnUntrustedActorMayNot(String test) {
+        String[] parts = test.split(" \\| ");
         String program = """
-                fnc peek(): int { val id = process.context_id; return 1; }
-                define class Spy as
+                pub define class Spy as
                   %s
                 end
+                pub define class Parent as
+                  pub constructor() { stdio.println("out"); }
+                end
+                pub define class Child extends Parent as
+                end
                 define %s A as
-                  receive(ActorMail<int> mail): void { val s = %s; %s }
+                  receive(ActorMail<int> mail): void { val s = %s; }
                 end
                 """;
-        String look = member.contains("look") ? "s.look();" : "";
-        assertDoesNotThrow(() -> TypeChecker.check(Parser.parse(program.formatted(member, "untrusted actor", make, look))));
-        var denied = assertThrows(SecurityException.class, () -> CapabilityChecker.check(
-                Parser.parse(program.formatted(member, "untrusted actor", make, look)), IsolatePolicy.developer()));
-        assertTrue(denied.getMessage().contains("PROCESS_INFO"), denied::getMessage);
-        assertDoesNotThrow(() -> CapabilityChecker.check(
-                Parser.parse(program.formatted(member, "actor", make, look)), IsolatePolicy.developer()));
+        String trusted = program.formatted(parts[0], "actor", parts[1]);
+        String untrusted = program.formatted(parts[0], "untrusted actor", parts[1]);
+        assertDoesNotThrow(() -> TypeChecker.check(Parser.parse(untrusted)));
+        assertDoesNotThrow(() -> CapabilityChecker.check(Parser.parse(trusted), IsolatePolicy.developer()));
+        var denied = assertThrows(SecurityException.class,
+                () -> CapabilityChecker.check(Parser.parse(untrusted), IsolatePolicy.developer()));
+        assertTrue(denied.getMessage().contains("STDOUT"), denied::getMessage);
     }
 
     /** The decision is about functions and classes. */
