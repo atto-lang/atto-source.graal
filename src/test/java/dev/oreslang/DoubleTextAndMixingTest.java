@@ -117,7 +117,7 @@ final class DoubleTextAndMixingTest {
         "val int n = 1; val double x = n; return 1;",
         "val double x = 1; return 1;",
         "val double x = 1.5; val int n = x + 1; return 1;",
-        "let int n = 1; n = n + 1.5; return 1;",
+        "let int n = 1; set n <- n + 1.5; return 1;",
         "return half(3);",
     })
     void nothingElseConverts(String body) {
