@@ -5502,6 +5502,10 @@ public final class TypeChecker {
                     // Inferring Unknown for a multi-statement block could
                     // otherwise hide a nested value-return from deferred
                     // cleanup, and defer must not publish any result.
+                    if (defer.waits()) {
+                        requireAwaitContext();
+                        suspendingValue = lambda;
+                    }
                     validateLambdaAgainstExpected(lambda,
                             new Function(List.of(), Primitive.VOID), env, generics, self);
                 } else {

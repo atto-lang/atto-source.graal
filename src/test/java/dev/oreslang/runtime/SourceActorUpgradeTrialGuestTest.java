@@ -45,6 +45,8 @@ final class SourceActorUpgradeTrialGuestTest {
     /** What the runtime tells about the trial. */
     private final List<String> told = new CopyOnWriteArrayList<>();
     private volatile boolean failed;
+    /** If set, v2 cannot tell what a failed step did to the state, and it is asked just when the program ends. */
+    private volatile CountDownLatch unknownState;
     /** The next incarnation waits for this. */
     private volatile CountDownLatch mayRestart = new CountDownLatch(0);
 
@@ -60,6 +62,13 @@ final class SourceActorUpgradeTrialGuestTest {
         }
         @Override public void wentBack(String type, ActorRuntime.ActorCodeExecutor earlier, Throwable cause, long lostChanges) {
             told.add(name + " back to " + ((Code) earlier).name + ", lost " + lostChanges);
+        }
+        @Override public Object committedState(String type, ActorRuntime.ActorOwnedGuestState state) {
+            var unknown = unknownState;
+            if (unknown == null || !name.equals("v2")) return super.committedState(type, state);
+            unknown.countDown();
+            try { Thread.sleep(300); } catch (InterruptedException stop) { Thread.currentThread().interrupt(); }
+            return null;
         }
         @Override public void keepsNoState(String type) { told.add(name + " has no memory for it"); }
         @Override public void lostMail(String type, long messages) { told.add(name + " lost mail " + messages); }
@@ -387,8 +396,8 @@ final class SourceActorUpgradeTrialGuestTest {
         });
         assertEquals(5, answer(5L));
         toV2();
-        var sent = new java.util.concurrent.CountDownLatch(1);
-        var commit = new java.util.concurrent.CountDownLatch(1);
+        var sent = new CountDownLatch(1);
+        var commit = new CountDownLatch(1);
         var sender = actors.spawnProgramActor(ActorRuntime.ActorKind.SHARED, new Code("sender", v1) {
             @Override public void receiveActor(String type, ActorRuntime.ActorOwnedGuestState state,
                     ActorRuntime.ActorInboxMail<Object> mail, ActorRuntime.ActorContext<Object> on) throws Exception {
@@ -481,4 +490,27 @@ final class SourceActorUpgradeTrialGuestTest {
         ends();
         assertEquals(List.of("v2 ended"), told);
     }
+
+    private void endsWithProgram(Object message, long answer, String... lines) throws Exception {
+        var out = new java.io.ByteArrayOutputStream();
+        context.close();
+        context = Context.newBuilder(OresLanguage.ID).allowAllAccess(true).out(out).build();
+        String end = "\nend\n\npub routine", down = "\n  tear_down(): void { stdio.println(\"down\"); }" + end;
+        start(V1.replace(end, down), V2.replace(end, down));
+        assertEquals(5, answer(5L));
+        toV2();
+        assertEquals(answer, answer(1L));
+        if (message != null) {
+            unknownState = new CountDownLatch(1);
+            ref.send(message);
+            assertTrue(unknownState.await(10, TimeUnit.SECONDS), "the message fails");
+        }
+        actors.endFailedProgram(System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+        assertTrue(ref.awaitTermination(10, TimeUnit.SECONDS), () -> "still there; " + told + out);
+        assertEquals(List.of(lines), out.toString().lines().toList());
+    }
+
+    @Test void theProgramEndsDuringTheTrial() throws Exception { endsWithProgram(null, 1006, "down"); }
+
+    @Test void aFailureJustBeforeTheProgramEndsLeavesNoTearDown() throws Exception { endsWithProgram(3L, 1006); }
 }
