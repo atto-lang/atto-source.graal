@@ -106,7 +106,8 @@ final class ForeignModuleQualifier {
         }
         String name = ref.name();
         if (nominals.contains(name) && !generics.contains(name)) {
-            name = alias + "." + name;
+            // An enum of a module has its full name there, such as `paint.Color`.
+            name = alias + "." + name.substring(name.lastIndexOf('.') + 1);
             changed = true;
         } else if (pair != null && name.equals(Parser.PAIR) && !generics.contains(name)) {
             name = pair;
