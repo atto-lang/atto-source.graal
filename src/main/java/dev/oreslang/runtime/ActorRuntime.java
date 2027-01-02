@@ -14580,9 +14580,12 @@ public final class ActorRuntime implements AutoCloseable {
             observeRouteLocked();
         }
 
-        /** An upgrade is due once the mail that only the present code can read is handled. */
+        /**
+         * An upgrade is due once the mail that only the present code can read is handled. A message
+         * that this turn has taken from the mailbox, but not begun, came before the upgrade.
+         */
         private void observeRouteLocked() {
-            if (boundary != null && pendingUpgrade != null) boundary.route(pendingUpgrade.oldMail == 0);
+            if (boundary != null && pendingUpgrade != null && !mailInHand) boundary.route(pendingUpgrade.oldMail == 0);
         }
 
         /** Takes no new mail from outside, and finishes what it has. */
