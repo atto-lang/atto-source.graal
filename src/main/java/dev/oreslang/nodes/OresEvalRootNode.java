@@ -3726,6 +3726,8 @@ public final class OresEvalRootNode extends RootNode {
             }
 
             private static SourceFlow throwing(Throwable failure) {
+                // A checked ? can return from the middle of a resumed expression.
+                if (failure instanceof ReturnSignal returned) return returning(returned.value);
                 return new SourceFlow(
                         SourceFlowKind.THROW,
                         null,
@@ -4204,6 +4206,18 @@ public final class OresEvalRootNode extends RootNode {
                 return null;
             }
 
+            /** A settled wait that only repeats the failure of an open scope: it stops the scope's body. */
+            private boolean endedWithFailedScope(OresFuture<?> future) {
+                OpenScope failed = failedOpenScope();
+                if (failed == null || !future.isCompletedExceptionally()) return false;
+                try {
+                    future.join();
+                    return false;
+                } catch (RuntimeException | Error failure) {
+                    return failed.scope.followsFromFailure(failure);
+                }
+            }
+
             private OpenScope openScope(TaskScope scope, SourceCleanupFrame cleanup,
                     SourceFlowCont stopped) {
                 OpenScope open = new OpenScope(scope, cleanup, inlineSuspendsDepth, stopped);
@@ -4407,11 +4421,14 @@ public final class OresEvalRootNode extends RootNode {
                     return;
                 }
                 awaitingContinuation = (t, value, failure) -> {
+                    OpenScope failed = failure == null ? null : failedOpenScope();
                     if (!OresScheduler.isStoppedWait(failure)) {
-                        continuation.accept(t, value, failure);
+                        // A sibling that the failed scope had cancelled before this wait
+                        // began is no error of its own: the body is stopped here.
+                        if (failed != null && failed.scope.followsFromFailure(failure)) stopScopeBody(failed);
+                        else continuation.accept(t, value, failure);
                         return;
                     }
-                    OpenScope failed = failedOpenScope();
                     if (failed != null && (!future.isDone() || future.isCancelled())) {
                         stopScopeBody(failed);
                     } else {
@@ -8522,7 +8539,7 @@ public final class OresEvalRootNode extends RootNode {
                         context.actors().commitCurrentActorStep();
                         Object chosen;
                         try {
-                            chosen = future.join();
+                            chosen = finished(future);
                         } catch (RuntimeException | Error failure) {
                             continuation.accept(task, null, failure);
                             return;
@@ -8596,7 +8613,7 @@ public final class OresEvalRootNode extends RootNode {
                                                 t,
                                                 new OptionValue(
                                                         true,
-                                                        future.join()),
+                                                        finished(future)),
                                                 null);
                                         return;
                                     }
@@ -9471,6 +9488,21 @@ public final class OresEvalRootNode extends RootNode {
             return future;
         }
 
+        /**
+         * The result of a Future that is done. Its failure is thrown as it is,
+         * like a suspended await receives it; join() alone would wrap it, and
+         * then trap and a typed catch do not recognise the error.
+         */
+        private static Object finished(OresFuture<?> future) {
+            try {
+                return future.join();
+            } catch (java.util.concurrent.CompletionException wrapped) {
+                if (wrapped.getCause() instanceof RuntimeException failure) throw failure;
+                if (wrapped.getCause() instanceof Error failure) throw failure;
+                throw wrapped;
+            }
+        }
+
         private void suspendOnAwaitable(
                 SourceTask task,
                 Object value,
@@ -9528,9 +9560,14 @@ public final class OresEvalRootNode extends RootNode {
             }
 
             PendingSourceRequest request = task.pendingRequests.get(future);
+            if (task.endedWithFailedScope(future) && !hasLiveMutexGuards(env)) {
+                // The stop needs an empty interpreter stack: it runs on the next turn.
+                task.suspend(future, continuation);
+                return;
+            }
             if (future.isDone()) {
                 try {
-                    Object result = future.join();
+                    Object result = finished(future);
                     continuation.accept(task,
                             request == null ? result : request.consume(task, result), null);
                 } catch (RuntimeException | Error failure) {
@@ -9705,7 +9742,7 @@ public final class OresEvalRootNode extends RootNode {
                                 try {
                                     continuation.accept(
                                             t,
-                                            future.join(),
+                                            finished(future),
                                             null);
                                 } catch (RuntimeException | Error failure) {
                                     continuation.accept(t, null, failure);
@@ -9818,7 +9855,7 @@ public final class OresEvalRootNode extends RootNode {
                                     if (future.isDone()) {
                                         context.actors().commitCurrentActorStep();
                                         try {
-                                            future.join();
+                                            finished(future);
                                             continuation.accept(
                                                     t2,
                                                     null,
@@ -10194,6 +10231,19 @@ public final class OresEvalRootNode extends RootNode {
             }
         }
 
+        /** What `?` gives, or the signal that returns the error or the none from this function. */
+        private static Object propagate(Object value) {
+            if (value instanceof ResultValue result) {
+                if (result.ok()) return result.value();
+                throw new ReturnSignal(result);
+            }
+            if (value instanceof OptionValue option) {
+                if (option.present()) return option.value();
+                throw new ReturnSignal(option);
+            }
+            throw new IllegalStateException("'?' reached a value that is not a Result or Option");
+        }
+
         private void evalSuspendableRuntimeCall(
                 SourceTask task,
                 Ast.RuntimeCallExpr runtime,
@@ -10316,6 +10366,7 @@ public final class OresEvalRootNode extends RootNode {
                                     switch (runtime.operation()) {
                                         case Ast.VerifiedI64.CHECK_REFINEMENT -> checkedRefinement(runtime, value);
                                         case "workflow_request" -> submitWorkflowGuestIntrinsic(value, env);
+                                        case "propagate" -> propagate(value);
                                         default -> applyScopedMapOwnership(runtime, value, env);
                                     },
                                     null);
@@ -10878,7 +10929,6 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 Ast.FunctionDecl direct = findFunction(name.name(), call.arguments().size());
                 if (direct != null) {
-                    requireExplicitClassCallableImport(env, name.name());
                     evalSuspendableArguments(
                             task,
                             call.arguments(),
@@ -11204,7 +11254,7 @@ public final class OresEvalRootNode extends RootNode {
                 if (future.isDone()) {
                     Object completed;
                     try {
-                        completed = future.join();
+                        completed = finished(future);
                     } catch (RuntimeException | Error completedFailure) {
                         task.dispatchImmediateSourceCallback(
                                 () -> continuation.accept(task, null, completedFailure));
@@ -13907,15 +13957,6 @@ public final class OresEvalRootNode extends RootNode {
                     && lexicalClass.actorKind() != Ast.ActorKind.NONE;
         }
 
-        private void requireExplicitClassCallableImport(Env env, String name) {
-            Ast.ClassDecl lexicalClass = env.lexicalContainerClass();
-            if (!isActorLexicalBoundary(lexicalClass)) return;
-            throw new IllegalArgumentException(
-                    "actor '" + lexicalClass.name()
-                            + "' cannot implicitly access file/module callable '"
-                            + name + "'; move the dependency to another source unit and import it explicitly");
-        }
-
         private void requireLexicalNamespaceAccess(Env env, String namespace, String kind) {
             Ast.ClassDecl lexicalClass = env.lexicalContainerClass();
             if (!isActorLexicalBoundary(lexicalClass)) return;
@@ -14055,7 +14096,6 @@ public final class OresEvalRootNode extends RootNode {
             if (name.equals("init")) {
                 throw new IllegalArgumentException("pkg::init is a runtime lifecycle hook");
             }
-            requireExplicitClassCallableImport(env, name);
             Ast.FunctionDecl fn = findQualifiedFunction(Parser.ROOT_MODULE + "." + name, arity);
             if (fn == null || fn.actorKind() != Ast.ActorKind.NONE) {
                 throw new IllegalArgumentException(
@@ -14165,7 +14205,6 @@ public final class OresEvalRootNode extends RootNode {
                         ? plan.function()
                         : findFunction(directName.name(), call.arguments().size());
                 if (direct != null) {
-                    requireExplicitClassCallableImport(env, directName.name());
                     List<Object> args = evaluateArguments(call.arguments(), env);
                     return functionInvocation(direct, args);
                 }
@@ -15094,6 +15133,7 @@ public final class OresEvalRootNode extends RootNode {
                 if (name.name().equals("stdio")) return new StdioFacade(context);
                 if (name.name().equals("std")) return new StdFacade(context);
                 if (name.name().equals("fs") || name.name().equals("File")) return new FileSystemFacade(context);
+                if (dev.oreslang.runtime.HostOperations.mayUse(name.name(), codeUnitId)) return new HostFilesFacade(context);
                 if (name.name().equals("network") || name.name().equals("net")) return new NetworkFacade(context);
                 if (name.name().equals("http")) return new HttpFacade(context);
                 if (name.name().equals("env")) return new EnvFacade(context);
@@ -15193,7 +15233,6 @@ public final class OresEvalRootNode extends RootNode {
                 if (imported != Env.MISSING) return imported;
                 Ast.FunctionDecl fn = findSingleFunction(name.name());
                 if (fn != null) {
-                    requireExplicitClassCallableImport(env, name.name());
                     if (fn.actorKind() != Ast.ActorKind.NONE) {
                         throw new IllegalArgumentException("actor callable " + fn.name()
                                 + " is an actor entry point, not a first-class callable value");
@@ -15406,17 +15445,7 @@ public final class OresEvalRootNode extends RootNode {
                     return null;
                 }
                 if (runtime.operation().equals("typeof")) return typeInfoOf(value);
-                if (runtime.operation().equals("propagate")) {
-                    if (value instanceof ResultValue result) {
-                        if (result.ok()) return result.value();
-                        throw new ReturnSignal(result);
-                    }
-                    if (value instanceof OptionValue option) {
-                        if (option.present()) return option.value();
-                        throw new ReturnSignal(option);
-                    }
-                    throw new IllegalStateException("'?' reached a value that is not a Result or Option");
-                }
+                if (runtime.operation().equals("propagate")) return propagate(value);
                 if (runtime.operation().equals("detach")) {
                     // `do task`: the root program joins detached tasks before shutdown.
                     context.registerDetachedTask(value);
@@ -16348,6 +16377,20 @@ public final class OresEvalRootNode extends RootNode {
                 return switch (name) {
                     case "read_line" -> (Invokable) stdin::readLine;
                     default -> throw new IllegalArgumentException("unknown stdin member " + name);
+                };
+            }
+            if (receiver instanceof HostFilesFacade) {
+                return switch (name) {
+                    case "read_text" -> (Invokable) args -> {
+                        requireOne(args, "host_fs.read_text");
+                        return context.hostFiles().readText(requireString(args.getFirst(), "host_fs.read_text path"));
+                    };
+                    case "write_text" -> (Invokable) args -> {
+                        requireTwo(args, "host_fs.write_text");
+                        return context.hostFiles().writeText(requireString(args.get(0), "host_fs.write_text path"),
+                                requireString(args.get(1), "host_fs.write_text text"));
+                    };
+                    default -> throw new IllegalArgumentException("unknown host operation host_fs." + name);
                 };
             }
             if (receiver instanceof FileSystemFacade fs) {
@@ -21292,6 +21335,9 @@ public final class OresEvalRootNode extends RootNode {
             Objects.requireNonNull(object, "object");
         }
 
+        @Override public boolean terminalRequestFailure() {
+            return dev.oreslang.ast.ProtocolActor.isSession(object.klass);
+        }
         @Override public boolean serialReceive() {
             return object.klass.actorConcurrency().serialReceive();
         }
@@ -22129,6 +22175,8 @@ public final class OresEvalRootNode extends RootNode {
         return args.stream().map(value -> (Object) requireString(value, "I/O argument")).toList();
     }
 
+    /** What std/fs.atto of the shared library calls. See HostOperations. */
+    private record HostFilesFacade(OresContext context) { }
     private record FileSystemFacade(OresContext context) {
         private Object readText(List<Object> args) {
             return NativeIo.readText(context, requireStringArg(args, "fs.read_text"));
