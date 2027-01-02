@@ -295,10 +295,21 @@ public final class HttpReceiveAotCompiler {
      * replaces {@link #CODE_PLACEHOLDER} with the class digest.
      */
     static String upgradeHooks(Ast.ClassDecl actor, String messageType, String resultType) {
+        if (!actor.migrations().isEmpty()) throw unsupported("upgrade blocks of " + actor.name());
+        return upgradeHooks(actor, messageType, resultType, List.of());
+    }
+
+    /** @param computed the Java cases that give each field which a block computes, as {@code "INDEX FIELD" -> value;} over {@code from} */
+    static String upgradeHooks(Ast.ClassDecl actor, String messageType, String resultType, List<String> computed) {
         boolean stateful = !actor.sealedStateFields().isEmpty();
         String fields = actor.sealedStateFields().stream().map(field ->
                 "new CompiledActorUpgradeV1.Field(" + quote(field.name()) + ", " + quote(scalarType(field)) + ", "
                         + field.rebindable() + ", " + scalarLiteral(field) + ")")
+                .collect(java.util.stream.Collectors.joining(", "));
+        String blocks = actor.migrations().stream().map(block -> "new CompiledActorUpgradeV1.Block(" + block.reverse() + ", java.util.List.of("
+                + block.header().stream().map(field -> "java.util.Map.entry(" + quote(field.name()) + ", " + quote(field.type()) + ")")
+                        .collect(java.util.stream.Collectors.joining(", "))
+                + "), java.util.Set.of(" + quoted(block.computed()) + "), java.util.Set.of(" + quoted(block.dropped()) + "))")
                 .collect(java.util.stream.Collectors.joining(", "));
         String rebuild = stateful
                 ? "return new State(context.self().id(), UPGRADE.%s);"
@@ -306,7 +317,10 @@ public final class HttpReceiveAotCompiler {
         return """
 
                     private static final CompiledActorUpgradeV1 UPGRADE = new CompiledActorUpgradeV1(
-                            %s, "%s", ActorRuntime.ActorKind.%s, %s, %s, %s, %s, java.util.List.of(%s));
+                            %s, "%s", ActorRuntime.ActorKind.%s, %s, %s, %s, %s, java.util.List.of(%s), java.util.List.of(%s));
+                    private Object computed(int block, String field, java.util.Map<String, Object> from) {
+                        %s
+                    }
                     @Override public ActorRuntime.SourceUpgradeIdentity upgradeIdentity(String type) {
                         return UPGRADE.identity(type);
                     }
@@ -327,11 +341,22 @@ public final class HttpReceiveAotCompiler {
                             String fromDescriptor, byte[] snapshot, ActorRuntime.ActorContext<Object> context) {
                         %s
                     }
+                    @Override public byte[] downgradeActorState(String type,
+                            String toDescriptor, byte[] snapshot, ActorRuntime.ActorContext<Object> context) {
+                        return UPGRADE.downgrade(type, image, toDescriptor, snapshot, this::computed, context);
+                    }
                 """.formatted(quote(actor.name()), CODE_PLACEHOLDER, actor.actorKind().name(),
                 actor.actorConcurrency().serialReceive(), actor.actorConcurrency().unaryHttp(),
-                quote(messageType), quote(resultType), fields, stateful ? "state.state()" : "null",
+                quote(messageType), quote(resultType), fields, blocks, computed.isEmpty() ? NO_ASSIGNMENT
+                        : "return switch (block + \" \" + field) {\n" + String.join("\n", computed) + "\ndefault -> " + NO_ASSIGNMENT + "\n};", stateful ? "state.state()" : "null",
                 rebuild.formatted("restore(type, image, snapshot, context)"),
-                rebuild.formatted("migrate(type, image, fromDescriptor, snapshot, context)"));
+                rebuild.formatted("migrate(type, image, fromDescriptor, snapshot, this::computed, context)"));
+    }
+
+    private static final String NO_ASSIGNMENT = "throw new IllegalStateException(\"no such assignment\");";
+
+    private static String quoted(List<String> names) {
+        return names.stream().map(StaticJavaAotSupport::quote).collect(java.util.stream.Collectors.joining(", "));
     }
 
     private static String scalarType(Ast.ProtectedStateField field) {

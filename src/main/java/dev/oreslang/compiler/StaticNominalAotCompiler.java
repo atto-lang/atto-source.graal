@@ -359,7 +359,8 @@ public final class StaticNominalAotCompiler {
 
         /** Compiles a method of the actor and gives the Java call of it. */
         String call(Ast.MethodDecl method, String... arguments) {
-            StringJoiner all = new StringJoiner(", ").add("state");
+            StringJoiner all = new StringJoiner(", ");
+            if (!method.isStatic()) all.add("state");
             for (String argument : arguments) all.add(argument);
             Callable callable = new Callable(module, actor, null, method, null);
             if (method.suspends()) return compiler.frameCode(compiler.lowerWaiting(callable), all.toString());
@@ -2181,6 +2182,16 @@ public final class StaticNominalAotCompiler {
                     Value value = expression(call.arguments().getFirst(), false, depth + 1);
                     if (!scalar(value.type)) throw unsupported("only int, bool and String can be printed");
                     return copy(VOID, "host.println(String.valueOf(" + value.code + "))");
+                }
+                if (name.name().equals("Integer") && !declares("Integer")) {
+                    List<Value> both = exactArguments(call, depth, INT, INT);
+                    String left = both.get(0).code, right = both.get(1).code;
+                    return copy(INT, switch (member.member()) {
+                        case "div_trunc" -> ARITHMETIC + "divTrunc(" + left + ", " + right + ")";
+                        case "rem", "mod" -> ARITHMETIC + member.member() + "(" + left + ", " + right + ")";
+                        case "bit_xor" -> "(" + left + " ^ " + right + ")";
+                        default -> throw unsupported("Integer." + member.member());
+                    });
                 }
                 ClassId klass = classByName(callable.module, name.name(), false);
                 if (klass != null) return invoke(method(klass, member.member(), call.arguments().size(), true), null, call.arguments(), tail, depth);
