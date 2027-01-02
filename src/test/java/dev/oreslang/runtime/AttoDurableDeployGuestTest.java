@@ -507,6 +507,101 @@ final class AttoDurableDeployGuestTest {
         assertEquals(List.of(), reports);
     }
 
+    private List<String> records() throws IOException {
+        try (var files = Files.list(base.folder.resolve("store"))) {
+            return files.map(file -> file.getFileName().toString()).filter(name -> name.endsWith(".record")).sorted().toList();
+        }
+    }
+
+    /** The process ends while this share of the shards runs a version that nobody promoted. */
+    private void endDuringATrial(int percent) throws Exception {
+        List<String> keys = IntStream.range(0, 30).mapToObj(i -> "k" + i).toList();
+        String[] v2 = image("v2");
+        endProcess();
+        process("build-1", null, () -> { });
+        ran(keys, 1, 7);
+        stage(0, "v2");
+        assertEquals(List.of("counters+" + v2[1] + ".record"), records());
+        operate(0, "traffic", "--percent", "" + percent);
+        int share = (SHARDS * percent + 99) / 100;
+        until("moved", () -> onNew() == share);
+        for (String key : keys) h.tell(key, "m2", 1L);
+        until("message 2", () -> keys.stream().allMatch(key -> h.out(key).size() == 2));
+        endProcess();
+        Files.delete(Path.of(v2[0]));
+
+        process("build-1", null, () -> { });
+        assertEquals("host", field(ask("inspect"), "stable"));
+        assertEquals(0, onNew());
+        for (String key : keys) h.tell(key, "m3", 1L);
+        until("they go on", () -> keys.stream().allMatch(key -> !h.out(key).isEmpty()));
+        for (String key : keys) assertTrue(h.out(key).getLast().startsWith("m3/0=303"), h.out(key)::toString);
+        until("it leaves", () -> h.table.nodes().equals(Set.of("a", "b")) && field(ask("inspect"), "images").equals("0"));
+        endProcess();
+        assertEquals(List.of(), records());
+
+        process("build-1", null, () -> { });
+        assertEquals(Set.of("a", "b"), h.table.nodes());
+        ran(keys.subList(0, 1), 4, h.table.shardOf(keys.getFirst()) < share ? 5 : 7);
+        assertEquals(List.of(), reports);
+    }
+
+    @Test void keysSavedByAVersionThatWasBeingTriedGoOnAfterACrash() throws Exception { endDuringATrial(100); }
+    @Test void aCrashAtAPartOfTheTrafficLeavesNoKeyBehind() throws Exception { endDuringATrial(30); }
+    @Test void aCrashBeforeAnyTrafficLeavesNothingBehind() throws Exception { endDuringATrial(0); }
+
+    @Test void aTrialOnTopOfAPromotedVersionEndsWithTheProcess() throws Exception {
+        List<String> keys = IntStream.range(0, 30).mapToObj(i -> "k" + i).toList();
+        endProcess();
+        process("build-1", null, () -> { });
+        ran(keys, 1, 7);
+        stage(0, "v2");
+        operate(0, "traffic", "--percent", "100");
+        until("moved", () -> onNew() == SHARDS);
+        operate(0, "promote");
+        assertEquals(List.of("counters.record"), records(), "a recorded promotion ends the trial");
+        ran(keys, 2, 1);
+        until("the built-in version leaves", () -> h.table.nodes().size() == 2);
+        stage(0, "crash");
+        operate(0, "traffic", "--percent", "30");
+        assertEquals(2, records().size());
+        endProcess();
+
+        process("build-1", null, () -> { });
+        assertEquals(SHARDS, onNew());
+        ran(keys, 3, 1);
+        until("both others leave", () -> h.table.nodes().size() == 2 && field(ask("inspect"), "images").equals("1"));
+        endProcess();
+        assertEquals(List.of("counters.record"), records());
+        assertEquals(List.of(), reports);
+    }
+
+    @Test void aTriedVersionThatIsGoneIsReportedAndCanBeStagedAgain() throws Exception {
+        List<String> keys = IntStream.range(0, 30).mapToObj(i -> "k" + i).toList();
+        String[] v2 = image("v2");
+        endProcess();
+        process("build-1", null, () -> { });
+        ran(keys, 1, 7);
+        stage(0, "v2");
+        operate(0, "traffic", "--percent", "100");
+        until("moved", () -> onNew() == SHARDS);
+        ran(keys, 2, 1);
+        endProcess();
+        Files.delete(base.folder.resolve("store").resolve(v2[1] + ".image"));
+
+        process("build-1", null, () -> { });
+        assertEquals(1, reports.size(), reports::toString);
+        assertTrue(reports.getFirst().contains("cannot be taken back"), reports::toString);
+        for (String key : keys) h.tell(key, "m3", 1L);
+        for (String key : keys) h.awaitStopped(key);
+        assertEquals(List.of("counters+" + v2[1] + ".record"), records());
+        stage(0, "v2");
+        operate(0, "traffic", "--percent", "100");
+        until("moved", () -> onNew() == SHARDS);
+        operate(0, "promote");
+        assertEquals(List.of("counters.record"), records());
+    }
+
     @Test void signedVersionsOfSavedActorsSurviveARestart() throws Exception {
         List<String> keys = IntStream.range(0, 10).mapToObj(i -> "k" + i).toList();
         AttoDeployTestKey ours = new AttoDeployTestKey("counters"), theirs = new AttoDeployTestKey("counters");
@@ -614,6 +709,37 @@ final class AttoDurableDeployGuestTest {
         operate(0, "abort");
         h.awaitOut("k", "m1/0=1015"); // 5: the new version made this actor, and it was converted back
         until("unloaded", () -> field(ask("inspect"), "images").equals("0"));
+    }
+
+    /** Such a message may have the cure for its failure in the new version. */
+    @Test void actorsThatStoppedOnTheOldVersionGoOnAfterAPromote() throws Exception {
+        h.store.failBeforeCommit = true;
+        h.tell("k", "m1", 1L);
+        h.awaitStopped("k");
+        stage(0, "v2");
+        operate(0, "traffic", "--percent", "100");
+        until("moved", () -> onNew() == SHARDS);
+        h.tell("other", "m1", 1L);
+        h.awaitOut("other", "m1/0=1010");
+        assertEquals(KeyState.STOPPED, h.status("k").state(), "not while the new version is tried");
+        operate(0, "promote");
+        h.awaitOut("k", "m1/0=1010");
+        h.awaitOut("other", "m1/0=1010");
+        assertEquals("0", field(ask("inspect"), "stable_unhealthy"));
+    }
+
+    @Test void actorsThatStoppedOnTheOldVersionGoOnAfterACanary() throws Exception {
+        h.store.failBeforeCommit = true;
+        h.tell("k", "m1", 1L);
+        h.awaitStopped("k");
+        stage(0, "v2");
+        String[] id = issue();
+        assertEquals(0, status(ask("canary-start", "counters", id[0], id[1], field(ask("inspect"), "epoch"), "10000", "1,60000,0")));
+        until("moved", () -> onNew() == SHARDS);
+        assertEquals(KeyState.STOPPED, h.status("k").state(), "not while the new version is tried");
+        h.tell("other", "m1", 1L);
+        until("promoted", () -> field(ask("inspect"), "canary").equals("promoted"));
+        h.awaitOut("k", "m1/0=1010");
     }
 
     @Test void aRollbackDoesNotWaitForAMessageThatNeverEnds() throws Exception {
