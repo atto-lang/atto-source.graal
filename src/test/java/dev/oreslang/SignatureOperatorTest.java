@@ -43,6 +43,26 @@ final class SignatureOperatorTest {
         assertTrue(refusal(source).contains("E_SIGNATURE"), source);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"take!", "borrow!", "share!", "copy!", "move!", "copy!!"})
+    void callableTypesAndPipeParametersGiveTheOwnershipDiagnostic(String operator) {
+        for (String source : List.of(
+                "fnc f(fnc(" + operator + " Item) => int callback): int { return 1; }",
+                "fnc f(fnc(int, " + operator + " Item) => int callback): int { return 1; }",
+                "fnc f(): int { val reader = |" + operator + " Item item| -> 1; return 1; }",
+                "fnc f(): int { val reader = |int i, item: " + operator + " Item| -> i; return 1; }")) {
+            assertTrue(refusal(source).contains("E_SIGNATURE"), source);
+        }
+    }
+
+    @Test void aCallInTheLambdaBodyCanStillLendAnArgument() {
+        assertDoesNotThrow(() -> Parser.parse(ITEM + """
+                fnc apply(fnc(Item) => int callback): int { return callback(new Item()); }
+                fnc read(Item item): int { return item.x; }
+                fnc main(): int { return apply(|Item item| -> read(borrow! item)); }
+                """));
+    }
+
     @Test void theReplacementsAndTheCallSiteOperatorsAreAccepted() {
         assertDoesNotThrow(() -> TypeChecker.check(Parser.parse(ITEM + """
                 fnc read(Item item): int { return item.x; }

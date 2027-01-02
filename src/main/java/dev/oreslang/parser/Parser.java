@@ -7347,6 +7347,7 @@ public final class Parser {
         List<Ast.TypeRef> params = new ArrayList<>();
         if (!check(RPAREN)) {
             do {
+                refuseSignatureOperator();
                 Ast.TypeRef paramType = parseEnclosedTypeRef();
                 if (check(IDENT)) advance(); // optional documentation-only parameter name
                 params.add(paramType);
@@ -16348,6 +16349,7 @@ public final class Parser {
         List<Ast.Param> params = new ArrayList<>();
         if (!check(PIPE) || looksLikePipeCallableType()) {
             do {
+                refuseSignatureOperator();
                 // Bare 'mut s' changes the local parameter binding, whereas
                 // 'borrow mut s' is a fixed, exclusive mutable-borrow view.
                 // Both shorthand forms need a contextual callable signature to
