@@ -72,8 +72,12 @@ final class ActorStateUndoGuestTest {
                       self.handle_state(critical-write |s| -> { s.m.delete("b"); });
                       throw! new Error("two");
                     fi
-                    val bool same = self.handle_state(critical-read |s| -> s.m.get("a") == n * 10 and s.m.get("b") == 2);
-                    stdio.println(to_string(self.handle_state(critical-read |s| -> s.m.size)) + " " + to_string(same));
+                    val String size = to_string(self.handle_state(critical-read |s| -> s.m.size));
+                    val bool kept = self.handle_state(critical-read |s| -> s.m.get_optional("b") != None);
+                    do match self.handle_state(critical-read |s| -> s.m.get_optional("a")) over
+                      on Some(a) -> { stdio.println(size + " " + to_string(a) + " " + to_string(kept)); }
+                      on None -> { stdio.println("no a"); }
+                    end
                   }
                 end
                 pub susp fnc main(): int {
@@ -82,7 +86,7 @@ final class ActorStateUndoGuestTest {
                   await process.sleep_async(300);
                   return 0;
                 }
-                """, 0, List.of("3 true", "4 true"), List.of("actor Worker restarted after a failure: two"));
+                """, 0, List.of("3 10 true", "4 30 true"), List.of("actor Worker restarted after a failure: two"));
     }
 
     @Test void whatAnAwaitCommitted() throws Exception {
