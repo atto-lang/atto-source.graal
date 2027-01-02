@@ -29,6 +29,20 @@
       ]
     }
   ],
+  "reflection": [
+    {
+      "type": "java.lang.Long",
+      "methods": [
+        {
+          "name": "sum",
+          "parameterTypes": [
+            "long",
+            "long"
+          ]
+        }
+      ]
+    }
+  ],
   "resources": [
     {
       "module": "dev.oreslang",

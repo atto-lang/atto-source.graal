@@ -106,4 +106,16 @@ final class ConditionalCleanupGuestTraceTest {
                     "P" + first + "i2i1a2a1J" + "P" + second + "i2i1a2a1KM");
         }
     }
+
+    @Test void selectedElifYieldsItsLastExpression() throws Exception {
+        run("""
+                pub fnc main(): int {
+                    const int x = if false then 0 elif true then
+                        const int n = 20;
+                        n + 22
+                    else 5 fi;
+                    return x;
+                }
+                """, 42, "");
+    }
 }
