@@ -10,8 +10,8 @@ end
 
 pub susp fnc main() -> int {
     val calculator = await spawn Calculator();
-    val left = calculator.ask(new Add(20));
-    val right = calculator.request(new Add(41));
+    val left = calculator.send(new Add(20));
+    val right = calculator.send(new Add(41));
     val second = await right;
     val first = await left;
     stop! calculator;
