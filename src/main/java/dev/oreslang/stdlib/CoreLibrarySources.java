@@ -88,13 +88,11 @@ public final class CoreLibrarySources {
      */
     private static final Set<String> UNSELECTABLE_STD_SOURCES = Set.of(
             "actor/future.atto",
-            "actor/guest_edges.atto",
             "actor/guest_namespace_only.atto",
-            "actor/guest_smoke.atto",
             "actor/policy.atto",
             "actor_event_sourcing.atto",
             "actors/durable_actors.atto",
-            "analysis/layout_advice.ores",
+            "analysis/layout_advice.atto",
             "behavior/statechart.ores",
             "core/atomic.atto",
             "core/borrow_ranges.atto",
