@@ -14467,7 +14467,8 @@ public final class TypeChecker {
         // The parser adds the prelude Error class only to programs that
         // construct one. Naming it in a signature must not change its traits:
         // it holds one owned string, so it moves between task domains.
-        if (klass == null && named.name().equals("Error") && named.arguments().isEmpty()) {
+        // The error of a request holds only what went wrong.
+        if (klass == null && Set.of("Error", "RequestError").contains(named.name()) && named.arguments().isEmpty()) {
             return new AutoTraitRules.Capabilities(true, false, false);
         }
         if (klass == null || klass.actorKind() != Ast.ActorKind.NONE) {
