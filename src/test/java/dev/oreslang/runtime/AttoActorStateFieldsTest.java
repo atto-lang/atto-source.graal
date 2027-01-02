@@ -296,7 +296,7 @@ final class AttoActorStateFieldsTest {
     private static String counter(String fields, String output, int salt) {
         return """
                 define serial actor Counter as
-                  %s
+                  state { %s }
                   on_start(): void {
                     self.handle_state(critical-write |s| -> { s.count = 5; });
                     return;

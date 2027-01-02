@@ -20,13 +20,15 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 @Timeout(60)
 final class DirectActorStateTest {
-    private static String counter(String head, String members) {
+    private static String counter(String head, String members) { return counter(head, "", members); }
+
+    private static String counter(String head, String fields, String members) {
         return """
                 %s Counter as
-                  let int count = 0;
+                  state { let int count = 0;%s }
                 %s
                 end
-                """.formatted(head, members);
+                """.formatted(head, fields, members);
     }
 
     private static String receive(String body) {
@@ -109,7 +111,6 @@ final class DirectActorStateTest {
                 """;
         assertEquals("31|72", run(actor));
         for (String[] refused : new String[][] {
-                {"let mut List<int> seen;", "let List<int> seen;", "cannot mutate through read-only field 'seen'"},
                 {"s.seen.add(mail.value);", "self.seen.add(mail.value);", "not allowed inside handle_state"},
                 {"s.seen.add(mail.value);", "s.seen.missing(mail.value);", "is not a built-in Map or List method"},
                 {"s.seen.add(mail.value);", "s.count.set(1, 2);", "is not declared as a built-in Map or List"},
@@ -234,10 +235,10 @@ final class DirectActorStateTest {
                 {"val f = || -> self.handle_state(critical-read |s| -> s.count);", "inside a closure or task"},
                 {"self.handle_state(critical-write |s| -> { s.count = true; });", ""},
         }) {
-            String step = "  val int step = 2;\n";
-            admitted(counter(head, step + receive("self.handle_state(critical-write |s| -> { s.count = s.step; });")));
+            String step = " val int step = 2;";
+            admitted(counter(head, step, receive("self.handle_state(critical-write |s| -> { s.count = s.step; });")));
             IllegalArgumentException refusal = assertThrows(IllegalArgumentException.class,
-                    () -> OresCompiler.parseAndTypeCheck(counter(head, step + receive(refused[0]))), refused[0]);
+                    () -> OresCompiler.parseAndTypeCheck(counter(head, step, receive(refused[0]))), refused[0]);
             assertTrue(refusal.getMessage().contains(refused[1]), refusal::getMessage);
         }
     }

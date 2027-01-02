@@ -28,7 +28,7 @@ final class DeclaredStateEffectTest {
 
     @Test
     void aHookMayDeclareTheGuardsItUses() {
-        for (String[] hooks : new String[][] {{"", ""}, {"using state.write", ""},
+        for (String[] hooks : new String[][] {{"", ""}, {"using state.write", "using state.read, state.write"},
                 {"using state.read, state.write", "using state.write, state.read"}}) {
             String source = actor(hooks[0], hooks[1]);
             assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck(source), source);

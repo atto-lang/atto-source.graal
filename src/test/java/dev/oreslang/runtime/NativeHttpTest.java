@@ -509,8 +509,10 @@ class NativeHttpTest {
         for (String kind : List.of("actor", "isoactor")) {
             String output = run("""
                 define serial %s Worker as
-                  let int uses = 0;
-                  let String previous = "";
+                  state {
+                    let int uses = 0;
+                    let String previous = "";
+                  }
                   susp receive(ActorMail<String> mail): void {
                     if self.handle_state(critical-read |s| -> s.previous) != ""; then
                       try { http.claim(self.handle_state(critical-read |s| -> s.previous)); stdio.println("STALE TOKEN ACCEPTED"); }
@@ -717,8 +719,10 @@ class NativeHttpTest {
         for (String kind : List.of("actor", "isoactor")) {
             String output = run("""
                 define serial %s Worker as
-                  let bool receiving = false;
-                  val String identity = process.unique_id();
+                  state {
+                    let bool receiving = false;
+                    val String identity = process.unique_id();
+                  }
                   susp receive(ActorMail<String> mail): void {
                     val request = http.claim(mail.value);
                     if self.handle_state(critical-read |s| -> s.receiving); then

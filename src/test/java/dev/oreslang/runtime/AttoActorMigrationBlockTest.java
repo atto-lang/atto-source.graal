@@ -137,7 +137,7 @@ final class AttoActorMigrationBlockTest {
                   }
                 end
                 """ + MAIN;
-        String old = "define serial actor Counter as\n  let int level = 0;\n  let String name = \"a\";\n\n"
+        String old = "define serial actor Counter as\n  state { let int level = 0; let String name = \"a\"; }\n\n"
                 + receive.formatted("self.handle_state(critical-write |s| -> { s.level = s.level + mail.value; });\n"
                 + "    self.send(self.handle_state(critical-read |s| -> s.level));");
         String blocks = """
@@ -160,9 +160,8 @@ final class AttoActorMigrationBlockTest {
                 self.send(self.handle_state(critical-read |s| ->
                       if s.level && s.label eq "high" then mail.value + 40
                       elif s.label eq "a" then mail.value + 20 else 0 fi));""");
-        String plain = "let bool level = false;\n  let String label = \"b\";";
         String sealed = "state {\n    let bool level: false\n    let String label: \"b\"\n  }";
-        for (String state : List.of(plain, sealed)) {
+        for (String state : List.of(sealed, "state { let bool level; let String label = \"b\"; }\n  on_start(): void { self.handle_state(critical-write |s| -> { s.level = false; }); return; }")) {
             try (var host = new AttoActorCohortGuestTest.Host()) {
                 var v1 = host.link("v1.atto", old);
                 var v2 = host.link("v2.atto", next.formatted(state));
@@ -386,7 +385,7 @@ final class AttoActorMigrationBlockTest {
     /** Only plain data is a type without authority; everything else stays isolated. */
     @Test
     void anActorUsesOnlyPlainDataFromItsFile() {
-        String actor = "define %s Keeper as\n  let %s held = %s;\n  receive(ActorMail<int> mail): void { return; }\nend\n";
+        String actor = "define %s Keeper as\n  state { let %s held = %s; }\n  receive(ActorMail<int> mail): void { return; }\nend\n";
         String isolated = "cannot use same-file";
         refused("define enum Kept as\n  None = 1\n  Some: List<int> = 2\nend\n"
                 + actor.formatted("actor", "Kept", "Kept.None"), isolated);

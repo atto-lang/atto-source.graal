@@ -139,7 +139,7 @@ final class ActorRefInEnumOwnershipTest {
         String source = TYPES + "define enum Bad { None, Peer { to: ActorRef<Box> } }\n"
                 + "define enum Lent { None, Peer { to: borrow ActorRef<Log> } }\ndefine " + kind + """
                  Hub as
-                  let %s held = %s;
+                  state { let %s held = %s; }
                   receive(ActorMail<int> mail): void {
                     val a = self.handle_state(critical-read |s| -> s.held);
                     self.handle_state(critical-write |s| -> { s.held = a; });

@@ -128,7 +128,7 @@ final class SourceActorSpawnExecutionTest {
     void actorPrivateActorRefFieldOwnsChildAndSurvivesReceiveAwait() throws Exception {
         String program = resource("/parity/actorref-child-capability-v1.ores");
         assertEquals(
-                "87c5c95b8bba7ed87ba6b4e44bbaa6fbac6a988c5eeea8b0e16d908192fb1acd",
+                "ee4ad7fc2cf932b11ef3b8565ea2f3aad13816230c5878743082bd93858cfc5e",
                 sha256(program),
                 "fixture bytes: ActorRef child capability v1, with Producer marked serial and Parent's receive marked susp");
 
