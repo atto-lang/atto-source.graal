@@ -526,6 +526,8 @@ public final class CapabilityChecker {
                 checkExpr(runtime.arguments().getFirst(), policy);
                 return;
             }
+            // Denied or missing, it is "": the permission of the program decides at run time.
+            if (runtime.operation().equals(dev.oreslang.compiler.FileConstants.ENVIRONMENT)) return;
             if (!Set.of("copy", "copy!!", "$binding_transfer", "take", "borrow", "share", "cooperate", "fail",
                     "throw", "raise", "panic", "recover", "typeof", "detach", "propagate", Ast.VerifiedI64.CHECK_REFINEMENT).contains(runtime.operation())) {
                 throw new SecurityException(
