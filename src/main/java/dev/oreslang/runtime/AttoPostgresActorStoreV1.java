@@ -465,6 +465,11 @@ public final class AttoPostgresActorStoreV1 implements SharedDurableActorStore {
             // A lease that ends later than it can was made before the clock was set back.
             t.change("DELETE FROM atto_durable_processes WHERE " + TYPE + " AND (until_ms<=? OR until_ms>?+lease_ms)",
                     tenantId, workflowId, runId, now, now);
+            // Revoke every expired process, including shards outside a smaller
+            // replacement layout. Keep epoch rows so later growth cannot replay a claim.
+            t.change("UPDATE atto_durable_shards SET owner='' WHERE " + TYPE
+                    + " AND owner<>'' AND owner NOT IN (SELECT process FROM atto_durable_processes WHERE " + TYPE + ")",
+                    tenantId, workflowId, runId, tenantId, workflowId, runId);
             t.change("""
                     INSERT INTO atto_durable_processes (tenant,workflow,run,process,shards,until_ms,lease_ms) VALUES (?,?,?,?,?,?,?)
                     ON CONFLICT (tenant,workflow,run,process) DO UPDATE
