@@ -3294,6 +3294,7 @@ public final class Parser {
         List<Ast.MethodDecl> methods = new ArrayList<>();
         Ast.ConstructorDecl constructor = null;
         java.util.Set<String> deferredFinals = new java.util.LinkedHashSet<>();
+        boolean bareBlank = false;
 
         while (!check(classTerminator) && !check(EOF)) {
             List<Ast.Annotation> annotations = parseAnnotations();
@@ -3351,7 +3352,12 @@ public final class Parser {
                     || looksLikeTypeFirstClassField()) {
                 validateClassFieldModifiers(mods);
                 Ast.FieldDecl field = parseTypeFirstClassField(annotations, mods.visibility);
-                if (field.initializer() == null) deferredFinals.add(field.name());
+                // A bare .atto field follows the val dataflow rules. Only
+                // explicit finals and legacy fields need the prefix gate.
+                if (field.initializer() == null) {
+                    if (field.finalDeclaration() || !attoBlankFields) deferredFinals.add(field.name());
+                    else bareBlank = true;
+                }
                 fields.add(field);
                 continue;
             }
@@ -3417,6 +3423,8 @@ public final class Parser {
         // Newly admitted explicit deferred-final syntax is restricted to a
         // definite, straight-line initialization prefix. Do not mistake a
         // conditional/loop/deferred write or early return for initialization.
+        if (bareBlank && constructor == null)
+            throw error(previous(), "E_INIT: blank fields require an explicit constructor");
         if (!deferredFinals.isEmpty()) {
             if (constructor == null) throw error(previous(), "E_INIT: deferred final fields require an explicit constructor");
             java.util.Set<String> pending = new java.util.LinkedHashSet<>(deferredFinals);
@@ -5240,7 +5248,7 @@ public final class Parser {
             if (compileTimeOnly) {
                 throw error(previous(), "'final const' field '" + name + "' requires a constant initializer");
             }
-            return new Ast.FieldDecl(name, visibility, isFinal ? Ast.BindingKind.VAL : Ast.BindingKind.LET,
+            return new Ast.FieldDecl(name, visibility, isFinal || attoBlankFields ? Ast.BindingKind.VAL : Ast.BindingKind.LET,
                     type, annotations, null, mutableReferent, isFinal, false);
         }
         if (!match(COLON, EQUAL)) {
@@ -5254,7 +5262,7 @@ public final class Parser {
         // AttoLang v2: an omitted class-field binder means val, irrespective
         // of the referent's mutability. Historical unversioned .ores parsing
         // remains intentionally unchanged until an explicit migration.
-        Ast.BindingKind kind = isFinal || canonicalAttoSource || (attoBlankFields && initializer == null)
+        Ast.BindingKind kind = isFinal || canonicalAttoSource
                 ? Ast.BindingKind.VAL : Ast.BindingKind.LET;
         return new Ast.FieldDecl(name, visibility, kind, type, annotations, initializer,
                 mutableReferent, isFinal, compileTimeOnly);
