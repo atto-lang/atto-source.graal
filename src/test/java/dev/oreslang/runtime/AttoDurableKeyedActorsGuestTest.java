@@ -112,6 +112,10 @@ final class AttoDurableKeyedActorsGuestTest {
         @Override public Activation activate(Address a) { return real.activate(a); }
         @Override public boolean enqueue(Address a, Inbound m) { return real.enqueue(a, m); }
         @Override public void hibernate(Address a, long epoch) { real.hibernate(a, epoch); }
+        @Override public ReceiptPass beginReceiptPass(long now, long acceptedUntil) { return real.beginReceiptPass(now, acceptedUntil); }
+        @Override public ReceiptPass forgetReceipts(String t, String w, String r, ReceiptPass pass, int limit) {
+            return real.forgetReceipts(t, w, r, pass, limit);
+        }
         @Override public List<String> savedByOthers(String t, String w, String r, String generation, String after, int limit) {
             return real.savedByOthers(t, w, r, generation, after, limit);
         }
@@ -150,7 +154,7 @@ final class AttoDurableKeyedActorsGuestTest {
         final ExecutorService storage = Executors.newFixedThreadPool(4, task -> new Thread(task, "storage"));
         final Map<String, List<String>> outputs = new ConcurrentHashMap<>();
         final List<Node> nodes;
-        final AttoDurableKeyedActorsV1 table;
+        AttoDurableKeyedActorsV1 table;
 
         Host() throws Exception { this(COUNTER, 8); }
 
@@ -171,6 +175,17 @@ final class AttoDurableKeyedActorsGuestTest {
             }, newer == null ? null : link(contexts, "newer", newer).executor());
             open.add(this);
         }
+
+        /** The store without the faults, which are not for several processes. */
+        Host shared(String process, java.time.Duration lease) throws Exception {
+            table.close();
+            table = new AttoDurableKeyedActorsV1(sqlite, storage, "tenant", "test", "Counter", ActorRuntime.ActorKind.SHARED,
+                    IsolatePolicy.developer(), table.shardCount(), nodes, (key, id, value) ->
+                    outputs.computeIfAbsent(key, k -> Collections.synchronizedList(new ArrayList<>())).add(id + "=" + value))
+                    .share(process, lease);
+            return this;
+        }
+        int shards() throws RuntimeException { return table.shards().size(); }
 
         Status tell(String key, String id, Object message) throws Exception {
             return table.tell(key, id, message).get(60, TimeUnit.SECONDS);
@@ -221,6 +236,108 @@ final class AttoDurableKeyedActorsGuestTest {
         h.awaitOut("x", "m4/0=10");
         var reused = assertThrows(java.util.concurrent.ExecutionException.class, () -> h.tell("x", "m3", 99L));
         assertInstanceOf(IllegalArgumentException.class, reused.getCause());
+    }
+
+    @Test void oldReceiptsAreRemoved() throws Exception {
+        try (Host h = new Host()) { // for 7 days
+            for (int i = 1; i <= 300; i++) h.tell("x", "m" + i, 1L);
+            await(() -> h.out("x").size() == 300);
+            h.tell("y", "m1", 1L);
+            h.awaitOut("y", "m1/0=1");
+            h.store.failAcknowledge = true;
+            h.tell("y", "m2", 2L);
+            h.awaitStopped("y");
+            assertEquals(Status.DUPLICATE, h.tell("x", "m1", 1L));
+        }
+        open.clear();
+        Host h = new Host();
+        h.table.remember(java.time.Duration.ofMillis(1));
+        for (int i = 0; i < 6; i++) {
+            Thread.sleep(5);
+            h.tell("z", "m" + i, 1L);
+        }
+        // Telling y would also deliver the output that waits. So this looks at the file.
+        assertFalse(h.sqlite.enqueue(new DurableActorStore.Address("tenant", "test", "Counter", "y"),
+                new DurableActorStore.Inbound("m2", AttoDurableKeyedActorsV1.encode(2L))), "its output waits");
+        assertEquals(Status.OK, h.tell("y", "m3", 3L));
+        h.awaitOut("y", "m2/0=3", "m3/0=6");
+        for (int i = 6; i < 12; i++) {
+            Thread.sleep(5);
+            h.tell("z", "m" + i, 1L);
+        }
+        assertEquals(Status.OK, h.tell("y", "m2", 2L), "this ID is new again");
+        for (int i : new int[] {1, 256, 257, 300}) assertEquals(Status.OK, h.tell("x", "m" + i, 1L));
+        h.awaitOut("x", "m1/0=301", "m256/0=302", "m257/0=303", "m300/0=304");
+        h.awaitOut("y", "m2/0=3", "m3/0=6", "m2/0=8");
+    }
+
+    @Test void keysThatWereIdleForLongestAreDropped() throws Exception {
+        Host h = new Host();
+        h.table.keepIdle(2);
+        List<String> keys = new ArrayList<>();
+        for (int i = 0; keys.size() < 6; i++) if (h.table.shardOf("i" + i) == 0) keys.add("i" + i);
+        for (long round = 1; round <= 3; round++)
+            for (String key : keys) {
+                h.tell(key, "m" + round, round);
+                h.awaitOut(key, java.util.stream.LongStream.rangeClosed(1, round)
+                        .mapToObj(n -> "m" + n + "/0=" + (n * (n + 1) / 2)).toArray(String[]::new));
+            }
+        await(() -> keys.stream().filter(key -> active(h, key)).toList().equals(keys.subList(4, 6)));
+        h.tell(keys.get(4), "m4", 1L);
+        h.awaitOut(keys.get(4), "m1/0=1", "m2/0=3", "m3/0=6", "m4/0=7");
+        h.tell(keys.get(0), "m4", 1L);
+        h.awaitOut(keys.get(0), "m1/0=1", "m2/0=3", "m3/0=6", "m4/0=7");
+        await(() -> keys.stream().filter(key -> active(h, key)).toList().equals(List.of(keys.get(0), keys.get(4))));
+    }
+
+    private static boolean active(Host h, String key) {
+        return h.table.keyStatus(key).join().state() == AttoDurableKeyedActorsV1.KeyState.ACTIVE;
+    }
+
+    private static void until(BooleanSupplier done, Host... hosts) throws Exception {
+        for (long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60); !done.getAsBoolean(); Thread.sleep(1)) {
+            assertTrue(System.nanoTime() < deadline, "timed out");
+            for (Host host : hosts) host.table.shareShards().get(60, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test void processesShareTheShards() throws Exception {
+        var lease = java.time.Duration.ofMillis(600);
+        List<String> keys = java.util.stream.IntStream.range(0, 16).mapToObj(i -> "k" + i).toList();
+        Host a = new Host(COUNTER, 9).shared("a", lease), b = new Host(COUNTER, 9).shared("b", lease);
+        assertEquals(9, a.table.shareShards().get(60, TimeUnit.SECONDS).size());
+        assertEquals(List.of(), b.table.shareShards().get(60, TimeUnit.SECONDS));
+        // b accepts messages for shards of a, between those that a accepts.
+        for (String key : keys) {
+            a.tell(key, "m1", 1L);
+            b.tell(key, "m2", 2L);
+            a.tell(key, "m3", 3L);
+        }
+        until(() -> keys.stream().allMatch(key -> a.out(key).size() == 3), a);
+        for (String key : keys) assertEquals(List.of("m1/0=1", "m2/0=3", "m3/0=6"), a.out(key));
+
+        until(() -> a.shards() == 5 && b.shards() == 4 || a.shards() == 4 && b.shards() == 5, a, b);
+        Host other = new Host(COUNTER, 8).shared("c", lease);
+        var refused = assertThrows(java.util.concurrent.ExecutionException.class, () -> other.table.shareShards().get(60, TimeUnit.SECONDS));
+        assertTrue(refused.getCause().getMessage().contains("into 9 shards, not 8"), refused.toString());
+        other.close();
+        open.remove(other);
+
+        // a stands still, and its lease ends. b gets all, and a can save nothing more for the keys that b went on with.
+        for (String key : keys) b.tell(key, "m4", 4L);
+        until(() -> b.shards() == 9 && keys.stream().allMatch(key -> b.out(key).contains("m4/0=10")), b);
+        for (String key : keys) a.tell(key, "m5", 5L);
+        until(() -> keys.stream().allMatch(key -> b.out(key).contains("m5/0=15")), b);
+        for (String key : keys) {
+            assertEquals(List.of("m4/0=10", "m5/0=15"), b.out(key));
+        }
+
+        // It comes back, and ends. b does not wait for its lease.
+        until(() -> a.shards() >= 4 && b.shards() <= 5, a, b);
+        for (String key : keys) a.tell(key, "m6", 6L);
+        a.close();
+        open.remove(a);
+        until(() -> b.shards() == 9 && keys.stream().allMatch(key -> a.out(key).contains("m6/0=21") || b.out(key).contains("m6/0=21")), b);
     }
 
     @Test void anActorThatHoldsAReferenceCannotBeStored() throws Exception {
