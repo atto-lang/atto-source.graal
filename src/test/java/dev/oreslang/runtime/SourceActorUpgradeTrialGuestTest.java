@@ -262,16 +262,32 @@ final class SourceActorUpgradeTrialGuestTest {
         assertEquals("", printed.toString());
     }
 
+    private static void restoreProperty(String name, String previous) {
+        if (previous == null) System.clearProperty(name);
+        else System.setProperty(name, previous);
+    }
+
+    @org.junit.jupiter.api.parallel.ResourceLock(org.junit.jupiter.api.parallel.Resources.SYSTEM_PROPERTIES)
     @Test void mailOfAnUnfinishedStepThatTheEarlierCodeCannotReadIsCounted() throws Exception {
-        start(V1, V2.replace("ActorMail<int>", "ActorMail<String>").replace("mail.value == 3", "mail.value == \"3\"")
-                .replace("s.count + mail.value", "s.count + 1"));
+        // A host latch holds the sender inside a turn while the receiver must run four turns.
+        // Neither actor may have to wait for that same carrier. Configure only this test runtime.
+        String affinity = System.getProperty("ores.actor.affinity");
+        String workers = System.getProperty("ores.runtime.actor.shared.parallelism");
+        try {
+            System.setProperty("ores.actor.affinity", "none");
+            System.setProperty("ores.runtime.actor.shared.parallelism", "2");
+            start(V1, V2.replace("ActorMail<int>", "ActorMail<String>").replace("mail.value == 3", "mail.value == \"3\"")
+                    .replace("s.count + mail.value", "s.count + 1"));
+        } finally {
+            restoreProperty("ores.runtime.actor.shared.parallelism", workers);
+            restoreProperty("ores.actor.affinity", affinity);
+        }
+        assertEquals(2, actors.dispatcherConfig().sharedParallelism());
         assertEquals(5, answer(5L));
         toV2();
         var sent = new java.util.concurrent.CountDownLatch(1);
         var commit = new java.util.concurrent.CountDownLatch(1);
-        // This host-controlled sender deliberately blocks before committing. Give it a
-        // separate dispatcher so the upgrading actor can process failures even on one shared lane.
-        var sender = actors.spawnProgramActor(ActorRuntime.ActorKind.PRIVATE, new Code("sender", v1) {
+        var sender = actors.spawnProgramActor(ActorRuntime.ActorKind.SHARED, new Code("sender", v1) {
             @Override public void receiveActor(String type, ActorRuntime.ActorOwnedGuestState state,
                     ActorRuntime.ActorInboxMail<Object> mail, ActorRuntime.ActorContext<Object> on) throws Exception {
                 ref.send("late");
