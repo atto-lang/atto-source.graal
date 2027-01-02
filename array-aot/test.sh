@@ -23,5 +23,10 @@ mkdir classes
 "$jdk/bin/javac" --release 21 -proc:none -g:none -Xlint:all -Werror -d classes ./*.java
 "$jdk/bin/jar" --create --file guests.jar --main-class dev.oreslang.fp64.dense.Batch -C classes .
 # Only the compiled classes and java.base are available to the guest.
+sha256sum guests.jar > digest
+"$jdk/bin/java" -version
+echo 'JAR mode -Xint'
 "$jdk/bin/java" -Xint -Xverify:all --limit-modules java.base -jar guests.jar
+sha256sum --check digest
+echo 'JAR mode default'
 "$jdk/bin/java" -Xverify:all --limit-modules java.base -jar guests.jar
