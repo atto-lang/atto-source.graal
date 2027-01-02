@@ -550,6 +550,11 @@ public final class IncrementalCompiler {
         return new Ast.Program(program.namespace(), program.imports(), modules, program.exports());
     }
 
+    /** {@code Color} for an enum {@code paint.Color} of a module. */
+    private static String simpleName(Ast.EnumDecl enumeration) {
+        return enumeration.name().substring(enumeration.name().lastIndexOf('.') + 1);
+    }
+
     /** Qualifies a module under its alias, and records which parameter each function parameter came from. */
     private static Ast.ModuleDecl qualifyLinkedModule(
             String alias, String unitId, Ast.ModuleDecl module, Map<Ast.Param, Ast.Param> origins,
@@ -557,7 +562,8 @@ public final class IncrementalCompiler {
         Ast.ModuleDecl qualified = ForeignModuleQualifier.qualify(alias, module, pair);
         qualified = withDeclarations(qualified, qualified.declarations().stream()
                 .map(each -> each instanceof Ast.EnumDecl enumeration
-                        ? enumeration.importedAs(alias + "." + enumeration.name(), unitId) : each).toList());
+                        ? enumeration.importedAs(alias + "." + simpleName(enumeration),
+                                new Ast.EnumOrigin(unitId, enumeration.name())) : each).toList());
         for (int i = 0; i < module.declarations().size(); i++) {
             if (!(module.declarations().get(i) instanceof Ast.FunctionDecl original)) continue;
             var linked = (Ast.FunctionDecl) qualified.declarations().get(i);
@@ -628,6 +634,12 @@ public final class IncrementalCompiler {
                 for (Ast.ModuleDecl module : target.modules()) {
                     if (module.name().equals(name)) {
                         String alias = dev.oreslang.imports.ImportRules.localName(imported, name);
+                        String hidden = ImportedMemberScan.firstReference(
+                                program, alias, ImportedMemberScan.privateEnums(module));
+                        if (hidden != null) {
+                            throw new IllegalArgumentException("module '" + name + "' does not export '" + hidden
+                                    + "'; it is private to that module");
+                        }
                         if (result.putIfAbsent(alias, qualifyLinkedModule(alias, targetId, module, origins,
                                 BuiltInPairs.renamed(program, target))) != null) {
                             throw new IllegalArgumentException(
