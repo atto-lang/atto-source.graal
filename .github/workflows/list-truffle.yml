@@ -4,6 +4,8 @@ on:
     paths:
       - 'src/main/java/dev/oreslang/launcher/**'
       - 'src/main/java/dev/oreslang/parser/**'
+      - 'src/main/java/dev/oreslang/compiler/**'
+      - 'src/test/java/dev/oreslang/compiler/StrictListBuild*.java'
       - 'src/main/java/dev/oreslang/ast/**'
       - 'src/main/java/dev/oreslang/types/**'
       - 'src/main/java/dev/oreslang/nodes/ListGuest*.java'
