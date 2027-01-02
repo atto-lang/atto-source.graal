@@ -50,7 +50,7 @@ public final class CoreLibrarySources {
     // names support .ores as a compatibility alias (not a second resource).
     private static final Set<String> MIGRATED_STD_STEMS = Set.of(
             "core", "assert", "compute", "trace",
-            "http_wire", "actor_persistence");
+            "http_wire", "actor_persistence", "tensor");
 
     private static final Set<String> STD_SOURCES = Set.of(
             "core.atto", "testing.ores", "assert.atto", "trace.atto", "telemetry.atto",
@@ -78,7 +78,7 @@ public final class CoreLibrarySources {
             "sync.atto", "path_lexical.atto",
             "telemetry_otlp.atto",
             "metrics.atto", "json.atto", "zorde.atto",
-            "tensor.ores");
+            "tensor.atto");
 
     /**
      * Source units that ship under {@code stdlib/} but that no {@code std/}

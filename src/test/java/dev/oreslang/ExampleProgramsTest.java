@@ -43,7 +43,7 @@ final class ExampleProgramsTest {
 
     @Test
     void tensorLibraryCanBeImported(@TempDir Path directory) throws Exception {
-        assertEquals("ok\n", runWithLibrary(directory, "stdlib/tensor.ores", """
+        assertEquals("ok\n", runWithLibrary(directory, "stdlib/tensor.atto", """
                 import fnc can_broadcast_2d from './library';
 
                 pub routine main(): void {
