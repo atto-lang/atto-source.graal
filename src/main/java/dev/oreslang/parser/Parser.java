@@ -184,6 +184,7 @@ public final class Parser {
     private final AttoCallableVersion attoCallableVersion;
     /** Canonical AttoLang source rules, never guessed from a legacy filename. */
     private final boolean canonicalAttoSource;
+    private final boolean attoBlankFields;
     /** Whether the statements being read end at a "fi" of an enclosing "then" or "do". */
     private boolean insideKeywordArm;
     private boolean strictStaticTemplateKeys;
@@ -635,6 +636,12 @@ public final class Parser {
 
     private Parser(List<Token> tokens, AttoCallableVersion version, boolean canonicalAttoSource,
                    boolean singletonCheckOnly) {
+        this(tokens, version, canonicalAttoSource, singletonCheckOnly, canonicalAttoSource);
+    }
+
+    private Parser(List<Token> tokens, AttoCallableVersion version, boolean canonicalAttoSource,
+                   boolean singletonCheckOnly, boolean attoBlankFields) {
+        this.attoBlankFields = attoBlankFields;
         this.singletonCheckOnly = singletonCheckOnly;
         this.attoCallableVersion = version;
         this.canonicalAttoSource = canonicalAttoSource;
@@ -736,8 +743,15 @@ public final class Parser {
     }
 
     public static Ast.Program parse(String source) {
-        return new Parser(ContextualIntLowering.lower(
-                ClosedStructLowering.lower(ReactiveSignalLowering.scan(source)))).parseProgram();
+        return parseSourceUnit(source, "");
+    }
+
+    /** Keep the ordinary grammar while preserving blank-field semantics
+     * for a named .atto unit. Legacy and unversioned inputs are unchanged. */
+    public static Ast.Program parseSourceUnit(String source, String unitId) {
+        var scanned = ContextualIntLowering.lower(
+                ClosedStructLowering.lower(ReactiveSignalLowering.scan(source)));
+        return new Parser(scanned, null, false, false, unitId.endsWith(".atto")).parseProgram();
     }
 
     /** Explicit draft v1/v2 source grammar. This is a real parser entrypoint,
@@ -982,7 +996,7 @@ public final class Parser {
                     UnarySessionPreflight.declarations(tokens);
             if (ProtocolSessions.admits(protocol)) {
                 Parser clients = new Parser(ProtocolSessions.expand(protocol, tokens),
-                        attoCallableVersion, canonicalAttoSource, false);
+                        attoCallableVersion, canonicalAttoSource, false, attoBlankFields);
                 Ast.Program parsed = clients.parseProgram();
                 warnings.addAll(clients.warnings);
                 return ProtocolSessions.lower(protocol, parsed);
@@ -993,7 +1007,7 @@ public final class Parser {
             // Use the REAL Parser and source-local nominal class/interface AST;
             // never manufacture reply modes from user-supplied string maps.
             Ast.Program nominalAst = new Parser(withoutProtocol,
-                    attoCallableVersion, canonicalAttoSource, false).parseProgram();
+                    attoCallableVersion, canonicalAttoSource, false, attoBlankFields).parseProgram();
             ActorProtocolNominalResolverV1.resolve(protocol, nominalAst);
             // The declaration proof is not a runtime-owned affine handle,
             // a stream continuation, or a validated guest backend.
@@ -5265,7 +5279,7 @@ public final class Parser {
         // AttoLang v2: an omitted class-field binder means val, irrespective
         // of the referent's mutability. Historical unversioned .ores parsing
         // remains intentionally unchanged until an explicit migration.
-        Ast.BindingKind kind = isFinal || canonicalAttoSource
+        Ast.BindingKind kind = isFinal || canonicalAttoSource || (attoBlankFields && initializer == null)
                 ? Ast.BindingKind.VAL : Ast.BindingKind.LET;
         return new Ast.FieldDecl(name, visibility, kind, type, annotations, initializer,
                 mutableReferent, isFinal, compileTimeOnly);
