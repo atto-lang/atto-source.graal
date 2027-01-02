@@ -59,7 +59,17 @@ record PackageLock(String root, boolean offline, String usesDigest, Map<String, 
         Matcher head = HEAD.matcher(text);
         if (!head.lookingAt()) throw bad("is not in canonical form; regenerate it");
         if (!head.group(1).equals("1")) throw bad("has unsupported version '" + head.group(1) + "'");
-        requireId(head.group(2));
+        String[] roots = head.group(2).split(",", -1);
+        if (roots.length > 4) throw bad("lists more than four roots");
+        var names = new java.util.HashSet<String>();
+        String last = "";
+        for (String id : roots) {
+            requireId(id);
+            if (id.compareTo(last) <= 0 || !names.add(id.substring(0, id.lastIndexOf('@')))) {
+                throw bad("lists a root twice or out of order");
+            }
+            last = id;
+        }
         LinkedHashMap<String, Entry> packages = new LinkedHashMap<>();
         Matcher next = PACKAGE.matcher(text);
         int at = head.end();
