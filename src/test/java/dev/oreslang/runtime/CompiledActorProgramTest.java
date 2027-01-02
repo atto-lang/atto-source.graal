@@ -45,7 +45,7 @@ final class CompiledActorProgramTest {
                 catch (java.lang.reflect.InvocationTargetException failure) {
                     throw failure.getCause() instanceof Exception cause ? cause : failure;
                 }
-            }, new PrintStream(out, false, StandardCharsets.UTF_8), new PrintStream(err, false, StandardCharsets.UTF_8));
+            }, "", new PrintStream(out, false, StandardCharsets.UTF_8), new PrintStream(err, false, StandardCharsets.UTF_8));
             return new Result(status, out.toString(StandardCharsets.UTF_8).lines().toList(), err.toString(StandardCharsets.UTF_8));
         }
     }

@@ -266,6 +266,30 @@ final class CompiledActorDeployTest {
         assertFalse(Files.readString(errors).contains("went back"));
     }
 
+    /** The digest in the compiler's line that starts with this. */
+    private String compilerSays(String program, String start) throws Exception {
+        return ActorProgramAotCompiler.describe(source(program), Map.of()).lines().filter(line -> line.startsWith(start + "\t"))
+                .findFirst().orElseThrow().substring(start.length() + 1);
+    }
+
+    @Test void inspectSaysWhatCodeRuns() throws Exception {
+        Running running = start(PROGRAM.replace("ROUNDS", "20000"));
+        var operator = running.operator("Cart");
+        String before = operator.own("stable_code");
+        assertEquals(compilerSays(PROGRAM.replace("ROUNDS", "20000"), "actor\tCart"), before);
+        assertEquals(compilerSays(PROGRAM.replace("ROUNDS", "20000"), "main"), operator.field("main_code"));
+        assertEquals("", operator.own("candidate_code"));
+        operator.operate(0, "stage", stage(image(PROGRAM.replace(" v1 ", " v2 "), "Cart")));
+        String after = operator.own("candidate_code");
+        assertEquals(compilerSays(PROGRAM.replace("ROUNDS", "1").replace(" v1 ", " v2 "), "actor\tCart"), after);
+        assertNotEquals(before, after);
+        assertEquals(before, operator.own("stable_code"));
+        operator.operate(0, "traffic", "--percent", "100");
+        await(() -> operator.own("draining").equals("0"));
+        operator.operate(0, "promote");
+        assertEquals(after, operator.own("stable_code"));
+    }
+
     /** One actor whose first message takes a minute. */
     private static final String SLOW = """
             define serial actor Slow as
