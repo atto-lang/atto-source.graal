@@ -12098,6 +12098,8 @@ public final class Parser {
             } else {
                 // No name in the source can be this one, so the clauses cannot see it.
                 errorName = "$caught";
+                // An error class from another file extends Error, also when this file never names it.
+                usedPreludeProducts.add("Error");
                 catchBody = List.of(new Ast.ExprStmt(new Ast.RuntimeCallExpr("throw",
                         List.of(new Ast.NameExpr(errorName)))));
                 for (CatchClause clause : clauses.reversed()) {
