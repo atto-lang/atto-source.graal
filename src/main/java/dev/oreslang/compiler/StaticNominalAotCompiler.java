@@ -667,7 +667,9 @@ public final class StaticNominalAotCompiler {
                         .filter(method -> method.name().equals(slot.source.name()) && !method.isStatic()
                                 && method.parameters().size() == slot.params.size()
                                 && method.visibility() == Ast.Visibility.PUBLIC).toList();
-                if (candidates.size() != 1 || mutableSelf(candidates.getFirst()))
+                // The checked graph already validates inferred writers against the slot.
+                // A declared writer is valid only behind a writable interface method.
+                if (candidates.size() != 1 || mutableSelf(candidates.getFirst()) && !slot.source.mutableReceiver())
                     throw unsupported("unavailable checked interface implementation");
                 Code implementation = lower(new Callable(klass.module, klass, null, candidates.getFirst(), null));
                 if (!implementation.params.equals(slot.params) || !implementation.result.equals(slot.result))
@@ -2298,6 +2300,8 @@ public final class StaticNominalAotCompiler {
             if (value.type.kind == Kind.INTERFACE) {
                 InterfaceSlot slot = interfaceLayout(value.type.contract).methods.get(member.member() + "/" + call.arguments().size());
                 if (slot == null) throw unsupported("unknown checked interface method");
+                if (slot.source.mutableReceiver() && value.mode != ValueMode.OWNER)
+                    value = writablePlace(receiver);
                 List<Value> arguments = new ArrayList<>();
                 for (int index = 0; index < slot.params.size(); index++) {
                     Ast.Param formal = slot.source.parameters().get(index);
