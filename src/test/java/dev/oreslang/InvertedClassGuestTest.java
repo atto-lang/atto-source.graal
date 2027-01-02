@@ -219,12 +219,12 @@ final class InvertedClassGuestTest {
 
     @Test void oneFieldFollowsTheRulesOfFields() {
         refused("E_INVERTED_FIELD", particles("", "return ps.get(0, 1);"));
-        refused("nowhere", particles("", "return ps.get(0, nowhere);"));
+        refused("no field nowhere", particles("", "return ps.get(0, nowhere);"));
         refused("id", particles("", "ps.set(0, id, 3); return 1;"));
-        refused("STRING", particles("", "ps.set(0, x, \"text\"); return 1;"));
-        refused("", particles("fnc f(InvertedArray<Particle> ps): void { ps.set(0, x, 3); return; }", "return 1;"));
+        refused("StringLiteral", particles("", "ps.set(0, x, \"text\"); return 1;"));
+        refused("E_MUTABILITY", particles("fnc f(InvertedArray<Particle> ps): void { ps.set(0, x, 3); return; }", "return 1;"));
         refused("VOID", particles("", "val int a = ps.set(0, x, 3); return a;"));
-        refused("secret", "define inverted class Hidden as let int secret; pub constructor(int n) { self.secret = n; } end "
+        refused("secret", "define inverted class Hidden as let int secret; constructor(int n) { self.secret = n; } end "
                 + "pub fnc main(): int { const mut hs = new InvertedArray<Hidden>(); hs.push(new Hidden(1)); return hs.get(0, secret); }");
     }
 

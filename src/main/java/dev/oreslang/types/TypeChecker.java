@@ -8658,10 +8658,10 @@ public final class TypeChecker {
 
                 Ast.CallExpr pushed = pushFieldValues(call, member, receiver, env, generics, self);
                 if (pushed != null) return typeOf(pushed, env, generics, self);
-                Ast.Expr field = rowField(call, member, receiver);
-                if (field != null) {
-                    Type type = typeOf(field, env, generics, self);
-                    return field instanceof Ast.AssignExpr ? Primitive.VOID : type;
+                Ast.Expr rowField = rowField(call, member, receiver);
+                if (rowField != null) {
+                    Type rowFieldType = typeOf(rowField, env, generics, self);
+                    return rowField instanceof Ast.AssignExpr ? Primitive.VOID : rowFieldType;
                 }
                 Type collectionBuiltin = builtinCollectionMember(receiver, member.member());
                 if (collectionBuiltin != null) {
@@ -18720,6 +18720,10 @@ public final class TypeChecker {
         if (!(call.arguments().get(1) instanceof Ast.NameExpr field)) {
             throw new IllegalArgumentException("E_INVERTED_FIELD: " + member.member()
                     + " takes the name of a field as its second argument");
+        }
+        Ast.ClassDecl klass = findClass(((Named) deref(list.element())).name());
+        if (klass.fields().stream().noneMatch(declared -> declared.name().equals(field.name()))) {
+            throw new IllegalArgumentException("E_INVERTED_FIELD: " + klass.name() + " has no field " + field.name());
         }
         Ast.Expr place = new Ast.MemberExpr(
                 new Ast.IndexExpr(member.receiver(), call.arguments().getFirst()), field.name());

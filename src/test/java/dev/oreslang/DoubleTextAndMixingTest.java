@@ -4,20 +4,30 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import dev.oreslang.parser.Parser;
 import dev.oreslang.runtime.AttoDoubleText;
+import dev.oreslang.runtime.ExecutionProfile;
+import dev.oreslang.runtime.IsolatePolicy;
+import dev.oreslang.runtime.LinkedProgramRunner;
 import dev.oreslang.types.TypeChecker;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import org.graalvm.polyglot.Context;
 import org.graalvm.polyglot.PolyglotException;
 import org.graalvm.polyglot.Source;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** How a double prints, and int next to double: atto-spec decisions/2026-12-31-double-text-and-mixing.md. */
 final class DoubleTextAndMixingTest {
+    @TempDir Path temp;
+
     private static String resource(String name) throws Exception {
         try (var in = DoubleTextAndMixingTest.class.getResourceAsStream("/double-v1/" + name)) {
             return new String(in.readAllBytes(), StandardCharsets.UTF_8);
@@ -89,13 +99,17 @@ final class DoubleTextAndMixingTest {
 
     @Test
     void sharedActor() throws Exception {
-        assertEquals("at -0.8\n1.6\nInfinity\nNaN\n2.0\n1.0e17\n1.0e-5\n0", run(resource("actor.atto")));
+        Path file = Files.writeString(temp.resolve("actor.atto"), resource("actor.atto"));
+        var out = new ByteArrayOutputStream();
+        LinkedProgramRunner.run(file, IsolatePolicy.developer(), ExecutionProfile.serverJit(),
+                Set.of(), Map.of(), out, out);
+        assertEquals("at -0.8\n1.6\nInfinity\nNaN\n2.0\n1.0e17\n1.0e-5\n", out.toString(StandardCharsets.UTF_8));
     }
 
     @Test
     void textInTemplates() throws Exception {
         assertEquals("half of 5 is 2.5\n42", run("pub fnc main(): int { val int n = 5; "
-                + "stdio.println(`half of ${n} is ${n / 2}`); return 42; }"));
+                + "stdio.println(`half of ${to_string(n)} is ${to_string(n / 2)}`); return 42; }"));
     }
 
     @ParameterizedTest

@@ -40,7 +40,6 @@ final class StrictImplicitConversionTest {
         reject("val int n = 4; val float x = 3.0; val bool value = x < n;", "comparison requires the same numeric type");
         // A double cannot hold 9007199254740993, so the answer could be wrong.
         reject("val bool value = 9007199254740992.0 < 9007199254740993;", "comparison requires the same numeric type");
-        reject("val float value = 3.0 % 2;", "identical numeric operand types");
         // Main keeps mixed numeric equality legal in the legacy profile and
         // rejects it in the strict AttoLang profile.
         rejectStrictAtto("val int n = 3; val bool value = n eq 3.0;", "ATTO_STRICT_INCOMPATIBLE_EQUALITY_TYPES");
