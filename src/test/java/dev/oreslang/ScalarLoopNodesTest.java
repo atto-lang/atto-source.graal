@@ -43,6 +43,41 @@ final class ScalarLoopNodesTest {
         assertEquals("3000|0", run(program, Mode.EVALUATOR).output());
     }
 
+    /** The range check of a sized integer runs in the nodes, and fails where it does in the evaluator. */
+    @Test
+    void sizedIntegersKeepTheirRangeInALoop() throws Exception {
+        for (String type : new String[] {"i8:127:-128", "i16:32767:-32768", "i32:2147483647:-2147483648",
+                "u8:255:0", "u16:65535:0", "u32:4294967295:0"}) {
+            String[] parts = type.split(":");
+            String program = """
+                    pub fnc main(): void {
+                      let mut T up = START;
+                      let mut T down = END;
+                      try { for (let int i = 0; i < 1000; set i <- i + 1) { set up <- up + 1; } }
+                      catch (e) { stdio.stdout.write(e is type ArithmeticOverflowError); }
+                      try { for (let int i = 0; i < 1000; set i <- i + 1) { set down <- down - 1; } }
+                      catch (e) { stdio.stdout.write(e is type ArithmeticOverflowError); }
+                      stdio.stdout.write("|"); stdio.stdout.write(up);
+                      stdio.stdout.write("|"); stdio.stdout.write(down);
+                      return;
+                    }
+                    """.replace("T ", parts[0] + " ").replace("START", String.valueOf(Long.parseLong(parts[1]) - 100))
+                    .replace("END", String.valueOf(Long.parseLong(parts[2]) + 100));
+            assertEquals("truetrue|" + parts[1] + "|" + parts[2], same(program).output(), type);
+        }
+        assertEquals("499500|8", run("""
+                pub fnc main(): void {
+                  let mut i32 total = 0;
+                  let mut i32 i = 0;
+                  while (i < 1000) { set total <- total + i; set i <- i + 1; }
+                  stdio.stdout.write(total);
+                  stdio.stdout.write("|");
+                  stdio.stdout.write(process.descriptor.scalar_loop_chunks);
+                  return;
+                }
+                """, Mode.NODES).output());
+    }
+
     /** Startup waits for init() while holding the evaluator; translating must not need the same lock. */
     @Test
     @org.junit.jupiter.api.Timeout(30)
