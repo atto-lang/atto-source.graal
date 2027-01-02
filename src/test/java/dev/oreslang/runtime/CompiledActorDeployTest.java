@@ -255,6 +255,26 @@ final class CompiledActorDeployTest {
         assertEquals(next.sha256(), operator.own("stable"));
     }
 
+    @Test void aCancelledReceiveRunsItsFinallyBlocksFirst() throws Exception {
+        String program = SLOW.replace("if mail.value eq 0 do await sleep(60000); fi", """
+                if mail.value eq 0 {
+                      try {
+                        try { await sleep(60000); stdio.println("woke up"); }
+                        catch (e) { stdio.println("caught"); }
+                        finally { stdio.println("inner"); await sleep(20); stdio.println("inner end"); }
+                        stdio.println("went on");
+                      } finally { await sleep(20); stdio.println("outer"); }
+                    }""");
+        Running running = start(program, "--actor-drain-ms=300", "--actor-drain-policy=cancel");
+        var operator = running.operator("Slow");
+        operator.operate(0, "stage", stage(image(program.replace("\"v1 ", "\"v2 "), "Slow")));
+        operator.operate(0, "traffic", "--percent", "100");
+        await(() -> running.lines().equals(List.of("v1 1", "inner", "inner end", "outer", "v2 2", "v2 3")));
+        await(() -> operator.own("draining").equals("0"));
+        assertEquals("1", operator.own("receives_cancelled"));
+        assertEquals("0", operator.own("messages_lost"));
+    }
+
     @Test void whatDoesNotFitIsRefusedBeforeAnActorChanges() throws Exception {
         Running running = start(PROGRAM.replace("ROUNDS", "20000"));
         var operator = running.operator("Cart");

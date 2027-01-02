@@ -31,6 +31,8 @@ public final class StaticNominalAotCompiler {
     private static final String GENERATED_PACKAGE = "dev.oreslang.generated";
     /** Failures are guest errors, which generated catch blocks see. */
     private static final String ARITHMETIC = "dev.oreslang.runtime.GuestIntegerArithmetic.";
+    /** Operators that always evaluate both sides, from left to right. */
+    private static final Set<String> STRICT = Set.of("+", "-", "*", "%", "eq", "neq", "<", "<=", ">", ">=");
     private static final String CLEANUP = "dev.oreslang.runtime.GuestFinally.";
     private static final int MAX_CALLABLES = 128, MAX_CLASSES = 64, MAX_DEPTH = 64, MAX_STATEMENTS = 4096;
 
@@ -1222,11 +1224,83 @@ public final class StaticNominalAotCompiler {
             line(cleanup.name("after") + " = " + label + ";");
             jump(cleanup.handler);
         }
-        /** The value of {@code expr}, which may be one `await`. */
+        /** The value of {@code expr}, which may wait. */
         private Value operand(Ast.Expr expr, int depth) {
-            if (!(expr instanceof Ast.AwaitExpr await)) return expression(expr, false, depth);
+            if (!(expr instanceof Ast.AwaitExpr await)) return expression(settled(expr, depth), false, depth);
             Type type = await(await, depth);
             return new Value(type, resumed(type), mode(type));
+        }
+        /** The statement without an `await` inside a larger expression: that has run, and its value is in a field. */
+        private Ast.Stmt settled(Ast.Stmt stmt, int depth) {
+            return switch (stmt) {
+                case Ast.BindingStmt binding when nested(binding.initializer()) -> new Ast.BindingStmt(binding.kind(), binding.declaredType(),
+                        binding.name(), settled(binding.initializer(), depth), binding.mutableReferent(), binding.inferredTypeName());
+                case Ast.ReturnStmt ret when ret.value() != null && nested(ret.value()) -> new Ast.ReturnStmt(settled(ret.value(), depth));
+                case Ast.ExprStmt expr when expr.expression() instanceof Ast.AssignExpr assign -> {
+                    boolean direct = written(assign.value()) instanceof Ast.AwaitExpr && assign.target() instanceof Ast.NameExpr;
+                    if (direct || !waits(assign, true, false)) yield stmt;
+                    if (!(assign.target() instanceof Ast.NameExpr)
+                            && !(assign.target() instanceof Ast.MemberExpr member && member.receiver() instanceof Ast.NameExpr))
+                        throw unsupported("waiting in an assignment to a nested place");
+                    yield new Ast.ExprStmt(new Ast.AssignExpr(assign.target(), settled(assign.value(), depth)));
+                }
+                case Ast.ExprStmt expr when nested(expr.expression()) -> new Ast.ExprStmt(settled(expr.expression(), depth));
+                default -> stmt;
+            };
+        }
+        private static boolean nested(Ast.Expr expr) {
+            return !(expr instanceof Ast.AwaitExpr) && !cooperates(expr) && waits(expr, true, false);
+        }
+        /** Runs every `await` in {@code expr}, and before it what stands left of it. */
+        private Ast.Expr settled(Ast.Expr expr, int depth) {
+            if (!waits(expr, true, false)) return expr;
+            return switch (expr) {
+                case Ast.AwaitExpr await -> {
+                    Type type = await(await, depth);
+                    yield kept(new Value(type, resumed(type), mode(type)));
+                }
+                case Ast.UnaryExpr unary -> new Ast.UnaryExpr(unary.operator(), settled(unary.operand(), depth));
+                case Ast.MemberExpr member -> new Ast.MemberExpr(settled(member.receiver(), depth), member.member());
+                case Ast.BinaryExpr binary -> {
+                    if (waits(binary.right(), true, false) && !STRICT.contains(binary.valueOperator()))
+                        throw unsupported("waiting on the right of " + binary.operator());
+                    List<Ast.Expr> sides = settled(List.of(binary.left(), binary.right()), depth);
+                    yield new Ast.BinaryExpr(binary.operator(), sides.getFirst(), sides.getLast());
+                }
+                case Ast.CallExpr call -> {
+                    Ast.Expr callee = settled(call.callee(), depth);
+                    if (callee instanceof Ast.MemberExpr member && !(member.receiver() instanceof Ast.NameExpr)
+                            && call.arguments().stream().anyMatch(argument -> waits(argument, true, false)))
+                        throw unsupported("waiting in an argument for a receiver that is not a name");
+                    yield call.rewrite(callee, call.typeArguments(), call.typeArgumentsPresent(), settled(call.arguments(), depth));
+                }
+                case Ast.NewExpr fresh -> fresh.with(settled(fresh.arguments(), depth));
+                case Ast.RuntimeCallExpr op when Set.of("$binding_transfer", "throw", "panic").contains(op.operation()) ->
+                        new Ast.RuntimeCallExpr(op.operation(), settled(op.arguments(), depth));
+                case Ast.MatchExpr choice when !waits(choice.arms(), true, false) ->
+                        new Ast.MatchExpr(settled(choice.subject(), depth), choice.arms(), choice.resultType(), choice.first());
+                case Ast.ConditionalExpr choice when !waits(choice.whenTrue(), true, false) && !waits(choice.whenFalse(), true, false) ->
+                        new Ast.ConditionalExpr(settled(choice.condition(), depth), choice.whenTrue(), choice.whenFalse());
+                default -> throw unsupported("waiting inside " + expr.getClass().getSimpleName());
+            };
+        }
+        private List<Ast.Expr> settled(List<Ast.Expr> parts, int depth) {
+            List<Ast.Expr> result = new ArrayList<>();
+            for (int i = 0; i < parts.size(); i++) {
+                Ast.Expr part = settled(parts.get(i), depth);
+                // Names mean the same object after the wait, and its value is the one that is there then.
+                boolean later = waits(parts.subList(i + 1, parts.size()), true, false);
+                result.add(!later || part instanceof Ast.LiteralExpr || part instanceof Ast.NameExpr name && locals.containsKey(name.name()) && !local(name.name()).rebind
+                        ? part : kept(expression(part, false, depth)));
+            }
+            return result;
+        }
+        private Ast.Expr kept(Value value) {
+            if (value.type == VOID || value.type.reference()) throw unsupported("an object next to a wait in an expression; bind it to a name first");
+            String java = field(javaType(value.type)), name = "$" + java;
+            line(java + " = " + value.code + ";");
+            locals.put(name, new Local(value.type, java, false, false, false));
+            return new Ast.NameExpr(name);
         }
         private String field(String java) {
             String name = "v" + nextLocal++;
@@ -1235,6 +1309,8 @@ public final class StaticNominalAotCompiler {
         }
 
         private boolean waitingStatement(Ast.Stmt stmt, Jumps jumps, int depth) {
+            Ast.Stmt settled = settled(stmt, depth);
+            if (settled != stmt) return waiting(List.of(settled), jumps, depth);
             switch (stmt) {
                 case Ast.BindingStmt binding when binding.initializer() instanceof Ast.AwaitExpr await -> {
                     if (binding.inferredTypeName() != null || locals.containsKey(binding.name())) throw unsupported("unsupported binding");
@@ -1509,7 +1585,7 @@ public final class StaticNominalAotCompiler {
         /** Waits for the operand, which then is in {@code in}. */
         private Type await(Ast.AwaitExpr await, int depth) {
             if (await.coreAdapter()) throw unsupported("unsupported core await adapter");
-            Value value = expression(await.expression(), false, depth);
+            Value value = expression(settled(await.expression(), depth), false, depth);
             // `await spawn A()` goes on once the actor has started.
             if (value.type.kind == Kind.ACTOR) value = new Value(future(value.type), "await(" + value.code + ".readyRef())", ValueMode.OWNER);
             if (value.type.kind != Kind.FUTURE) throw unsupported("await of a value");
