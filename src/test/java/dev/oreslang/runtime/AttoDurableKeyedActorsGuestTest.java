@@ -53,7 +53,7 @@ final class AttoDurableKeyedActorsGuestTest {
                 let int i = 0 - add;
                 loop {
                   if i <= 0 then break; fi
-                  i = i - 1;
+                  set i <- i - 1;
                 }
                 self.handle_state(critical-write |s| -> { set s.count <- s.count + add; });
                 self.send(self.handle_state(critical-read |s| -> s.count) + Integer.div_trunc(0, add));
