@@ -1097,9 +1097,15 @@ public final class StaticNominalAotCompiler {
                     line(expression(expr.expression(), false, depth + 1).code + ";");
                 } else if (stmt instanceof Ast.ExprStmt expr) {
                     Value value = expression(expr.expression(), false, depth + 1);
-                    if (value.type != VOID && !detachedHttpResponse(expr.expression(), value))
-                        throw unsupported("discarded value requires drop lowering");
-                    line(value.code + ";");
+                    if (expr.expression() instanceof Ast.CallExpr && (value.type == INT || value.type == BOOL)) {
+                        // A primitive result has no drop. Evaluate exactly once, even
+                        // when the call mutates a receiver or raises a guest error.
+                        line(javaType(value.type) + " ignored" + nextLocal++ + " = " + value.code + ";");
+                    } else {
+                        if (value.type != VOID && !detachedHttpResponse(expr.expression(), value))
+                            throw unsupported("discarded value requires drop lowering");
+                        line(value.code + ";");
+                    }
                 } else if (stmt instanceof Ast.IfStmt conditional) {
                     boolean first = true, exits = !conditional.elseBody().isEmpty();
                     for (Ast.IfBranch branch : conditional.branches()) {
