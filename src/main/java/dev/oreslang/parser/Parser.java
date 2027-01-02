@@ -3882,11 +3882,12 @@ public final class Parser {
         rejectDiscardedDeclarationAnnotations(annotations, "isolated actor declarations");
         Ast.Decl declaration = parseActorClass(
                 Ast.ActorKind.PRIVATE, modifiers.visibility, ActorPrefix.DEFAULT, false);
-        if (declaration instanceof Ast.ClassDecl withFields && !withFields.fields().isEmpty()
-                && !dev.oreslang.ast.SealedActorState.holdsBlock(withFields)) {
-            throw error(head, "E_ACTOR_FIELD: isolated actor '" + withFields.name()
-                    + "' has the plain field '" + withFields.fields().getFirst().name()
-                    + "'; declare its state in state { }");
+        if (declaration instanceof Ast.ClassDecl withFields && !dev.oreslang.ast.SealedActorState.holdsBlock(withFields)) {
+            for (Ast.FieldDecl field : withFields.fields()) {
+                if (field.bindingKind() != Ast.BindingKind.CONST || field.initializer() == null)
+                    throw error(head, "E_ACTOR_FIELD: actor '" + withFields.name() + "' has the plain field '"
+                            + field.name() + "'; declare its state in state { }");
+            }
         }
         if (!(declaration instanceof Ast.ClassDecl actor)
                 || !actor.genericParameters().isEmpty() || !actor.parents().isEmpty()
@@ -4280,6 +4281,7 @@ public final class Parser {
         // state-loan capability. SealedActorState lowers it at admission.
         List<Ast.ProtectedStateField> sealedStateFields = new ArrayList<>();
         boolean declaredSealedState = false;
+        Token unsetState = null; // a number, bool or text in the block without a start value
         int blockFields = 0; // those of a state block that became private fields
         List<PendingMigration> pendingMigrations = new ArrayList<>();
         List<String> initInts = new ArrayList<>();
@@ -4410,8 +4412,12 @@ public final class Parser {
                             wide = true;
                         }
                     } else {
-                        if (scalar && !prefix.serial())
-                            throw error(peek(), "sealed actor state field needs a literal initializer");
+                        // Keep serial slots in the sealed store when the handler declares
+                        // state effects. Their checked startup transfer precedes READY.
+                        if (scalar && !prefix.durable()) {
+                            wide |= !prefix.serial();
+                            if (unsetState == null) unsetState = peek();
+                        }
                         initializer = new Ast.LiteralExpr(null);
                     }
                     // The initializer is one literal, so the next 'let', 'val' or '}'
@@ -4498,7 +4504,13 @@ public final class Parser {
                     throw error(peek(), "abstract actor parents must be stateless; only leaf actors own state");
                 }
                 validateActorFieldModifiers(mods);
-                fields.add(parseField(annotations, mods.visibility));
+                Token declared = peek();
+                Ast.FieldDecl field = parseField(annotations, mods.visibility);
+                // A const is not state and may stay in the body.
+                if (declared.type() != CONST)
+                    throw error(declared, "E_ACTOR_FIELD: actor '" + name + "' has the plain field '" + field.name()
+                            + "'; declare its state in state { }");
+                fields.add(field);
                 continue;
             }
             if (isContextualIdentifier("final") && checkNext(IDENT)) {
@@ -4669,6 +4681,8 @@ public final class Parser {
         if (prefix.serial() && (requestConcurrency != 1 || messageConcurrency != 1)) {
             throw error(previous(), "serial actors require requestConcurrency = 1 and messageConcurrency = 1");
         }
+        if (unsetState != null && methods.stream().noneMatch(m -> m.name().equals("init") || m.name().equals("on_start")))
+            throw error(unsetState, "sealed actor state field needs a literal initializer, or an init or on_start that sets it");
         if (declaredSealedState && fields.size() != blockFields)
             throw error(previous(), "sealed actor state cannot mix ordinary actor fields");
         if (prefix.durable() && !declaredSealedState)
@@ -12132,6 +12146,8 @@ public final class Parser {
             } else {
                 // No name in the source can be this one, so the clauses cannot see it.
                 errorName = "$caught";
+                // An error class from another file extends Error, also when this file never names it.
+                usedPreludeProducts.add("Error");
                 catchBody = List.of(new Ast.ExprStmt(new Ast.RuntimeCallExpr("throw",
                         List.of(new Ast.NameExpr(errorName)))));
                 for (CatchClause clause : clauses.reversed()) {
@@ -14996,7 +15012,7 @@ public final class Parser {
                 case "<" -> ">="; case "<=" -> ">"; case ">" -> "<="; case ">=" -> "<"; case "==" -> "!="; default -> "==";
             };
             java.util.function.Function<String,Interval> edge=test->{
-                if(test.equals("=="))return binding.range().restrict(">=",peer.minimum()).restrict("<=",peer.maximum());
+                if(test.equals("=="))return binding.range().whenEqual(peer);
                 if(test.equals("!=")&&peer.minimum()!=peer.maximum())return binding.range();
                 return binding.range().restrict(test,test.startsWith("<")?peer.maximum():peer.minimum());
             };
