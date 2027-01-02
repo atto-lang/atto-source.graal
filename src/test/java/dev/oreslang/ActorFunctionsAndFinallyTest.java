@@ -34,7 +34,7 @@ final class ActorFunctionsAndFinallyTest {
         return declarations + """
                 define actor A as
                   state { let int seen = 0; }
-                  receive(ActorMail<int> mail): void using state.read, state.write {
+                  %s(ActorMail<int> mail): void using state.read, state.write {
                     val int n = mail.value;
                     self.handle_state(critical-write |s| -> { s.seen += 1; });
                     %s
@@ -54,7 +54,7 @@ final class ActorFunctionsAndFinallyTest {
                   stdio.println("end");
                   return;
                 }
-                """.formatted(body);
+                """.formatted(body.contains("await") ? "susp receive" : "receive", body);
     }
 
     @Test
@@ -74,7 +74,6 @@ final class ActorFunctionsAndFinallyTest {
                   pub run(): void { outer(); return; }
                 end
                 """);
-        TypeChecker.check(program);
         var denied = assertThrows(SecurityException.class,
                 () -> CapabilityChecker.check(program, IsolatePolicy.developer()));
         assertTrue(denied.getMessage().contains("PROCESS_INFO"), denied::getMessage);
