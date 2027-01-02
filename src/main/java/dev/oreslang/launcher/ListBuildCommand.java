@@ -47,10 +47,15 @@ final class ListBuildCommand {
                 || "--list-native".equals(args[1]) || (args.length == 3 && args[1].endsWith(".atto")));
     }
 
+    private static int explainTruffleRoute() {
+        System.err.println("Use run --list-truffle SOURCE.atto for Truffle, or select --list-native or --list-llvm explicitly for an offline guest build.");
+        return 2;
+    }
+
     static int run(String[] args) throws InterruptedException {
         // The existing three-argument device build only accepts .ores.
         if (handles(args) && args.length == 3 && args[1].endsWith(".atto"))
-            args = new String[]{"build", "--list-llvm", args[1], args[2]};
+            return explainTruffleRoute();
         if (args.length != 4 || !"build".equals(args[0])
                 || !("--list-native".equals(args[1]) || "--list-llvm".equals(args[1]))) {
             System.err.println("usage: build [--list-native|--list-llvm] SOURCE.atto NEW_OUTPUT");

@@ -1,0 +1,33 @@
+name: List comprehension Truffle execution
+on:
+  pull_request:
+    paths:
+      - 'src/main/java/dev/oreslang/launcher/**'
+      - 'src/main/java/dev/oreslang/parser/**'
+      - 'src/main/java/dev/oreslang/ast/**'
+      - 'src/main/java/dev/oreslang/types/**'
+      - 'src/main/java/dev/oreslang/nodes/ListGuest*.java'
+      - 'src/test/java/dev/oreslang/nodes/ListGuest*.java'
+      - 'src/test/java/dev/oreslang/parser/List*.java'
+      - 'ci/list-aot/**'
+      - 'pom.xml'
+      - '.github/workflows/list-truffle.yml'
+permissions:
+  contents: read
+concurrency:
+  group: list-truffle-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  truffle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: graalvm/setup-graalvm@aa9f8f0403ea5923f3136e7d965d41f98c28ac37
+        with:
+          java-version: '25'
+          distribution: 'graalvm'
+      - run: bash ci/list-aot/test-truffle.sh

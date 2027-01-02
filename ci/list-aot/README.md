@@ -1,6 +1,9 @@
 # Bounded list guest compiler
 
-On Linux, build SOURCE.atto OUTPUT selects the bounded LLVM profile.
+For Truffle use `run --list-truffle SOURCE.atto`. It checks the source and builds
+a fresh Truffle call target from the bounded list plan. The target has no fallback
+to the legacy evaluator. A build without an explicit guest target is rejected.
+The two explicit offline targets below are retained for compatibility.
 The .ores device build and general execution route are unchanged. This is
 an extension-based route. It does not enable the general Atto compiler
 to lower comprehensions in arbitrary programs.
@@ -13,8 +16,7 @@ oreslang build --list-native input.atto ./guest-native
 # Use the independent C++ frontend from atto-source.llvm PR 2574.
 export ATTO_LIST_LLVM_DRIVER=/absolute/path/to/tools/list-aot/build_list_aot.py
 export ATTO_LIST_FRONTEND=/absolute/path/to/list_frontend
-oreslang build input.atto ./guest-llvm
-# The explicit --list-llvm spelling remains available.
+oreslang build --list-llvm input.atto ./guest-llvm
 ```
 
 Use trusted absolute tool paths. The LLVM route requires /usr/bin/python3,
@@ -117,3 +119,12 @@ without going through the bounded emitter.
 The normal parser still restricts these expressions to the list profile.
 The general backend visitors, arbitrary iterators and destructible
 element cleanup remain outside this change.
+
+## Truffle checks
+
+Run `bash ci/list-aot/test-truffle.sh` with the repository JDK and Maven.
+This exercises the Truffle target on the JVM and prints the runtime name.
+An optimizing runtime alone does not prove that a particular loop compiled.
+Keep guest Native Image qualification separate. The Truffle command accepts
+integer and Boolean list guests only. A bare empty generator literal has no
+element type. Declare a typed empty list first.

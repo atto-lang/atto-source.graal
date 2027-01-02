@@ -86,6 +86,10 @@ public final class OresMain {
     }
 
     private static int runForExitStatus(String[] args) throws Exception {
+        if (args.length >= 2 && "run".equals(args[0]) && "--list-truffle".equals(args[1])) {
+            if (args.length != 3) throw new UsageException("usage: run --list-truffle SOURCE.atto");
+            return TruffleListCommand.run(args[2]);
+        }
         if (args.length > 0 && "--machine-v1".equals(args[0])) return MachineV1.run(args);
         if (args.length > 0 && "--select-arms-v1".equals(args[0])) {
             int status = SelectArmsCliV1.run(args);
