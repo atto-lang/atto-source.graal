@@ -371,6 +371,9 @@ public final class TypeChecker {
                 return unknownRequestEffect("unresolved function owner " + name.name());
             }
             if (Set.of("Some", "None", "Ok", "Err").contains(name.name())) return safeRequestEffect("core sum constructor");
+            if (name.name().equals("to_string") && arity == 1
+                    && requestExpressionTypes.get(call.arguments().getFirst()) instanceof Primitive)
+                return safeRequestEffect("text of a scalar");
             String imported = Parser.IMPORTS_NAMESPACE + "." + name.name();
             if (findQualifiedFunction(imported, arity) != null)
                 return new RequestCallFact(RequestCallKind.FUNCTION, imported, arity, name.name());
@@ -4039,7 +4042,7 @@ public final class TypeChecker {
                             for (Type option : cases) checkedUnaryRequestActorReply(actorRef, option);
                         } else if (klass.actorMessageContract().emits() != null) {
                             verifyPipeActor(klass);
-                        } else validateActorCallableBoundaryType(received, klass.actorKind(), false,
+                        } else validateMailPayload(received, klass,
                                 "mailbox payload of actor '" + klass.name() + ".receive'");
                     }
                 }
@@ -4293,8 +4296,8 @@ public final class TypeChecker {
     /**
      * Ordinary modules/classes retain normal same-source-unit visibility.
      * Actor classes are the hard executable dependency boundary: actor code may
-     * use only actor-owned declarations, explicit cross-unit imports and
-     * compiler/runtime intrinsics admitted by policy.
+     * use only actor-owned declarations, the functions of its file, explicit
+     * cross-unit imports and compiler/runtime intrinsics admitted by policy.
      */
     private boolean insideActorLexicalBoundary() {
         return lexicalClassOrigin != null
@@ -4306,12 +4309,11 @@ public final class TypeChecker {
         return lexicalClassOrigin.actorKind() == Ast.ActorKind.NONE ? "class" : "actor";
     }
 
-    private void rejectImplicitClassCallable(String name) {
-        if (!insideActorLexicalBoundary()) return;
+    /** An actor may call the functions of its file (atto-spec, 2027-01-01), but not start the program again. */
+    private void rejectEntryPointInActor(Ast.FunctionDecl function) {
+        if (!insideActorLexicalBoundary() || !function.name().equals("main")) return;
         throw new IllegalArgumentException(
-                "actor '" + lexicalClassOrigin.name()
-                        + "' cannot implicitly access file/module callable '" + name
-                        + "'; move the dependency to another source unit and import it explicitly");
+                "actor '" + lexicalClassOrigin.name() + "' cannot implicitly access the entry point 'main'");
     }
 
     private void rejectUnimportedModuleNamespace(String name) {
@@ -4340,13 +4342,23 @@ public final class TypeChecker {
                 || target.actorKind() != Ast.ActorKind.NONE || isPreludeClass(target)) return;
         // The linker admits a class identity only after checking a unique
         // explicit cross-unit import. Never infer authority from its spelling.
-        if (linkedClassNames.containsKey(target)) return;
+        if (linkedClassNames.containsKey(target) || isDeclaredAnswer(target)) return;
         throw new IllegalArgumentException(
                 "actor '" + lexicalClassOrigin.name()
                         + "' cannot implicitly access sibling "
                         + (target.actorKind() == Ast.ActorKind.NONE ? "class '" : "actor '")
                         + target.name()
                         + "'; move the dependency to another source unit and import it explicitly");
+    }
+
+    /** A serial actor that lists its requests also makes the answers that it declares with {@code sends}. */
+    private boolean isDeclaredAnswer(Ast.ClassDecl klass) {
+        Ast.ActorMessageContract contract = lexicalClassOrigin.actorMessageContract();
+        Ast.TypeRef sends = contract.sends();
+        return sends != null && contract.receives() != null && lexicalClassOrigin.actorKind() == Ast.ActorKind.SHARED
+                && lexicalClassOrigin.actorConcurrency().serialReceive() && plainRequestRecord(klass)
+                && (sends.isUnion() ? sends.arguments() : List.of(sends)).stream()
+                        .anyMatch(answer -> findClass(answer.name()) == klass);
     }
 
     private void rejectUnimportedTypeDependency(String name) {
@@ -4365,6 +4377,7 @@ public final class TypeChecker {
                     && (receives.isUnion() ? receives.arguments() : List.of(receives)).stream()
                             .anyMatch(member -> findClass(member.name()) == localClass)
                     && unaryRequestReply(nominalClassType(localClass)) != null) return;
+            if (isDeclaredAnswer(localClass)) return;
             throw new IllegalArgumentException(
                     "actor '" + lexicalClassOrigin.name()
                             + "' cannot use same-file type '" + name
@@ -5664,8 +5677,7 @@ public final class TypeChecker {
                         if (!(source instanceof Named future)
                                 || !future.name().equals("Future")
                                 || future.arguments().size() != 1) {
-                            throw new IllegalArgumentException(
-                                    "when await requires Future<T>, got " + source);
+                            throw new IllegalArgumentException(selectAwaitOperand(source));
                         }
                         element = future.arguments().getFirst();
                     } else {
@@ -6096,7 +6108,7 @@ public final class TypeChecker {
                     && !importedFunctions.containsKey(name.name())) return Unknown.INSTANCE;
             Ast.FunctionDecl fn = findSingleFunction(name.name());
             if (fn != null) {
-                rejectImplicitClassCallable(name.name());
+                rejectEntryPointInActor(fn);
                 requireBareModuleFunctionVisible(fn);
                 if (fn.actorKind() != Ast.ActorKind.NONE) {
                     throw new IllegalArgumentException("actor callable '" + fn.name()
@@ -7323,10 +7335,15 @@ public final class TypeChecker {
             // generic, actor-turn, loan and suspension requirements.
             if (call.callee() instanceof Ast.NameExpr implicit
                     && lexicalMethodOwnsCallName(call, env, implicit.name())) {
-                return typeOfRewritten(call, call.rewrite(
-                                new Ast.MemberExpr(new Ast.NameExpr("self"), implicit.name()),
-                                call.typeArguments(), call.typeArgumentsPresent(), call.arguments()),
-                        env, generics, self);
+                Ast.CallExpr qualified = call.rewrite(
+                        new Ast.MemberExpr(new Ast.NameExpr("self"), implicit.name()),
+                        call.typeArguments(), call.typeArgumentsPresent(), call.arguments());
+                Type result = typeOfRewritten(call, qualified, env, generics, self);
+                // Strict assignment checks visit the original syntax. Only carry
+                // a width already proved for this exact qualified call.
+                String width = checkedFreshMethodWidths.get(qualified);
+                if (width != null) recordMethodWidth(call, width);
+                return result;
             }
             // A lexical value shadows all method overloads. A non-callable
             // shadow is an error, not a reason to search another namespace.
@@ -7374,7 +7391,7 @@ public final class TypeChecker {
                         "function " + functionName.name());
                 Ast.FunctionDecl target = findFunction(functionName.name(), arity);
                 if (target != null) {
-                    rejectImplicitClassCallable(functionName.name());
+                    rejectEntryPointInActor(target);
                     requireBareModuleFunctionVisible(target);
                     if (target.actorKind() != Ast.ActorKind.NONE
                             && currentActorKind != Ast.ActorKind.NONE) {
@@ -8173,8 +8190,10 @@ public final class TypeChecker {
                 // explicitly invoked compose/flat_map removes that inner layer.
                 // The old synthetic Future<Unknown> member signature allowed an
                 // incompatible callback result to masquerade as any Future<T>.
+                // A task handle composes like the Future of its result: the
+                // call hands over the handle's one result and keeps control.
                 if (receiver instanceof Named typedFuture
-                        && typedFuture.name().equals("Future")
+                        && (typedFuture.name().equals("Future") || typedFuture.name().equals("TaskFuture"))
                         && typedFuture.arguments().size() == 1
                         && Set.of("map", "compose", "flat_map", "on_success")
                                 .contains(member.member())) {
@@ -8218,7 +8237,7 @@ public final class TypeChecker {
                             throw new IllegalArgumentException(
                                     "Future.on_success callback must return void");
                         }
-                        return typedFuture;
+                        return new Named("Future", typedFuture.arguments());
                     }
                     // Unknown generic results cannot prove either wrapper
                     // identity or the callback's declared future layer count.
@@ -8230,14 +8249,14 @@ public final class TypeChecker {
                         return new Named("Future", List.of(mapped));
                     }
                     if (!(mapped instanceof Named nested)
-                            || !nested.name().equals("Future")
+                            || !(nested.name().equals("Future") || nested.name().equals("TaskFuture"))
                             || nested.arguments().size() != 1) {
                         throw new IllegalArgumentException(
                                 operation + " callback must return Future<T>");
                     }
                     // Flatten exactly the Future layer explicitly returned by
                     // this callback; deeper Future layers remain intact.
-                    return mapped;
+                    return new Named("Future", nested.arguments());
                 }
 
                 boolean actorSelf = currentActorKind != Ast.ActorKind.NONE
@@ -8588,10 +8607,7 @@ public final class TypeChecker {
                                 expectedPayload = actorMailboxPayloadType(actorRef);
                                 if (assignable(payload, expectedPayload)) payload = expectedPayload;
                             }
-                            validateActorCallableBoundaryType(
-                                    payload,
-                                    actorClass.actorKind(),
-                                    false,
+                            validateMailPayload(payload, actorClass,
                                     "ActorRef." + member.member() + " mailbox value");
                             if (expectedPayload == null) expectedPayload = actorMailboxPayloadType(actorRef);
                             requireAssignable(
@@ -9071,11 +9087,7 @@ public final class TypeChecker {
                                     && !method.returnType().inferArguments()
                                     && Set.of("int","i8","i16","i32","i64","u8","u16","u32","u64","uint",
                                             "float","f32","f64").contains(method.returnType().name())) {
-                                String width = method.returnType().name();
-                                String previous = checkedFreshMethodWidths.putIfAbsent(call, width);
-                                if (previous != null && !previous.equals(width)) {
-                                    throw new IllegalStateException("checked fresh method width changed");
-                                }
+                                recordMethodWidth(call, method.returnType().name());
                             }
                         }
                         return result;
@@ -10595,7 +10607,7 @@ public final class TypeChecker {
                         if (!(deref(source) instanceof Named future)
                                 || !future.name().equals("Future")
                                 || future.arguments().size() != 1) {
-                            throw new IllegalArgumentException("when await requires Future<T>, got " + source);
+                            throw new IllegalArgumentException(selectAwaitOperand(source));
                         }
                         element = future.arguments().getFirst();
                     } else {
@@ -11230,6 +11242,13 @@ public final class TypeChecker {
         requireAssignable(typeOfAgainstExpected(param.defaultValue(), expected, none, generics, self), expected, where);
         if (strictNumericName(param.type()) != null) {
             requireStrictNumericSourceAssignment(param.type(), param.defaultValue(), none, where);
+        }
+    }
+
+    private void recordMethodWidth(Ast.CallExpr call, String width) {
+        String previous = checkedFreshMethodWidths.putIfAbsent(call, width);
+        if (previous != null && !previous.equals(width)) {
+            throw new IllegalStateException("checked fresh method width changed");
         }
     }
 
@@ -14082,6 +14101,24 @@ public final class TypeChecker {
         }
     }
 
+    /** The classes of the message that is being checked, or null where an object may not cross. */
+    private Set<Type> mailedClasses;
+
+    /**
+     * A message may also be an object, or hold one: it moves to the receiver, so at no
+     * time can two actors reach it. A message to an untrusted or saved actor stays data.
+     */
+    private void validateMailPayload(Type type, Ast.ClassDecl receiver, String where) {
+        Set<Type> outer = mailedClasses;
+        mailedClasses = receiver.actorKind() == Ast.ActorKind.UNTRUSTED || isDurable(receiver)
+                ? null : new java.util.HashSet<>();
+        try {
+            validateActorCallableBoundaryType(type, receiver.actorKind(), false, where);
+        } finally {
+            mailedClasses = outer;
+        }
+    }
+
     private void validateActorCallableBoundaryType(
             Type type,
             Ast.ActorKind actorKind,
@@ -14279,15 +14316,21 @@ public final class TypeChecker {
                     where + " cannot transport an actor instance by value; pass an actor capability/reference");
         }
 
-        /*
-         * Ordinary class instances are mutable identity-bearing objects. The
-         * runtime transport deliberately rejects OresObject/unknown host
-         * objects instead of sharing their identity or inventing an implicit
-         * deep copy. Keep the compiler aligned with that fail-closed runtime
-         * rule. A future explicit serializer/copy trait may opt a class in;
-         * until then actor mail/output must use data-only records/tuples/lists,
-         * scalars or explicit capabilities.
-         */
+        // A request waits for its answer, so it is sent with request(...) only.
+        if (mailedClasses != null && !klass.isAbstract() && unaryRequestReply(named) == null) {
+            // A class that holds itself, as in a list, is checked once.
+            if (!mailedClasses.add(named)) return;
+            for (ResolvedField field : effectiveFieldTargets(klass, named, new LinkedHashSet<>())) {
+                validateActorCallableBoundaryType(
+                        substituteGenerics(classFieldType(field.owner(), field.field()),
+                                classGenericBindings(field.owner(), field.ownerType())),
+                        actorKind, false, where + " field '" + klass.name() + "." + field.field().name() + "'",
+                        depth + 1, budget);
+            }
+            return;
+        }
+
+        // Anywhere else an object would be shared or silently copied.
         throw new IllegalArgumentException(
                 where + " cannot transport class instance '" + klass.name()
                         + "' by value; actor boundaries require data-only values "
@@ -14541,7 +14584,8 @@ public final class TypeChecker {
         // The parser adds the prelude Error class only to programs that
         // construct one. Naming it in a signature must not change its traits:
         // it holds one owned string, so it moves between task domains.
-        if (klass == null && named.name().equals("Error") && named.arguments().isEmpty()) {
+        // The error of a request holds only what went wrong.
+        if (klass == null && Set.of("Error", "RequestError").contains(named.name()) && named.arguments().isEmpty()) {
             return new AutoTraitRules.Capabilities(true, false, false);
         }
         if (klass == null || klass.actorKind() != Ast.ActorKind.NONE) {
@@ -15847,14 +15891,23 @@ public final class TypeChecker {
         return type;
     }
 
+    /**
+     * A select can lose, so it waits on a task's result receipt: the receipt
+     * of a losing task stays usable, which a whole task handle cannot show.
+     */
+    private static String selectAwaitOperand(Type source) {
+        return source instanceof Named task && task.name().equals("TaskFuture")
+                ? "when await requires Future<T>: wait for a task's result with `when await t.get_ready()`, "
+                        + "or keep the receipt first with `val r = t.get_ready();`"
+                : "when await requires Future<T>, got " + source;
+    }
+
     private Type builtinFutureMember(Type receiver, String member) {
         if (!(receiver instanceof Named named)
                 || !(named.name().equals("Future") || named.name().equals("TaskFuture"))
                 || named.arguments().size() != 1) return null;
         if (Set.of("get_ready", "cancel_task").contains(member))
             throw new IllegalArgumentException("E_TASK_CONTROL_TARGET: TaskFuture control must be directly invoked");
-        if (named.name().equals("TaskFuture") && !Set.of("cancel", "cancel_with", "cancel_after",
-                "is_cancel_requested", "get_done").contains(member)) return null;
         Type element = named.arguments().getFirst();
         Type unknownFuture = new Named("Future", List.of(Unknown.INSTANCE));
         return switch (member) {
@@ -15866,7 +15919,7 @@ public final class TypeChecker {
                     unknownFuture);
             case "on_success" -> new Function(
                     List.of(new Function(List.of(element), Primitive.VOID)),
-                    named);
+                    new Named("Future", named.arguments()));
             // Task-handle members. Valid only on a Future produced by a
             // `task { }` block; the runtime rejects borrowed producers.
             case "cancel" -> new Function(List.of(), named.name().equals("TaskFuture") ? Primitive.VOID : Primitive.BOOL);
@@ -15886,7 +15939,10 @@ public final class TypeChecker {
                 }
                 yield new Function(List.of(), element);
             }
-            default -> null;
+            // Returning no type here let a misspelled member compile and then
+            // fail while the program ran.
+            default -> throw new IllegalArgumentException(
+                    "unknown " + named.name() + " member '" + member + "'");
         };
     }
 
@@ -17830,7 +17886,7 @@ public final class TypeChecker {
         for (int i = 0; strictAttoEquality && i < values.size(); i++) {
             requireNamedProductSource(params.get(i).type(), values.get(i), env);
         }
-        rejectImplicitClassCallable(target.name());
+        rejectEntryPointInActor(target);
         recordStaticFunctionCall(call, target);
         var dispatch = new CheckedDispatchPlansV1.Plan(AotDispatchPlannerV1.CallKind.FREE_FUNCTION,
                 AotDispatchPlannerV1.Strategy.DIRECT_SYMBOL, target.name(), target.parameters().size(),
