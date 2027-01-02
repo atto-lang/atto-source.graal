@@ -3436,6 +3436,99 @@ public final class ActorRuntime implements AutoCloseable {
         }
     }
 
+    /**
+     * A message that a program's actor has sent in a step that has not ended
+     * (atto-spec chapter 18, "Commit"): state and outbound mail commit together,
+     * or neither does. The receiver has admitted it, and it holds its mailbox
+     * slot and its memory, but the receiver cannot see it yet.
+     */
+    private final class StepMail {
+        private final ActorCell<?> target;
+        private final Object value;
+        private final Runnable release;
+        private final ActorId sender;
+        private final TraceParent trace;
+        private final SourceReplyReceipt reply;
+        private List<OresMutex.Shared<?>> mutexes = List.of();
+        /** Drains of the receiver that began meanwhile. Guarded, like settled, by its lifecycleLock. */
+        private final ArrayList<DrainWaiter> drains = new ArrayList<>(0);
+        private boolean settled;
+        /** Set if the receiver has gone back to earlier code that cannot read this. Guarded by its lifecycleLock. */
+        private Runnable lost;
+
+        private StepMail(ActorCell<?> target, Object value, Runnable release, ActorId sender,
+                TraceParent trace, SourceReplyReceipt reply) {
+            this.target = target;
+            this.value = value;
+            this.release = release;
+            this.sender = sender;
+            this.trace = trace;
+            this.reply = reply;
+        }
+
+        private void publish() {
+            boolean published = false;
+            Runnable report;
+            synchronized (runtimeLifecycleLock) {
+                synchronized (target.lifecycleLock) {
+                    if (settled) return;
+                    report = lost;
+                    if (report == null && !closed.get() && !target.stopped.get() && !target.finalized && !target.forceKillFenced
+                            && target.publishHeldLocked(this)) {
+                        settleLocked();
+                        commitSharedMutexBindings(mutexes);
+                        published = true;
+                    }
+                }
+            }
+            if (published) target.schedule();
+            else discard("Request stopped");
+            if (report != null) report.run();
+        }
+
+        /** The step failed, or the receiver ended before the step did. */
+        private void discard(String why) {
+            List<OresFuture<Void>> drained;
+            synchronized (target.lifecycleLock) {
+                if (settled) return;
+                settleLocked();
+                drained = target.takeFinishedDrainsLocked();
+            }
+            try {
+                abortSharedMutexBindings(mutexes);
+            } finally {
+                try {
+                    release.run();
+                } finally {
+                    target.releaseMailboxSlot(false);
+                }
+            }
+            if (reply != null) reply.failReply(why);
+            for (OresFuture<Void> waiter : drained) waiter.completeFromRuntime(null);
+            target.schedule(); // an upgrade or a stop may have waited only for this message
+        }
+
+        private void settleLocked() {
+            settled = true;
+            target.reservedMail.remove(this);
+            for (DrainWaiter waiter : drains) waiter.reserved--;
+        }
+    }
+
+    /** Waits until an actor has handled every message that it had accepted. Guarded by its lifecycleLock. */
+    private static final class DrainWaiter {
+        private long sequence;
+        /** Accepted messages whose senders have not committed them yet. */
+        private int reserved;
+        private final OresFuture<Void> completion;
+
+        private DrainWaiter(long sequence, OresFuture<Void> completion) {
+            this.sequence = sequence;
+            this.completion = completion;
+        }
+        private OresFuture<Void> completion() { return completion; }
+    }
+
     /** What a sender's message is checked against before it is copied or frozen. */
     private interface MailTarget {
         ActorKind mailKind();
@@ -4261,6 +4354,9 @@ public final class ActorRuntime implements AutoCloseable {
          * Legacy host code executors default to non-serial declarations.
          */
         default boolean serialReceive() { return false; }
+
+        /** A failed unary step consumes the only continuation of this actor. */
+        default boolean terminalRequestFailure() { return false; }
 
         /** Only compiler-proven stateless or sealed-state source actors qualify. */
         default boolean reentrantSourceReceive() { return false; }
@@ -11157,7 +11253,8 @@ public final class ActorRuntime implements AutoCloseable {
                     && cell.activeAsyncSendAdmissions == 0
                     && cell.pendingOperations.isEmpty()
                     && cell.lastProcessedUserMessageSequence
-                            >= cell.nextUserMessageSequence - 1L;
+                            >= cell.nextUserMessageSequence - 1L
+                    && cell.reservedMail.isEmpty();
         }
     }
 
@@ -11375,6 +11472,9 @@ public final class ActorRuntime implements AutoCloseable {
         // serialized as a guest capability, or given to the actor handler.
         TraceParent mailTrace = tracePropagationEnabled && cell.kind != ActorKind.UNTRUSTED
                 ? TaskContext.traceParent() : null;
+        ActorCell<?> sending = currentActor.get();
+        StepMail held = sending != null && sending.programActor && routePermit == null && pipelineFrame == null
+                ? new StepMail(cell, prepared, release, sender, mailTrace, sourceReply) : null;
         MessageEnvelope envelope = null;
         List<OresMutex.Shared<?>> sharedMutexReservations = List.of();
         boolean admitted = false;
@@ -11401,6 +11501,14 @@ public final class ActorRuntime implements AutoCloseable {
                                         + " is fenced while force cancellation is pending");
                     }
                     cell.requireReadable(prepared, sourceReply);
+                    if (held != null) {
+                        held.mutexes = sharedMutexReservations;
+                        cell.reservedMail.add(held);
+                        sending.heldMail.add(held);
+                        mailboxSlotTransferred = true;
+                        admitted = true;
+                        return;
+                    }
                     long sequence = cell.nextUserMessageSequence;
                     long nextSequence;
                     try {
@@ -14198,7 +14306,10 @@ public final class ActorRuntime implements AutoCloseable {
         private int queuedContinuations;
         private long nextUserMessageSequence;
         private long lastProcessedUserMessageSequence = -1L;
-        private record DrainWaiter(long sequence, OresFuture<Void> completion) { }
+        /** Accepted here, and published when its sender's step commits. Guarded by lifecycleLock. */
+        private final java.util.LinkedHashSet<StepMail> reservedMail = new java.util.LinkedHashSet<>();
+        /** What this actor's running step has sent, in order. Own turn only. */
+        private final ArrayList<StepMail> heldMail = new ArrayList<>();
         private static final int MAX_PENDING_DRAIN_WAITERS = 1_024;
         private final ArrayList<DrainWaiter> pendingDrains = new ArrayList<>();
         private ActorInboxMail<M> activeMail;
@@ -14703,6 +14814,49 @@ public final class ActorRuntime implements AutoCloseable {
             return underCodeOf(code, context, on -> code.restartActor(codeActorType, start, on));
         }
 
+        /**
+         * A version that was published while the code failed for good comes first (rule 24): the next incarnation
+         * starts on it, with the last committed state, and the trial goes on. Gives what it starts from, or null if
+         * there is no such version or the state does not get there. Then the actor goes back.
+         */
+        private Object startWaiting(PendingRestart pending, UpgradeTrial onTrial, ActorContext<Object> context) {
+            PendingUpgrade<M> next;
+            synchronized (lifecycleLock) {
+                next = pendingUpgrade;
+                if (next == null || next.plan.handOff || next.plan.sourceCandidate == null
+                        || returnsToKept(next.plan.sourceCandidate)) return null;
+                pendingUpgrade = null;
+                runningUpgrade = next;
+            }
+            ActorCodeExecutor failed = codeExecutor, code = next.plan.sourceCandidate;
+            Object start;
+            try {
+                requireCompatibleSourceCandidate(failed, code);
+                ActorOwnedGuestState restored = restoredState(code, carriedTo(code, failed, pending.present, context), context);
+                try {
+                    start = Objects.requireNonNull(code.committedState(codeActorType, restored), "migrated actor state");
+                    // If its start fails, the actor goes back from here.
+                    pending.present = underCodeOf(code, context, on -> checkpointOf(code, restored, on));
+                } finally {
+                    closeSourceStateQuietly(restored);
+                }
+            } catch (VirtualMachineError | ThreadDeath fatal) {
+                throw fatal;
+            } catch (Throwable noWay) {
+                synchronized (lifecycleLock) { runningUpgrade = null; }
+                next.settle(ActorUpgrade.Outcome.ROLLED_BACK_MIGRATION_FAILED, codeGeneration, false, noWay.getClass().getName());
+                return null;
+            }
+            // Mail for the failed code only has nobody left to read it. It is counted, as after a cancel.
+            install(failed, code, next.plan.admits_queued, next);
+            pending.back = false;
+            if (trial == onTrial) {
+                restartTrial(onTrial);
+                code.trialKeeps(codeActorType, onTrial.code);
+            }
+            return start;
+        }
+
         /** What {@code code} starts an incarnation from, given such a state. */
         private Object startValues(ActorCodeExecutor code, CarriedState state, ActorContext<Object> context) throws Exception {
             ActorOwnedGuestState restored = restoredState(code, state, context);
@@ -14710,35 +14864,47 @@ public final class ActorRuntime implements AutoCloseable {
             finally { closeSourceStateQuietly(restored); }
         }
 
-        /** Puts the earlier code in place of the one that failed, and looks which waiting mail it can read. */
+        /** Puts the earlier code in place of the one that failed. */
         @SuppressWarnings("unchecked")
         private void installEarlier(ActorCodeExecutor failed, UpgradeTrial onTrial) {
             ActorCodeExecutor code = onTrial.code;
             PendingUpgrade<M> back = new PendingUpgrade<>((ActorUpgrade<M>) ActorUpgrade.source_checkpoint(code)
                     .admits_queued(onTrial.reads == null ? mail -> true : onTrial.reads));
-            back.sameMessages = sameMessages(failed, code);
             back.result.whenCompleteRuntime((result, ignored) -> {
                 if (result != null && result.rejectedMail() != 0) failed.lostMail(codeActorType, result.rejectedMail());
             });
+            install(failed, code, (Predicate<? super M>) (Predicate<?>) onTrial.reads, back);
+        }
+
+        /** Puts {@code code} in place of the one that failed, and looks which waiting mail it can read. */
+        private void install(ActorCodeExecutor failed, ActorCodeExecutor code, Predicate<? super M> reads, PendingUpgrade<M> change) {
+            change.sameMessages = sameMessages(failed, code);
             synchronized (lifecycleLock) {
                 codeExecutor = code;
                 codeImage = code.codeImage();
                 codeGeneration++;
                 turnFence++;
                 if (directorSourceSlot != null) directorSourceSlot.commit(ref.generation(), code);
-                installedReads = (Predicate<? super M>) (Predicate<?>) onTrial.reads;
+                installedReads = reads;
+                if (runningUpgrade == change) runningUpgrade = null;
                 PendingUpgrade<M> filtering = filteringUpgrade;
                 if (filtering != null) ActorUpgrade.TIMERS.execute(filtering::settleCommitted);
-                back.generation = codeGeneration;
-                upgradeFilterRemaining = back.leftMail = mailbox.lastQueued(mail -> !readByNext(back, mail));
-                filteringUpgrade = back.leftMail == 0 ? null : back;
+                change.generation = codeGeneration;
+                upgradeFilterRemaining = change.leftMail = mailbox.lastQueued(mail -> !readByNext(change, mail));
+                filteringUpgrade = change.leftMail == 0 ? null : change;
+                for (StepMail mail : reservedMail) {
+                    if (mail.lost == null && !readByNext(change, MessageEnvelope.message(
+                            mail.value, mail.release, mail.sender, nextUserMessageSequence, mail.trace, mail.reply)))
+                        mail.lost = () -> failed.lostMail(codeActorType, 1);
+                }
                 PendingUpgrade<M> next = pendingUpgrade;
                 if (next != null && !next.plan.handOff) {
                     // It was asked for while the other code was installed.
                     next.sameMessages = sameMessages(code, next.plan.sourceCandidate);
-                    next.oldMail = Math.max(back.leftMail, mailbox.lastQueued(mail -> !readByNext(next, mail)));
+                    next.oldMail = Math.max(change.leftMail, mailbox.lastQueued(mail -> !readByNext(next, mail)));
                 }
             }
+            if (change.leftMail == 0) change.settleCommitted();
         }
 
         private boolean sameMessages(ActorCodeExecutor one, ActorCodeExecutor other) {
@@ -14867,10 +15033,26 @@ public final class ActorRuntime implements AutoCloseable {
 
         /** Ends a step: what it changed is no longer undone by a failure (atto-spec S-67). */
         private void commitStep() {
-            if (!restartable || codeActorState == null) return;
-            UpgradeTrial onTrial = trial;
-            if (onTrial != null && codeActorState.stepChanged()) onTrial.changes++;
-            codeActorState.commitStep();
+            // A start that waits is not repeated, but each of its steps counts.
+            if ((restartable || mayRestart && hook != null && hook.start) && codeActorState != null) {
+                UpgradeTrial onTrial = trial;
+                if (onTrial != null && codeActorState.stepChanged()) onTrial.changes++;
+                codeActorState.commitStep();
+            }
+            publishHeldMail();
+        }
+
+        private void publishHeldMail() {
+            if (heldMail.isEmpty()) return;
+            List<StepMail> sent = List.copyOf(heldMail);
+            heldMail.clear();
+            for (StepMail mail : sent) mail.publish();
+        }
+
+        private void discardHeldMail() {
+            List<StepMail> sent = List.copyOf(heldMail);
+            heldMail.clear();
+            for (StepMail mail : sent) mail.discard("Sender failed");
         }
 
         /** A turn of a cancelled receive or task has ended. What its cleanup wrote is there after the restart. */
@@ -14884,6 +15066,7 @@ public final class ActorRuntime implements AutoCloseable {
                 if (panic && restart.cleanupPanic == null) restart.cleanupPanic = failure;
             }
             codeActorState.rollbackStep();
+            discardHeldMail();
             codeExecutor.reportCleanupFailure(codeActorType, failure);
             OresScheduler scheduler = sourceScheduler;
             if (panic && scheduler != null) scheduler.endRunningCleanups();
@@ -14923,6 +15106,14 @@ public final class ActorRuntime implements AutoCloseable {
             synchronized (lifecycleLock) {
                 if (hook != null && !hook.start) return false; // it was ending anyway
                 starting = hook != null;
+            }
+            // The normal fail/STOP path fences admission, discards the staged
+            // reply and settles its receipt only after stopping. Never enqueue
+            // a fresh incarnation that no longer has a live protocol handle.
+            if (codeActorState != null && codeActorState.terminalRequestFailure()) {
+                synchronized (lifecycleLock) {
+                    if (crashedReply != null) return false;
+                }
             }
             long now = System.nanoTime();
             while (!failures.isEmpty() && now - failures.peekFirst() > RESTART_WINDOW_NANOS) failures.removeFirst();
@@ -15069,7 +15260,7 @@ public final class ActorRuntime implements AutoCloseable {
                 if (ending.cleanupTimer != 0) MonotonicTimerDriver.shared().cancel(ending.cleanupTimer);
                 return;
             }
-            codeActorState.commitStep();
+            commitStep();
             List<OresFuture<?>> pending;
             OresScheduler scheduler;
             synchronized (lifecycleLock) {
@@ -15083,7 +15274,7 @@ public final class ActorRuntime implements AutoCloseable {
 
         /** Every receive of this actor has ended. What its cleanup wrote is there for tear_down. */
         private void holdForTearDown(PendingRestart ending) {
-            codeActorState.commitStep();
+            commitStep();
             synchronized (lifecycleLock) {
                 releaseReceivePermitLocked();
                 for (RetainedReceive<M> receive : retainedReceives.values()) receive.permit().close();
@@ -15162,9 +15353,9 @@ public final class ActorRuntime implements AutoCloseable {
             synchronized (lifecycleLock) { pending.starting = true; }
             UpgradeTrial onTrial = pending.trial != null ? pending.trial : trial;
             Object committed = null;
+            // What a cleanup wrote and sent counts. A cleanup that failed has undone its own step.
+            commitStep();
             if (codeActorState != null) {
-                // What a cleanup wrote counts. A cleanup that failed has undone its own step.
-                commitStep();
                 committed = codeExecutor.committedState(codeActorType, codeActorState);
                 if (committed == null) {
                     if (onTrial == null) throw rethrowable(pending.cause);
@@ -15199,14 +15390,21 @@ public final class ActorRuntime implements AutoCloseable {
             ActorOwnedGuestState created;
             try {
                 heap = newHeap();
+                if (pending.back && !pending.keptOnly && pending.present != null) {
+                    Object start = startWaiting(pending, onTrial, sourceContext);
+                    if (start != null) committed = start;
+                }
+                ActorCodeExecutor code = codeExecutor;
+                Object start = committed;
                 created = Objects.requireNonNull(pending.back ? startEarlier(pending, onTrial, sourceContext)
-                        : codeExecutor.restartActor(codeActorType, committed, sourceContext), "restarted source actor state");
+                        : underCodeOf(code, sourceContext, on -> code.restartActor(codeActorType, start, on)), "restarted source actor state");
                 if (!created.ownerActorId().equals(ref.id()) || !created.trackSteps()
                         || created.serialReceive() != receiveAdmission.isSerialReceive())
                     throw new SecurityException("restarted source actor state differs from the state it replaces");
             } catch (VirtualMachineError | ThreadDeath fatal) {
                 throw fatal;
             } catch (Throwable failure) {
+                discardHeldMail(); // what this on_start sent
                 if (!startsEarlierInstead(pending, onTrial, failure)) throw failure;
                 for (long sequence : abandoned) markMessageProcessed(sequence);
                 return;
@@ -15219,7 +15417,8 @@ public final class ActorRuntime implements AutoCloseable {
                 turnFence++; // the cleanup may have left continuations of its own
                 if (restart == pending) restart = null;
             }
-            beginStartHook();
+            // What on_start sent goes out before anyone can see this actor as idle.
+            if (!beginStartHook()) publishHeldMail();
             // The abandoned messages count as handled, so that a drain can finish.
             for (long sequence : abandoned) markMessageProcessed(sequence);
         }
@@ -15262,13 +15461,13 @@ public final class ActorRuntime implements AutoCloseable {
                     restartable = mayRestart;
                     ready = !stopped.get() && !forceKillFenced;
                 }
-                if (restartable) commitStep();
-                else codeActorState.commitStep();
+                commitStep();
                 // Never under lifecycleLock, as for a start that does not wait.
                 if (ready && !ref.readyFuture.isDone()) ref.readyFuture.completeFromRuntime(null);
                 return;
             }
-            codeActorState.commitStep();
+            if (failure == null) commitStep();
+            else discardHeldMail();
             synchronized (lifecycleLock) {
                 if (hook != due) return;
                 hook = null;
@@ -15402,7 +15601,7 @@ public final class ActorRuntime implements AutoCloseable {
         private long mailToFilterLocked(PendingUpgrade<M> upgrade) {
             if (!upgrade.plan.handOff) return upgrade.leftMail;
             synchronized (mailboxAccountingLock) {
-                return queuedUserMessages;
+                return queuedUserMessages - reservedMail.size();
             }
         }
 
@@ -15444,7 +15643,8 @@ public final class ActorRuntime implements AutoCloseable {
 
         /** The queued mail of generation N ran, and nothing of it is in flight. Guarded by lifecycleLock. */
         private boolean upgradeReadyLocked() {
-            return pendingUpgrade != null && hook == null && pendingUpgrade.oldMail == 0 && generationDrainedLocked();
+            return pendingUpgrade != null && hook == null && pendingUpgrade.oldMail == 0 && generationDrainedLocked()
+                    && (reservedMail.isEmpty() || pendingUpgrade.plan.handOff || pendingUpgrade.cancelIssued);
         }
 
         /** Mail queued under generation N reaches N+1 only if it can read it. */
@@ -15755,7 +15955,7 @@ public final class ActorRuntime implements AutoCloseable {
             synchronized (lifecycleLock) {
                 if (stopped.get() || finalized) return OresFuture.failed(terminated(ref));
                 final long target = nextUserMessageSequence - 1L;
-                if (lastProcessedUserMessageSequence >= target)
+                if (lastProcessedUserMessageSequence >= target && reservedMail.isEmpty())
                     return OresFuture.completed(null);
                 // Do this inside the admission monitor. Checking only for an
                 // active mail outside this lock races concurrent senders and
@@ -15772,7 +15972,10 @@ public final class ActorRuntime implements AutoCloseable {
                 if (!shutdownBarrier && pendingDrains.size() >= MAX_PENDING_DRAIN_WAITERS)
                     return OresFuture.failed(new ActorResourceExhaustedException(ref.id()));
                 OresFuture<Void> result = new OresFuture<>(() -> false, () -> { });
-                pendingDrains.add(new DrainWaiter(target, result));
+                DrainWaiter waiter = new DrainWaiter(target, result);
+                waiter.reserved = reservedMail.size();
+                for (StepMail mail : reservedMail) mail.drains.add(waiter);
+                pendingDrains.add(waiter);
                 return result;
             }
         }
@@ -15810,6 +16013,37 @@ public final class ActorRuntime implements AutoCloseable {
             for (var frame : frames) ActorPipelineRouteSession.retireDelivered(frame);
         }
 
+        private List<OresFuture<Void>> takeFinishedDrainsLocked() {
+            List<OresFuture<Void>> completed = new ArrayList<>();
+            for (int i = pendingDrains.size() - 1; i >= 0; --i) {
+                DrainWaiter waiter = pendingDrains.get(i);
+                if (waiter.reserved == 0 && waiter.sequence <= lastProcessedUserMessageSequence) {
+                    pendingDrains.remove(i);
+                    completed.add(waiter.completion());
+                }
+            }
+            return completed;
+        }
+
+        /** Puts an accepted message into the mailbox. False if this code cannot read it any more. */
+        @SuppressWarnings("unchecked")
+        private boolean publishHeldLocked(StepMail mail) {
+            try {
+                requireReadable(mail.value, mail.reply);
+            } catch (ActorMessageClosedException | ActorMailboxFullException switched) {
+                return false; // an upgrade went ahead without waiting for it
+            }
+            long sequence = nextUserMessageSequence;
+            if (sequence == Long.MAX_VALUE || !mailbox.tryWrite(MessageEnvelope.message(
+                    mail.value, mail.release, mail.sender, sequence, mail.trace, mail.reply))) return false;
+            nextUserMessageSequence = sequence + 1;
+            for (DrainWaiter waiter : mail.drains) waiter.sequence = Math.max(waiter.sequence, sequence);
+            PendingUpgrade<M> next = pendingUpgrade;
+            if (next != null && !next.plan.handOff && !next.cancelIssued)
+                next.oldMail = mailbox.lastQueued(queued -> !readByNext(next, queued));
+            return true;
+        }
+
         private void markMessageProcessed(long sequence) {
             if (sequence == startedReceive) startedReceive = -1L;
             if (pipelineFrames != null) {
@@ -15819,7 +16053,7 @@ public final class ActorRuntime implements AutoCloseable {
                 }
                 ActorPipelineRouteSession.retireDelivered(frame);
             }
-            List<OresFuture<Void>> completed = new ArrayList<>();
+            List<OresFuture<Void>> completed;
             synchronized (lifecycleLock) {
                 if (sequence != lastProcessedUserMessageSequence + 1L) {
                     if (!reentrantSourceReceives || sequence <= lastProcessedUserMessageSequence
@@ -15834,13 +16068,7 @@ public final class ActorRuntime implements AutoCloseable {
                 while (completedReceiveSequences.remove(lastProcessedUserMessageSequence + 1L)) {
                     lastProcessedUserMessageSequence++;
                 }
-                for (int i = pendingDrains.size() - 1; i >= 0; --i) {
-                    DrainWaiter waiter = pendingDrains.get(i);
-                    if (waiter.sequence() <= lastProcessedUserMessageSequence) {
-                        pendingDrains.remove(i);
-                        completed.add(waiter.completion());
-                    }
-                }
+                completed = takeFinishedDrainsLocked();
             }
             // Complete outside the lifecycle monitor: Future callbacks may
             // synchronously request actor stop or another lifecycle operation.
@@ -17155,6 +17383,7 @@ public final class ActorRuntime implements AutoCloseable {
                     synchronized (lifecycleLock) {
                         startupCancelled = stopped.get() || forceKillFenced;
                     }
+                    if (!startWaits) commitStep(); // what init and on_start sent
                     if (startWaits && !startupCancelled) {
                         // Ready when its on_start is done, see runHook.
                     } else if (startupCancelled) {
@@ -17551,6 +17780,7 @@ public final class ActorRuntime implements AutoCloseable {
                 // Actor cancellation is a control-plane unwind, not a guest
                 // failure. The actor was already marked stopped by the
                 // supervisor/cancel path; finally/endTurn completes teardown.
+                discardHeldMail();
                 if (!(failure instanceof ActorCancellationSignal)) {
                     // Fail-stop supervision for ordinary actor failures. Fatal
                     // VM errors are cleaned up and then rethrown. A program's
@@ -17574,6 +17804,7 @@ public final class ActorRuntime implements AutoCloseable {
                     } catch (Throwable cleanupFailure) {
                         recordFinalizationFailure(cleanupFailure);
                     }
+                    commitStep(); // what tear_down sent, or a receive that ended this actor
                 }
                 try {
                     ActorTurnWatchdog.Lease lease = watchdogLease;
@@ -17737,6 +17968,14 @@ public final class ActorRuntime implements AutoCloseable {
                     // STOP discards ordinary runtime continuations.
                 }
                 sourceHandoffRequested = false;
+                // Their senders find them settled.
+                for (StepMail mail : List.copyOf(reservedMail)) {
+                    mail.settleLocked();
+                    abortSharedMutexBindings(mail.mutexes);
+                    mail.release.run();
+                    releaseMailboxSlot(false);
+                    if (mail.reply != null) retiredReplies.add(mail.reply);
+                }
             }
             List<MessageEnvelope> unstarted = new ArrayList<>();
             int[] unanswered = new int[1];
