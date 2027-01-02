@@ -205,6 +205,24 @@ same actor are `Counter-2` and so on. `--actor-control-socket=PATH` uses one
 socket path instead. The thread that prints the program's output serves the
 socket, so there is no extra thread. Without either option nothing listens.
 
+A program that runs from source with the evaluator takes
+`--actor-control-socket=PATH` too. The image is then an `.atto` file with a name
+of its own that defines the same actor, and the SHA-256 is that of the file:
+
+```sh
+java ... dev.oreslang.launcher.OresMain --allow-net=127.0.0.1:8080 --actor-control-socket=/run/shop/ctl shop.atto
+
+atto-deploy stage --socket /run/shop/ctl --cohort Counter --image shop-2.atto --sha256 HEX
+```
+
+- The file is checked and linked into the running program. Only its actor is
+  used, so its `main` never runs.
+- It may import the standard library and unchanged files of the program, but no
+  other file, because the SHA-256 covers only the version itself.
+- A linked version stays in memory until the program ends.
+- One extra host thread serves the socket. `--actor-control-service` and
+  `--actor-control-store` need a compiled program.
+
 A host program in Java offers a pool itself, and polls from a thread that runs
 no actors:
 
@@ -270,6 +288,9 @@ atto-deploy release --service shop --from old/shop.atto --source shop.atto --com
   The next version is tried with other ones.
 - **State and messages:** an actor keeps its state, its references and its queued
   messages. It switches once the messages it has begun are finished.
+- **Other state fields:** a new field starts from its literal. `upgrade from` and
+  `downgrade to` blocks say how to rename, retype or compute fields of type `int`, `bool`
+  and `String`. If a block fails, the actor keeps its version and its state.
 - **Old work that takes too long:** after `--actor-drain-ms=30000` the actor stays on its
   version and is tried again. With `--actor-drain-policy=cancel`, or
   `stage --drain-policy cancel` for one deploy, the old work is cancelled instead.
@@ -319,6 +340,11 @@ endpoint.keepPromoted(Path.of("/var/lib/shop/deploy"), BUILD_COMMIT, 10_000, log
 - **What is kept:** `stage` copies the image, and `promote` (or a canary that
   succeeds) records its SHA-256. Versions that were only staged are not kept, and
   neither is the state of actors. The files are the same as on LLVM and .NET.
+- **One receipt is kept:** that of the `promote` or `canary-start` behind the
+  recorded version. After a restart `receipt` still answers for its ID, with
+  `before_restart 1`, and the same `promote` sent again runs nothing. All other
+  old IDs are `OUTCOME_UNKNOWN`. A runtime built before this existed reports such
+  a record as damaged and runs the version that it was built with.
 - **Good starts:** each start with a stored version is counted before its code is
   loaded. Ten seconds later, or when the program returns 0, the count goes back to
   zero. After three starts without that, the program uses the version it was built
@@ -387,9 +413,10 @@ incarnations using the committed image and the normal actor initializer.
 
 ## Follow-up scope
 
-- **Schema changes of directly compiled actors** beyond a new field. These
-  actors do not run `upgrade from` and `downgrade to` blocks yet. Other compiled
-  actors do, see [ACTOR_STATE_MIGRATION_BLOCKS_V1](ACTOR_STATE_MIGRATION_BLOCKS_V1.md).
+- **Schema changes of directly compiled HTTP workers** beyond a new field. They
+  do not run `upgrade from` and `downgrade to` blocks yet, and the compiler refuses
+  such an actor. Ordinary actors of compiled programs do, and so do other compiled
+  actors, see [ACTOR_STATE_MIGRATION_BLOCKS_V1](ACTOR_STATE_MIGRATION_BLOCKS_V1.md).
 - **Canary rollouts of actors under a Director.** `AttoActorCohortV1` has
   traffic shares and operation receipts, but only for the actors it started
   itself. A Director source slot has one committed version per incarnation.
