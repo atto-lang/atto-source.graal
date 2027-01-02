@@ -6514,6 +6514,9 @@ public final class OresEvalRootNode extends RootNode {
             if (finallyFlow.kind() == SourceFlowKind.NORMAL) return pending;
             if (pending.kind() == SourceFlowKind.THROW) {
                 Throwable earlier = pending.failure();
+                if (finallyFlow.kind() == SourceFlowKind.THROW && secondErrorPanics(earlier, finallyFlow.failure())) {
+                    return SourceFlow.throwing(secondErrorPanic(earlier, finallyFlow.failure()));
+                }
                 if (isUnmaskableFailure(earlier)) {
                     if (finallyFlow.kind() == SourceFlowKind.THROW
                             && earlier != finallyFlow.failure()) {
@@ -12342,6 +12345,27 @@ public final class OresEvalRootNode extends RootNode {
             return flow.kind() == SourceFlowKind.THROW && skipsGuestCleanup(flow.failure());
         }
 
+        /** An error from {@code finally} while another is on its way is a panic inside an actor. */
+        private boolean secondErrorPanics(Throwable pending, Throwable second) {
+            return pending != second && isGuestError(pending) && isGuestError(second)
+                    && ActorRuntime.currentActorId().isPresent();
+        }
+
+        private static OresPanic secondErrorPanic(Throwable pending, Throwable second) {
+            OresPanic panic = new OresPanic(dev.oreslang.runtime.GuestFinally.SECOND_ERROR + second.getMessage());
+            suppressCleanupFailure(panic, pending);
+            suppressCleanupFailure(panic, second);
+            return panic;
+        }
+
+        /** A throw, a raise or a fault that {@code catch} can take, and no exit, panic or cancellation. */
+        private boolean isGuestError(Throwable failure) {
+            if (failure == null || failure instanceof ReturnSignal || failure instanceof BreakSignal
+                    || failure instanceof ContinueSignal || failure instanceof TailCallSignal
+                    || failure instanceof ProcessExitSignal) return false;
+            return failure instanceof GuestRaise || isGuestCatchableFailure(failure);
+        }
+
         // Cleanup may add suppressed diagnostics but must not replace a
         // process exit, panic, cancellation, authority failure, or host error.
         // Use the same bounded classifier as trap, including wrapped failures.
@@ -13103,6 +13127,9 @@ public final class OresEvalRootNode extends RootNode {
                             executeBlock(tried.finallyBody(), env, true);
                         }
                     } catch (RuntimeException | Error cleanupFailure) {
+                        if (secondErrorPanics(pendingTryFailure, cleanupFailure)) {
+                            throw secondErrorPanic(pendingTryFailure, cleanupFailure);
+                        }
                         if (pendingTryFailure != null
                                 && (isUnmaskableFailure(pendingTryFailure)
                                         || cleanupFailure instanceof ProcessExitSignal)) {
