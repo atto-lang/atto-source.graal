@@ -2,8 +2,10 @@ package dev.oreslang.runtime;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -17,7 +19,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -73,7 +77,7 @@ import java.util.function.Supplier;
  * and {@link #removeNode} change the versions of a running table.</p>
  *
  * <p>Not provided: output from {@code on_start}, mail sent straight to another
- * actor (it is not held back or saved), and choosing owners. Host use only.</p>
+ * actor (it is not held back or saved). Host use only.</p>
  */
 public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     public enum Status {
@@ -87,7 +91,9 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         BUSY,
         /** The move was replaced by a takeover. */
         SUPERSEDED,
-        CLOSED
+        CLOSED,
+        /** Another process runs the shard; see {@link AttoDurableKeyedActorsV1#shareShards}. */
+        NOT_OWNER
     }
 
     public enum KeyState { IDLE, ACTIVE, STOPPED }
@@ -178,6 +184,13 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         /** Keys without an actor that got a message during the move. */
         final Set<String> afterMove = new LinkedHashSet<>();
         AttoKeyedActorShardsV1.Node moveTarget;
+        /** This process's hold on the shard, if it shares the shards with others and has this one. */
+        SharedDurableActorStore.ShardClaim claim;
+        /** Another process is to get the shard, so no message starts. */
+        boolean giving;
+
+        /** This process may run its messages. */
+        boolean runs() { return sharing == null || claim != null && !giving; }
 
         private final Deque<Runnable> steps = new ArrayDeque<>();
         private boolean scheduled;
@@ -234,6 +247,14 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     /** Something was asked of a shard. Set under {@link #membership}. */
     private volatile boolean used;
     private volatile boolean closed;
+    private volatile Sharing sharing;
+    private static final long MOST_BETWEEN_PASSES = 3_600_000;
+    /** In milliseconds, or -1 for ever. */
+    private volatile long remembered = Duration.ofDays(7).toMillis();
+    /** Held by the thread that removes receipts. It guards the two below. */
+    private final ReentrantLock forgetting = new ReentrantLock();
+    private DurableActorStore.ReceiptPass pass;
+    private long nextPass;
 
     /**
      * Shards start spread over the nodes that run the first node's version, in
@@ -276,6 +297,209 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         if (newer != null) versions.add(newer);
         this.shards = new Shard[shardCount];
         for (int i = 0; i < shardCount; i++) shards[i] = new Shard(i, initial.get(i % initial.size()));
+    }
+
+    /**
+     * How long a message ID is recognized after the message was accepted, if not 7 days. Repeated
+     * later, the message runs again. Its receipt is removed while the table handles other messages,
+     * once it has run and its outputs were delivered. Call this before the table is used.
+     *
+     * @param time at least a millisecond, or null for ever
+     * @return this table
+     */
+    public AttoDurableKeyedActorsV1 remember(Duration time) {
+        if (time != null && time.toMillis() < 1) throw new IllegalArgumentException("time to remember: " + time);
+        remembered = time == null ? -1 : time.toMillis();
+        return this;
+    }
+
+    /**
+     * Share the shards with other processes that use the same store. Call this before the table is
+     * used, and then {@link #shareShards} all the time.
+     *
+     * @param process a name for messages and for reading the store; it need not be unique
+     * @param lease after this time without {@link #shareShards} the others count this process as dead
+     * @return this table
+     */
+    public AttoDurableKeyedActorsV1 share(String process, Duration lease) {
+        if (process.isBlank()) throw new IllegalArgumentException("a process needs a name");
+        if (lease.toMillis() < 100 || lease.toHours() > 1) throw new IllegalArgumentException("lease " + lease);
+        if (!(store instanceof SharedDurableActorStore shared)) throw new IllegalArgumentException("this store cannot be shared");
+        synchronized (membership) {
+            if (used) throw new IllegalStateException("the table is in use");
+            sharing = new Sharing(shared, process + "/" + UUID.randomUUID().toString().replace("-", ""), lease);
+        }
+        return this;
+    }
+
+    /** What this process knows about its share. Used by one call of {@link #shareShards} at a time. */
+    private static final class Sharing {
+        final SharedDurableActorStore store;
+        /** Another one for each table, so that a restarted process does not take its predecessor for itself. */
+        final String process;
+        final Duration lease;
+        final AtomicBoolean busy = new AtomicBoolean();
+        List<Integer> surplus = List.of();
+        boolean tooFew, started;
+        long changes, read, renewAt, retryAt;
+        volatile List<Integer> mine = List.of();
+
+        Sharing(SharedDurableActorStore store, String process, Duration lease) {
+            this.store = store;
+            this.process = process;
+            this.lease = lease;
+        }
+    }
+
+    /**
+     * Say that this process is alive, take and give back shards, and look for messages that other
+     * processes accepted. Any process may accept a message; the one that has the key's shard runs it.
+     *
+     * <p>The host calls it again and again, also when there is nothing to do, since the table has no
+     * timer for it. Messages that others accepted wait for the next call. Most calls only ask the store
+     * if something changed. If the calls stop for the time of the lease, the others take the shards.
+     * That is safe also when this process was only slow: it can then save nothing more for a key that
+     * another process has gone on with.</p>
+     *
+     * <p>After the death of a process its messages run on others once the lease has ended. A key that
+     * had stopped there is tried again.</p>
+     *
+     * @return the shards of this process. It fails if the store does, or if a live process has another
+     *     number of shards. Calling again is right
+     */
+    public CompletableFuture<List<Integer>> shareShards() {
+        Sharing share = sharing;
+        if (share == null) throw new IllegalStateException("the table does not share its shards");
+        if (closed || !share.busy.compareAndSet(false, true)) return CompletableFuture.completedFuture(share.mine);
+        // Before anything is read, so that nothing can be missed.
+        return CompletableFuture.supplyAsync(share.store::changes, storage).thenComposeAsync(changes -> {
+            boolean changed = !share.started || changes != share.changes;
+            long now = System.nanoTime();
+            boolean renew = !share.started || now - share.renewAt >= 0 || !share.surplus.isEmpty()
+                    || share.tooFew && changed && now - share.retryAt >= 0;
+            return (renew ? renew(share) : CompletableFuture.<Void>completedFuture(null)).thenApplyAsync(done -> {
+                if (changed) {
+                    SharedDurableActorStore.Arrived arrived = share.store.arrived(tenant, domain, actorType, share.read);
+                    wake(arrived.keys());
+                    share.read = arrived.last();
+                    share.changes = changes;
+                    share.started = true;
+                }
+                return share.mine;
+            }, storage);
+        }, storage).whenComplete((mine, failure) -> share.busy.set(false));
+    }
+
+    /** The shards that this process had after the last {@link #shareShards}. */
+    public List<Integer> shards() { return sharing == null ? java.util.stream.IntStream.range(0, shards.length).boxed().toList() : sharing.mine; }
+
+    private CompletableFuture<Void> renew(Sharing share) {
+        List<Integer> surplus = share.surplus;
+        List<Integer> given = Collections.synchronizedList(new ArrayList<>());
+        List<CompletableFuture<Void>> gives = new ArrayList<>();
+        for (int shard : surplus) gives.add(onLane(shards[shard], null, () -> {
+            if (give(shards[shard])) given.add(shard);
+            return CompletableFuture.completedFuture(null);
+        }));
+        return all(gives).thenComposeAsync(done -> {
+            // Their messages end first. No new ones start, so a later call succeeds.
+            if (!surplus.isEmpty() && given.isEmpty() && System.nanoTime() - share.renewAt < 0)
+                return CompletableFuture.<Void>completedFuture(null);
+            if (closed) return CompletableFuture.<Void>completedFuture(null);
+            long before = System.nanoTime(), lease = share.lease.toNanos();
+            SharedDurableActorStore.Shares result =
+                    share.store.share(tenant, domain, actorType, share.process, shards.length, share.lease, List.copyOf(given));
+            share.renewAt = before + lease / 3;
+            share.retryAt = before + lease / 50;
+            Map<Integer, SharedDurableActorStore.ShardClaim> claims = new HashMap<>();
+            for (SharedDurableActorStore.ShardClaim claim : result.claims()) claims.put(claim.shard(), claim);
+            AtomicBoolean gained = new AtomicBoolean();
+            List<CompletableFuture<Void>> changes = new ArrayList<>();
+            for (Shard s : shards) changes.add(onLane(s, null, () -> {
+                if (claimed(s, claims.get(s.index), result.surplus().contains(s.index))) gained.set(true);
+                return CompletableFuture.completedFuture(null);
+            }));
+            return all(changes).thenComposeAsync(applied -> {
+                share.mine = claims.keySet().stream().sorted().toList();
+                share.surplus = result.surplus();
+                share.tooFew = result.tooFew();
+                if (gained.get()) wake(share.store.unfinished(tenant, domain, actorType));
+                return surplus.isEmpty() && !share.surplus.isEmpty() ? renew(share) : CompletableFuture.<Void>completedFuture(null);
+            }, storage);
+        }, storage);
+    }
+
+    private static CompletableFuture<Void> all(List<CompletableFuture<Void>> steps) {
+        return CompletableFuture.allOf(steps.toArray(CompletableFuture[]::new));
+    }
+
+    /** On the lane. Whether the shard is free of running messages, and so no longer ours. */
+    private boolean give(Shard s) {
+        s.giving = true;
+        if (s.move != null) return false;
+        for (Active a : s.active.values()) if (a.running) return false;
+        lose(s);
+        return true;
+    }
+
+    /** On the lane. Whether the shard's keys have to be looked at, as it is ours now and was not before. */
+    private boolean claimed(Shard s, SharedDurableActorStore.ShardClaim claim, boolean surplus) {
+        boolean had = s.runs();
+        if (s.claim != null && !s.claim.equals(claim)) {
+            lose(s);
+            had = false;
+        }
+        s.claim = claim;
+        if (!surplus) s.giving = false;
+        return s.runs() && !had;
+    }
+
+    /** On the lane. Messages that run are abandoned: nothing of them is saved here. */
+    private void lose(Shard s) {
+        for (Active a : List.copyOf(s.active.values())) retire(s, a);
+        s.stopped.clear();
+        s.afterMove.clear();
+        s.claim = null;
+        s.giving = false;
+        long epoch = Math.addExact(s.placement.epoch(), 1);
+        s.placement = new AttoKeyedActorShardsV1.Placement(s.index, s.placement.owner(), epoch, false);
+        CompletableFuture<Moved> move = s.move;
+        s.move = null;
+        if (move != null) move.complete(new Moved(Status.NOT_OWNER, epoch));
+    }
+
+    private void wake(List<String> keys) {
+        for (String key : keys) {
+            Shard s = shards[shardOf(key)];
+            s.execute(() -> {
+                Active a = s.active.get(key);
+                if (a == null) activate(s, key);
+                else next(s, a);
+            });
+        }
+    }
+
+    private DurableActorStore.Activation activated(Shard s, String key) {
+        return sharing == null ? store.activate(address(key)) : sharing.store.activate(address(key), s.claim);
+    }
+
+    /** Removes some receipts that are old enough. Never many, as a message waits for it. */
+    private void forgetReceipts() {
+        long remember = remembered;
+        if (remember < 0 || closed || !forgetting.tryLock()) return;
+        try {
+            long now = System.currentTimeMillis();
+            if (pass == null) {
+                if (now < nextPass && nextPass - now <= MOST_BETWEEN_PASSES) return; // not if the clock was set back
+                nextPass = now + Math.min(MOST_BETWEEN_PASSES, remember / 8);
+                pass = store.beginReceiptPass(now, now - remember);
+            }
+            if (pass != null) pass = store.forgetReceipts(tenant, domain, actorType, pass, 256);
+        } catch (IllegalStateException failure) { // what a message does to the store tells the host
+            pass = null;
+        } finally {
+            forgetting.unlock();
+        }
     }
 
     /**
@@ -599,9 +823,11 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         if (active == null) {
             activate(s, key);
         } else if (fresh) {
-            active.pending.add(mail);
+            // With other processes it reads each message from there, as one of theirs may come before this one.
+            if (sharing == null) active.pending.add(mail);
             next(s, active);
         }
+        forgetReceipts();
         return fresh ? Status.OK : Status.DUPLICATE;
     }
 
@@ -645,16 +871,16 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
      * @param converting if not null, also start it to convert its state, and say how that ended
      */
     private void activate(Shard s, String key, CompletableFuture<Outcome> converting) {
-        if (closed || s.move != null || s.active.containsKey(key) || s.stopped.containsKey(key)) {
+        if (closed || !s.runs() || s.move != null || s.active.containsKey(key) || s.stopped.containsKey(key)) {
             if (converting != null) converting.complete(s.stopped.containsKey(key) ? Outcome.STOPPED : Outcome.NOTHING_TO_DO);
-            else if (s.move != null) s.afterMove.add(key);
+            else if (s.move != null && s.runs()) s.afterMove.add(key);
             return;
         }
         Active a = new Active(key, owner(s));
         a.converting = converting;
         try {
             describe();
-            DurableActorStore.Activation saved = store.activate(address(key));
+            DurableActorStore.Activation saved = activated(s, key);
             a.epoch = saved.epoch();
             a.state = saved.snapshot();
             a.pending.addAll(saved.inbox());
@@ -703,6 +929,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             }
             a.converting.complete(a.conversion == null ? Outcome.NOTHING_TO_DO : Outcome.CONVERTED);
             a.running = false;
+            refill(a);
             if (a.pending.isEmpty() && s.move == null) {
                 rest(s, a);
                 return;
@@ -725,10 +952,11 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     }
 
     /** Give the actor its next message, if it is free. */
-
     private void next(Shard s, Active a) {
-        if (a.running || a.retired || s.move != null || a.pending.isEmpty()) return;
+        if (a.running || a.retired || s.move != null || !s.runs()) return;
         try {
+            refill(a);
+            if (a.pending.isEmpty()) return;
             Object message = decode(a.pending.peek().payload());
             if (!accepts(message)) // accepted by another version
                 throw new IllegalStateException("message " + a.pending.peek().deliveryId() + " is not of a type this version receives");
@@ -737,6 +965,11 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         } catch (RuntimeException failure) {
             stopKey(s, a, failure.toString());
         }
+    }
+
+    /** What was accepted meanwhile is only in the store, if others accept messages, too. */
+    private void refill(Active a) {
+        if (sharing != null && a.pending.isEmpty()) a.pending.addAll(sharing.store.unread(address(a.key)));
     }
 
     /** Collect the turn's outputs until its end marker, which the actor always emits last. */
@@ -811,11 +1044,24 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     }
 
     private void stopKey(Shard s, Active a, String reason) {
+        if (sharing != null && lost(s)) { // that is why it failed, and nothing is wrong with the key
+            retire(s, a);
+            lose(s);
+            return;
+        }
         if (a.converting != null) a.converting.complete(Outcome.STOPPED);
         retire(s, a);
         s.stopped.put(a.key, new Stop(a.node.name(), reason));
         counts.get(a.node.name()).stopped.incrementAndGet();
         if (s.move != null) finishMoveIfQuiet(s);
+    }
+
+    private boolean lost(Shard s) {
+        try {
+            return s.claim == null || !sharing.store.holds(tenant, domain, actorType, s.claim);
+        } catch (IllegalStateException failure) {
+            return false; // the store fails: the key stops, like in any other failure
+        }
     }
 
     private void retire(Shard s, Active a) {
@@ -895,10 +1141,11 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         Objects.requireNonNull(how, "how");
         Shard s = shards[shardOf(key)];
         return onLane(s, Status.CLOSED, () -> {
+            if (!s.runs()) return CompletableFuture.completedFuture(Status.NOT_OWNER);
             if (s.move != null) return CompletableFuture.completedFuture(Status.BUSY);
             if (s.stopped.containsKey(key) && how == Resume.DISCARD) {
                 Active a = new Active(key, owner(s));
-                DurableActorStore.Activation saved = store.activate(address(key));
+                DurableActorStore.Activation saved = activated(s, key);
                 a.epoch = saved.epoch();
                 a.state = saved.snapshot();
                 a.pending.addAll(saved.inbox());
@@ -1014,7 +1261,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         List<String> busy = new ArrayList<>();
         for (Active a : List.copyOf(s.active.values())) {
             retire(s, a);
-            if (!a.pending.isEmpty()) busy.add(a.key);
+            if (sharing != null || !a.pending.isEmpty()) busy.add(a.key);
         }
         long epoch = Math.addExact(s.placement.epoch(), 1);
         s.placement = new AttoKeyedActorShardsV1.Placement(s.index, to.name(), epoch, false);
@@ -1039,6 +1286,12 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             ends.add(end);
         }
         CompletableFuture.allOf(ends.toArray(CompletableFuture[]::new)).join();
+        if (sharing == null) return;
+        try {
+            sharing.store.leave(tenant, domain, actorType, sharing.process);
+        } catch (IllegalStateException failure) {
+            // the others wait for the end of the lease, then
+        }
     }
 
     private <T> CompletableFuture<T> onLane(Shard s, T whenClosed, Supplier<CompletableFuture<T>> step) {
