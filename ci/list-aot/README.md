@@ -1,6 +1,9 @@
 # Bounded list guest compiler
 
-On Linux, build SOURCE.atto OUTPUT selects the bounded LLVM profile.
+For Truffle use `run --list-truffle SOURCE.atto`. It checks the source and builds
+a fresh Truffle call target from the bounded list plan. The target has no fallback
+to the legacy evaluator. A build without an explicit guest target is rejected.
+The two explicit offline targets below are retained for compatibility.
 The .ores device build and general execution route are unchanged. This is
 an extension-based route. It does not enable the general Atto compiler
 to lower comprehensions in arbitrary programs.
@@ -13,8 +16,7 @@ oreslang build --list-native input.atto ./guest-native
 # Use the independent C++ frontend from atto-source.llvm PR 2574.
 export ATTO_LIST_LLVM_DRIVER=/absolute/path/to/tools/list-aot/build_list_aot.py
 export ATTO_LIST_FRONTEND=/absolute/path/to/list_frontend
-oreslang build input.atto ./guest-llvm
-# The explicit --list-llvm spelling remains available.
+oreslang build --list-llvm input.atto ./guest-llvm
 ```
 
 Use trusted absolute tool paths. The LLVM route requires /usr/bin/python3,
@@ -117,3 +119,45 @@ without going through the bounded emitter.
 The normal parser still restricts these expressions to the list profile.
 The general backend visitors, arbitrary iterators and destructible
 element cleanup remain outside this change.
+
+## Truffle checks
+
+Run `bash ci/list-aot/test-truffle.sh` with the repository JDK and Maven.
+This exercises the Truffle target on the JVM and prints the runtime name.
+An optimizing runtime alone does not prove that a particular loop compiled.
+Keep guest Native Image qualification separate. The Truffle command accepts
+integer and Boolean list guests only. A bare empty generator literal has no
+element type. Declare a typed empty list first.
+
+## Strict single-unit build
+
+`OresCompiler.compileForBuildStrictAtto` also lowers a direct local
+`list!` initializer in an ordinary synchronous function. For example,
+
+```atto
+pub fnc squares(List<int> numbers): List<int> {
+    val result = list! for x in numbers, when x > 3, -> x * x;
+    return result;
+}
+```
+
+The original clauses pass strict type and ownership checking. The compiler
+uses the checked projection type for the new list, generates ordinary
+read-only loops and guards, appends surviving values, then transfers the
+completed list into the declared binding. Nested qualified generators
+allocate inside the enclosing guards. The compiler checks this new program
+again before tree shaking. The short form remains a direct initializer.
+The standalone parser and unaudited consumers keep their existing restrictions.
+
+This path handles scalar integer and Boolean lists in direct function-body
+bindings. It rejects imports, unsupported placements and unclear numeric
+widths. For equality on an integer element, a fresh, unobserved local
+`List<int>` initialized with integer literals supplies an exact width for
+a first read-only traversal. A runtime list parameter alone does not
+establish this evidence.
+
+Run `dev.oreslang.compiler.StrictListBuildEntryTest ci/list-aot` on the
+Maven test classpath. It checks 19 conformance programs and compares the
+generated loop to a hand-written loop. These are compiler checks through
+tree shaking. Executable tests below the separate bounded entry point
+cannot qualify runtime-input functions.
