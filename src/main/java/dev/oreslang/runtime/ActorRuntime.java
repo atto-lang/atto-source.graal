@@ -3895,10 +3895,46 @@ public final class ActorRuntime implements AutoCloseable {
         private boolean settled;
         private boolean retainedReceive;
         private boolean answeredByStop;
+        private long started;
+        private long budget;
+        private boolean abandoned;
+        private boolean attempted;
+
+        private void arm(long millis) {
+            if (millis < 0 || millis > Integer.MAX_VALUE) {
+                failSend("Invalid request timeout_ms");
+                return;
+            }
+            if (millis == 0) {
+                failReply("Request timed out");
+                return;
+            }
+            budget = millis * 1_000_000L;
+            started = System.nanoTime();
+            var driver = MonotonicTimerDriver.shared();
+            long handle = driver.armAfter(budget, () -> failReply("Request timed out"));
+            result.whenCompleteRuntime((ignored, failure) -> {
+                driver.cancel(handle);
+                if (result.isCancelled()) abandon();
+            });
+        }
         private SourceReplyPacket value;
 
+        private synchronized void abandon() {
+            abandoned = true;
+            if (value != null) value.close();
+            value = null;
+        }
+
         private synchronized boolean stage(SourceReplyPacket reply) {
-            if (settled || value != null || result.isDone()) return false;
+            if (attempted) return false;
+            attempted = true;
+            // A lost caller cannot make an otherwise valid reply crash the actor.
+            if (abandoned || result.isCancelled()) {
+                reply.close();
+                return true;
+            }
+            if (settled || result.isDone()) return false;
             value = Objects.requireNonNull(reply, "source reply");
             return true;
         }
@@ -3907,6 +3943,11 @@ public final class ActorRuntime implements AutoCloseable {
             if (settled) return null;
             settled = true;
             SourceRequestOutcome outcome;
+            if (budget != 0 && System.nanoTime() - started >= budget) {
+                abandoned = true;
+                commit = send = false;
+                diagnostic = "Request timed out";
+            }
             if (commit && value != null) outcome = new SourceRequestOutcome(true, value, null);
             else {
                 if (value != null) value.close();
@@ -3921,7 +3962,7 @@ public final class ActorRuntime implements AutoCloseable {
                 outcome.value().close();
         }
         private synchronized void retainReceive() {
-            if (retainedReceive || settled) throw new IllegalStateException("invalid source reply retention");
+            if (retainedReceive || (settled && !abandoned)) throw new IllegalStateException("invalid source reply retention");
             retainedReceive = true;
         }
         private void retireEnvelope() {
@@ -3949,8 +3990,14 @@ public final class ActorRuntime implements AutoCloseable {
     }
 
     public OresFuture<SourceRequestOutcome> sourceRequest(ActorRef<Object> ref, Object packet) {
+        return sourceRequest(ref, packet, null);
+    }
+
+    public OresFuture<SourceRequestOutcome> sourceRequest(ActorRef<Object> ref, Object packet, Long timeoutMs) {
         SourceReplyReceipt receipt = new SourceReplyReceipt();
         try {
+            if (timeoutMs != null) receipt.arm(timeoutMs);
+            if (receipt.result.isDone()) return ownCurrentActorFuture(receipt.result);
             if (currentActor.get() != null && currentActor.get().ref == ref)
                 throw new IllegalStateException("serial self-request cannot complete");
             sendRouted(ref, packet, null, null, receipt);
@@ -9742,6 +9789,13 @@ public final class ActorRuntime implements AutoCloseable {
             throw new IllegalArgumentException("E_INIT_SCHEMA: positional and named startup data");
         requireSupervisorContext("spawn under workers");
         requireCallerRuntimeAffinity("spawn under workers");
+        IsolatePolicy policy = mailboxPolicy(kind, mailboxCapacity);
+        StartupArguments packet = captureStartupArguments(arguments);
+        return spawnCodeActor(kind, policy, executor, actorTypeName, null, false, false,
+                new StartupArguments(packet.values(), packet.bytes(), true, startupSnapshot(kind, named), true));
+    }
+
+    private IsolatePolicy mailboxPolicy(ActorKind kind, Integer mailboxCapacity) {
         IsolatePolicy policy = defaultSpawnPolicy();
         if (mailboxCapacity != null) {
             if (mailboxCapacity < 1 || mailboxCapacity > policy.maxMailboxMessages()
@@ -9750,9 +9804,7 @@ public final class ActorRuntime implements AutoCloseable {
             policy = new IsolatePolicy(policy.capabilities(), policy.maxHeapBytes(), mailboxCapacity,
                     policy.maxWallTime(), policy.adversarial());
         }
-        StartupArguments packet = captureStartupArguments(arguments);
-        return spawnCodeActor(kind, policy, executor, actorTypeName, null, false, false,
-                new StartupArguments(packet.values(), packet.bytes(), true, startupSnapshot(kind, named), true));
+        return policy;
     }
 
     /**
@@ -9762,10 +9814,16 @@ public final class ActorRuntime implements AutoCloseable {
      */
     public ActorRef<Object> spawnProgramActor(ActorKind kind, ActorCodeExecutor executor,
             String actorTypeName, List<Object> arguments, Map<String, Long> named) {
+        return spawnProgramActor(kind, executor, actorTypeName, arguments, named, null);
+    }
+
+    public ActorRef<Object> spawnProgramActor(ActorKind kind, ActorCodeExecutor executor,
+            String actorTypeName, List<Object> arguments, Map<String, Long> named, Integer capacity) {
         if (!arguments.isEmpty() && !named.isEmpty())
             throw new IllegalArgumentException("E_INIT_SCHEMA: positional and named startup data");
+        IsolatePolicy policy = mailboxPolicy(kind, capacity);
         StartupArguments packet = captureStartupArguments(arguments);
-        return spawnCodeActor(kind, defaultSpawnPolicy(), executor, actorTypeName, null, false, false,
+        return spawnCodeActor(kind, policy, executor, actorTypeName, null, false, false,
                 new StartupArguments(packet.values(), packet.bytes(), false, startupSnapshot(kind, named), true));
     }
 
@@ -11213,12 +11271,40 @@ public final class ActorRuntime implements AutoCloseable {
         return prepared;
     }
 
+    private <M> void sendRouted(ActorRef<M> ref, M message,
+            ActorPhysicalHotRouteIngressFence.Permit routePermit,
+            ActorPipelineRouteSession.MailFrame pipelineFrame, SourceReplyReceipt sourceReply) {
+        admit(ref, message, routePermit, pipelineFrame, sourceReply, false);
+    }
+
+    public record SendAck(long sequence) {}
+    public record SendFailure(long code, String message) {}
+    public record Admission(SendAck ack, SendFailure error) {}
+    private static final class MailboxQuotaException extends IllegalStateException {
+        MailboxQuotaException(String message) { super(message); }
+        MailboxQuotaException(String message, Throwable cause) { super(message, cause); }
+    }
+
+    /** Only expected admission refusals are values. Authority and type errors still fail. */
+    public <M> Admission trySendResult(ActorRef<M> ref, M message) {
+        try {
+            return new Admission(new SendAck(admit(ref, message, null, null, null, true)), null);
+        } catch (ActorMailboxFullException full) {
+            return new Admission(null, new SendFailure(1, "full"));
+        } catch (ActorTerminatedException stopped) {
+            return new Admission(null, new SendFailure(3, "terminated"));
+        } catch (ActorSealedException | ActorMessageClosedException sealed) {
+            return new Admission(null, new SendFailure(2, "sealed"));
+        } catch (MailboxQuotaException | ActorResourceExhaustedException quota) {
+            return new Admission(null, new SendFailure(4, "quota"));
+        }
+    }
+
     @SuppressWarnings("unchecked")
-    private <M> void sendRouted(
-            ActorRef<M> ref, M message,
+    private <M> long admit(ActorRef<M> ref, M message,
             ActorPhysicalHotRouteIngressFence.Permit routePermit,
             ActorPipelineRouteSession.MailFrame pipelineFrame,
-            SourceReplyReceipt sourceReply) {
+            SourceReplyReceipt sourceReply, boolean acknowledgePublication) {
         requireCallerRuntimeAffinity("send messages");
         if (currentActorKind() == ActorKind.UNTRUSTED) {
             throw new SecurityException("untrusted actors cannot send actor messages");
@@ -11271,7 +11357,7 @@ public final class ActorRuntime implements AutoCloseable {
                     estimateSharedTransportBytes(message, new IdentityHashMap<>(), 0, allowed);
                 }
             } catch (IllegalStateException tooLarge) {
-                throw new IllegalStateException(
+                throw new MailboxQuotaException(
                         "shared actor mailbox memory limit exceeded for " + ref.id() + ": " + tooLarge.getMessage(),
                         tooLarge);
             }
@@ -11281,14 +11367,14 @@ public final class ActorRuntime implements AutoCloseable {
                 estimatePrivateTransportBytes(message, new IdentityHashMap<>(), 0, actorRemaining);
             } catch (IllegalStateException tooLarge) {
                 if (cell.stopped.get()) throw terminated(ref); // STOP closed the memory slice meanwhile
-                throw new IllegalStateException(
+                throw new MailboxQuotaException(
                         "private actor mailbox limit exceeded for " + ref.id() + ": " + tooLarge.getMessage(),
                         tooLarge);
             }
             try {
                 estimatePrivateTransportBytes(message, new IdentityHashMap<>(), 0, runtimeRemaining);
             } catch (IllegalStateException aggregateExceeded) {
-                throw new IllegalStateException(
+                throw new MailboxQuotaException(
                         "private actor aggregate runtime limit exceeded for " + ref.id()
                                 + ": " + aggregateExceeded.getMessage(),
                         aggregateExceeded);
@@ -11305,7 +11391,7 @@ public final class ActorRuntime implements AutoCloseable {
                 reservation = cell.memorySlice.reserveMailbox(prepared);
             } catch (IllegalStateException exceeded) {
                 if (cell.stopped.get()) throw terminated(ref);
-                throw new IllegalStateException(
+                throw new MailboxQuotaException(
                         "private actor mailbox limit exceeded for " + ref.id() + ": " + exceeded.getMessage(),
                         exceeded);
             }
@@ -11379,7 +11465,7 @@ public final class ActorRuntime implements AutoCloseable {
         try {
             cell.schedule();
         } catch (RejectedExecutionException postPublicationFailure) {
-            if (pipelineFrame == null || !mailboxSlotTransferred) {
+            if ((!acknowledgePublication && pipelineFrame == null) || !mailboxSlotTransferred) {
                 // Preserve ordinary ActorRuntime.send failure behavior.
                 throw postPublicationFailure;
             }
@@ -11390,6 +11476,7 @@ public final class ActorRuntime implements AutoCloseable {
             // let a supervisor retry and duplicate an already accepted
             // branch. Admission does not promise eventual processing.
         }
+        return envelope.sequence();
         } finally {
             if (!mailboxSlotTransferred) cell.releaseMailboxSlot(false);
         }
@@ -16084,14 +16171,14 @@ public final class ActorRuntime implements AutoCloseable {
                 }
                 if (!ActorBudgetMath.canReserve(current, outputBytes.get(), bytes,
                         policy.maxHeapBytes())) {
-                    throw new IllegalStateException("shared actor mailbox memory limit exceeded for " + ref.id()
+                    throw new MailboxQuotaException("shared actor mailbox memory limit exceeded for " + ref.id()
                             + ": requested=" + bytes + " used=" + current
                             + " outputUsed=" + outputBytes.get() + " limit=" + policy.maxHeapBytes());
                 }
                 try {
                     actorChargeLedger.reserve(ActorChargeLedger.Kind.MAILBOX, bytes, charge);
                 } catch (IllegalStateException exceeded) {
-                    throw new IllegalStateException("shared actor mailbox memory limit exceeded for "
+                    throw new MailboxQuotaException("shared actor mailbox memory limit exceeded for "
                             + ref.id() + ": " + exceeded.getMessage(), exceeded);
                 }
                 sharedMailboxBytes.set(next);

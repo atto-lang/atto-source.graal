@@ -3679,7 +3679,7 @@ public final class OwnershipChecker {
 
     private boolean directSourceRequest(Ast.Expr value, Scope scope) {
         return value instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr member
-                && member.member().equals("request") && isVerifiedActorReference(syntacticType(member.receiver(), scope));
+                && (member.member().equals("request") || member.member().equals("ask")) && isVerifiedActorReference(syntacticType(member.receiver(), scope));
     }
 
     // Deliberately restricted effect proof: exactly one direct scalar field
@@ -6548,15 +6548,21 @@ public final class OwnershipChecker {
             }
             if (receiver != null) requireNoLinePlanAlias(receiver, scope);
         }
-        if (call.callee() instanceof Ast.MemberExpr member && call.arguments().size() == 1) {
+        if (call.callee() instanceof Ast.MemberExpr member && (call.arguments().size() == 1
+                || (member.member().equals("ask") && call.arguments().size() == 2))) {
             Ast.TypeRef owner = syntacticType(member.receiver(), scope);
-            if (member.member().equals("request") && isVerifiedActorReference(owner)) {
+            if ((member.member().equals("request") || member.member().equals("ask")) && isVerifiedActorReference(owner)) {
                 if (admittedRequestCall != call || !(member.receiver() instanceof Ast.NameExpr))
                     throw error(E_LIFETIME, "typed request: directly await a request or retain one task-local pending val");
                 checkExpr(member.receiver(), scope, false);
                 if (call.arguments().getFirst() instanceof Ast.NameExpr)
                     throw error(E_MOVE_UNPROVEN, "typed request: transfer a named request owner with take!");
                 ValueInfo message = checkExpr(call.arguments().getFirst(), scope, true);
+                if (call.arguments().size() == 2) {
+                    if (!(call.arguments().getLast() instanceof Ast.NamedArgExpr timeout) || !timeout.name().equals("timeout_ms"))
+                        throw error(E_UNSUPPORTED, "typed request: expected named timeout_ms");
+                    checkExpr(timeout.value(), scope, false);
+                }
                 if (isBorrowValue(message) || containsBorrowType(message.type))
                     throw error(E_BORROW, "typed request: request requires the owned message");
                 Ast.TypeRef reply = requestReply(message.type);
@@ -6564,7 +6570,7 @@ public final class OwnershipChecker {
                 Ast.TypeRef result = new Ast.TypeRef("Result", List.of(reply, Ast.TypeRef.simple("RequestError")), false);
                 return new ValueInfo(new Ast.TypeRef("Future", List.of(result), false), ValueKind.MOVE_ONLY, null);
             }
-            if (member.member().equals("respond_with") && owner != null && owner.name().equals("ActorMail")
+            if ((member.member().equals("respond_with") || member.member().equals("reply")) && owner != null && owner.name().equals("ActorMail")
                     && owner.arguments().size() == 1 && isRequestPayload(owner.arguments().getFirst())) {
                 if (!(member.receiver() instanceof Ast.NameExpr name) || directRequestMail(
                         new Ast.MemberExpr(name, "value"), scope) == null)
