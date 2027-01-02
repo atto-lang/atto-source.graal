@@ -302,8 +302,12 @@ look at them, so do not use both kinds on one file at the same time.
 ## Storage
 
 `SqliteDurableActorStore` keeps everything in one file, in WAL mode with
-`synchronous=FULL`, and `fullfsync` for macOS. A message costs one transaction to
-accept, one to save, and one per output delivered. Writes are not grouped yet.
+`synchronous=FULL`, and `fullfsync` for macOS. A message needs one save to
+accept, one when it has run, and one per output delivered, and each save waits for the drive.
+Saves that wait at the same moment share one transaction, up to 64 of them, so many keys
+at once are much faster than one key. If one of them is refused, the others are still saved.
+If the transaction itself fails, as with a full disk, all of them fail and none is saved.
+A shard saves one thing at a time, so more shards can share more.
 
 Payloads are dropped once a message is consumed or an output is acknowledged.
 Their IDs stay for 7 days after the message was accepted, because they are what
