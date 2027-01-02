@@ -77,6 +77,8 @@ public final class OresEvalRootNode extends RootNode {
     public static final String INIT_ONLY_COMMAND = "__ores_internal_init_only__";
     public static final String MAIN_ONLY_COMMAND = "__ores_internal_main_only__";
     public static final String LINKED_EXIT_COMMAND = "__atto_internal_linked_exit__";
+    /** The same after a main that failed or was told to stop. */
+    public static final String FAILED_EXIT_COMMAND = "__atto_internal_failed_exit__";
     public static final String INVOKE_ROOT_PUBLIC_COMMAND = "__atto_internal_invoke_root_public__";
     public static final String INVOKE_PUBLIC_COMMAND = "__ores_internal_invoke_public__";
     public static final String REGISTER_IMPORT_COMMAND = "__ores_internal_register_import__";
@@ -252,6 +254,10 @@ public final class OresEvalRootNode extends RootNode {
 
         if (isControl(arguments, LINKED_EXIT_COMMAND)) {
             return context.drainLinkedExit(this);
+        }
+        if (isControl(arguments, FAILED_EXIT_COMMAND)) {
+            context.endFailedProgram(this);
+            return false;
         }
         Evaluator current = evaluator(context);
         if (isControl(arguments, LINK_ONLY_COMMAND)) {
@@ -1997,17 +2003,72 @@ public final class OresEvalRootNode extends RootNode {
             Ast.MethodDecl startup = dev.oreslang.runtime.ActorStartupProfile.init(klass, this::isNominalEnum) != null ? null
                     : findMethod(klass, CallableSelector.instance("on_start", 0));
             if (startup == null) return state;
+            if (startWaits(klass, startup)) {
+                return new SourceActorState(actorContext.self().id(), actorTypeName, object, new WaitingStart(startup, saved));
+            }
             try {
                 executeActorLifecycleMethod(object, startup, startup.name(), List.of(), Map.of());
-                // on_start gives these fields their first value, so a restart keeps the stored one.
-                for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
-                    if (field.initializer() == null) fields.put(field.name(), saved.fields().get(field.name()));
-                }
+                keepStoredFields(object, saved);
                 return state;
             } catch (RuntimeException | Error failure) {
                 state.releaseState();
                 throw failure;
             }
+        }
+
+        /** on_start gives these fields their first value, so a restart keeps the stored one. */
+        private void keepStoredFields(OresObject object, CommittedState saved) {
+            for (Ast.FieldDecl field : effectiveFields(object.klass, classVisitSet())) {
+                if (field.initializer() == null) object.fields.put(field.name(), saved.fields().get(field.name()));
+            }
+        }
+
+        private boolean startWaits(Ast.ClassDecl klass, Ast.MethodDecl startup) {
+            return hookWaits(startup) && !provedSealedScalarStartup(startup) && !provedOwnedLifecycle(klass, startup);
+        }
+
+        private static void requireStarted(OresObject object) {
+            for (Map.Entry<String, Object> field : object.fields.entrySet()) {
+                if (field.getValue() == UNINITIALIZED_FIELD) {
+                    throw new IllegalStateException(
+                            "actor '" + object.klass.name()
+                                    + "' startup did not initialize field '"
+                                    + field.getKey() + "'");
+                }
+            }
+            if (object.ownedState != null) object.ownedState.requireInitialized();
+        }
+
+        @Override
+        public OresFuture<?> startHook(String actorTypeName, ActorRuntime.ActorOwnedGuestState rawState) {
+            return rawState instanceof SourceActorState state && state.start() != null
+                    ? startSourceMethodTask(state.start().hook(), state.object(), List.of()) : null;
+        }
+
+        @Override
+        public void startHookDone(String actorTypeName, ActorRuntime.ActorOwnedGuestState rawState) {
+            SourceActorState state = (SourceActorState) rawState;
+            requireStarted(state.object());
+            if (state.start().saved() != null) keepStoredFields(state.object(), state.start().saved());
+        }
+
+        @Override
+        public boolean tearDownWaits(String actorTypeName) {
+            Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
+            Ast.MethodDecl teardown = findMethod(klass, CallableSelector.instance("tear_down", 0));
+            return teardown != null && hookWaits(teardown) && !provedOwnedLifecycle(klass, teardown);
+        }
+
+        @Override
+        public OresFuture<?> startTearDown(
+                String actorTypeName,
+                ActorRuntime.ActorOwnedGuestState rawState,
+                ActorRuntime.ActorContext<Object> actorContext) {
+            SourceActorState state = tearDownState(actorTypeName, rawState, actorContext);
+            Ast.MethodDecl teardown = findMethod(state.object().klass, CallableSelector.instance("tear_down", 0));
+            // An upgrade may have brought a version without the hook.
+            return teardown == null ? OresFuture.completed(null)
+                    : startSourceMethodTask(teardown, state.object(), List.of());
         }
 
         @Override
@@ -2092,24 +2153,19 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.MethodDecl startup = init != null ? init : findMethod(
                         klass, CallableSelector.instance("on_start", 0));
                 if (startup != null) {
-                    if (hookWaits(startup) && !provedSealedScalarStartup(startup)
-                            && !provedOwnedLifecycle(klass, startup)) {
-                        throw new IllegalStateException(
-                                "actor on_start cannot suspend; startup must finish before ready settles");
+                    if (startWaits(klass, startup)) {
+                        if (init != null || !inputs.isEmpty()) {
+                            throw new IllegalStateException(
+                                    "an actor start that takes values cannot wait; wait in on_start of an actor without them");
+                        }
+                        // The runtime runs it as a task, and the actor is ready after that.
+                        return new SourceActorState(
+                                actorContext.self().id(), actorTypeName, object, new WaitingStart(startup, null));
                     }
                     executeActorLifecycleMethod(object, startup, startup.name(), startupArguments, inputs);
                 }
 
-                for (Map.Entry<String, Object> field : fields.entrySet()) {
-                    if (field.getValue() == UNINITIALIZED_FIELD) {
-                        throw new IllegalStateException(
-                                "actor '" + klass.name()
-                                        + "' startup did not initialize field '"
-                                        + field.getKey() + "'");
-                    }
-                }
-
-                if (object.ownedState != null) object.ownedState.requireInitialized();
+                requireStarted(object);
                 return new SourceActorState(
                         actorContext.self().id(),
                         actorTypeName,
@@ -2615,8 +2671,7 @@ public final class OresEvalRootNode extends RootNode {
             context.actors().suspendCurrentUserMailboxUntil(exchange.mailboxCompletion(completion));
         }
 
-        @Override
-        public void tearDownActor(
+        private static SourceActorState tearDownState(
                 String actorTypeName,
                 ActorRuntime.ActorOwnedGuestState rawState,
                 ActorRuntime.ActorContext<Object> actorContext) {
@@ -2626,14 +2681,22 @@ public final class OresEvalRootNode extends RootNode {
                 throw new SecurityException(
                         "source actor tear_down does not match actor-owned state");
             }
+            return state;
+        }
+
+        @Override
+        public void tearDownActor(
+                String actorTypeName,
+                ActorRuntime.ActorOwnedGuestState rawState,
+                ActorRuntime.ActorContext<Object> actorContext) {
+            SourceActorState state = tearDownState(actorTypeName, rawState, actorContext);
             Ast.MethodDecl teardown = findMethod(
                     state.object().klass,
                     CallableSelector.instance("tear_down", 0));
             if (teardown == null) return;
             if (teardown.async() || teardown.suspends()
                     || hookWaits(teardown) && !provedOwnedLifecycle(state.object().klass, teardown)) {
-                throw new IllegalStateException(
-                        "actor tear_down cannot suspend until scheduler-owned teardown awaits are supported");
+                throw new IllegalStateException("a tear_down that waits has to run as a task");
             }
             // Deliberately bypass ordinary method lookup/call: actor tear_down
             // is not callable by guest source and can only enter from the
@@ -2880,8 +2943,11 @@ public final class OresEvalRootNode extends RootNode {
             // MAIN_ONLY is already executing inside OresVM's ROOT_TASK.
             // Never park the CONTROL carrier on an async result here; the
             // enclosing root Task owns the wait and fresh-resume transition.
+            rootMain = main;
             return callFunction(main, List.of(arguments));
         }
+
+        private Ast.FunctionDecl rootMain;
 
         private Object invokePublic(String name, Object[] arguments) {
             Ast.FunctionDecl fn = findFunction(name, arguments.length);
@@ -5893,7 +5959,7 @@ public final class OresEvalRootNode extends RootNode {
                         expr.expression(), seen);
             }
             if (stmt instanceof Ast.DeferStmt defer) {
-                return expressionContainsPotentialSuspension(
+                return defer.waits() || expressionContainsPotentialSuspension(
                         defer.expression(), seen);
             }
             if (stmt instanceof Ast.BlockStmt block) {
@@ -6680,6 +6746,15 @@ public final class OresEvalRootNode extends RootNode {
                 return;
             }
             Ast.Expr defer = registration.delayed();
+            if (defer instanceof Ast.LambdaExpr waiting && waiting.suspends()) {
+                // `susp defer { … }`: a block of this function. A return ends only the cleanup.
+                runBlock(task, waiting.blockBody(), env, (owner, finished) -> runOneDefer(
+                        owner, env, defers,
+                        finished.kind() == SourceFlowKind.THROW
+                                ? mergeCleanupFailure(currentFlow, finished.failure()) : currentFlow,
+                        continuation));
+                return;
+            }
             evalSuspendableExpr(
                     task,
                     defer instanceof Ast.LambdaExpr
@@ -11968,7 +12043,6 @@ public final class OresEvalRootNode extends RootNode {
                 return instantiateHost(hostClass, args);
             }
             Ast.ClassDecl klass = findClass(created.type().name());
-            if (klass != null) requireLexicalClassAccess(env, klass);
             Evaluator owner = this;
             boolean externalConstruction = false;
             if (klass == null) {
@@ -12616,6 +12690,14 @@ public final class OresEvalRootNode extends RootNode {
                     lexical.retired = true;
                     if (lexical.scope == null) done.accept(owner, flow);
                     else finishStructuredTaskScope(owner, lexical.scope, flow, false, true, done);
+                };
+            }
+            // Before its tasks are retired: their cleanup has a limit from now on.
+            if (function != null && function == rootMain) {
+                SourceFlowCont ended = continuation;
+                continuation = (owner, flow) -> {
+                    if (flow.kind() == SourceFlowKind.THROW) context.mainFailed(flow.failure());
+                    ended.accept(owner, flow);
                 };
             }
             if (function == null || !registersRecover(body)) {
@@ -14066,19 +14148,6 @@ public final class OresEvalRootNode extends RootNode {
                             + "'; same-file placement does not grant actor dependency authority");
         }
 
-        private void requireLexicalClassAccess(Env env, Ast.ClassDecl target) {
-            Ast.ClassDecl lexicalClass = env.lexicalContainerClass();
-            if (!isActorLexicalBoundary(lexicalClass) || lexicalClass == target
-                    || target.actorKind() != Ast.ActorKind.NONE // sibling actors: isolated mailboxes
-                    || dev.oreslang.types.TypeChecker.isPreludeClass(target)) return;
-            throw new IllegalArgumentException(
-                    "actor '" + lexicalClass.name()
-                            + "' cannot implicitly access sibling "
-                            + (target.actorKind() == Ast.ActorKind.NONE ? "class '" : "actor '")
-                            + target.name()
-                            + "'; move the dependency to another source unit and import it explicitly");
-        }
-
         private String classOwner(Ast.ClassDecl target) {
             for (Map.Entry<String, Ast.ClassDecl> entry : classes.entrySet()) {
                 if (entry.getValue() != target) continue;
@@ -15326,7 +15395,6 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 Ast.ClassDecl klass = findClass(name.name());
                 if (klass != null) {
-                    requireLexicalClassAccess(env, klass);
                     return new ClassFacade(this, klass);
                 }
                 Object imported = importedValue(name.name());
@@ -21444,14 +21512,25 @@ public final class OresEvalRootNode extends RootNode {
         @Override public String toString() { return CycleSafeDisplay.render(this); }
     }
 
+    /**
+     * An on_start that waits and has not run yet.
+     * @param saved what the failed incarnation left, or null for a first start
+     */
+    private record WaitingStart(Ast.MethodDecl hook, Evaluator.CommittedState saved) { }
+
     private record SourceActorState(
             ActorRuntime.ActorId ownerActorId,
             String actorTypeName,
             OresObject object,
-            StepUndo undo)
+            StepUndo undo,
+            WaitingStart start)
             implements ActorRuntime.ActorOwnedGuestState {
         private SourceActorState(ActorRuntime.ActorId ownerActorId, String actorTypeName, OresObject object) {
-            this(ownerActorId, actorTypeName, object, new StepUndo(SourceActorState::immutableParts));
+            this(ownerActorId, actorTypeName, object, null);
+        }
+
+        private SourceActorState(ActorRuntime.ActorId ownerActorId, String actorTypeName, OresObject object, WaitingStart start) {
+            this(ownerActorId, actorTypeName, object, new StepUndo(SourceActorState::immutableParts), start);
         }
 
         private static Iterable<?> immutableParts(Object value) {
