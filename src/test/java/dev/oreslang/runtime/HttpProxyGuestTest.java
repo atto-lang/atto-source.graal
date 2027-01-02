@@ -67,8 +67,8 @@ final class HttpProxyGuestTest {
                 val target = request.target;
                 val int seen = self.handle_state(critical-write |s| -> { set s.seen <- s.seen + 1; return s.seen; });
                 if request.method eq "CONNECT" do
-                  val done = trap! await request.tunnel(target, 3000);
-                  if done.is_err() && request.can_respond do
+                  val ended = trap! await request.tunnel(target, 3000);
+                  if ended.is_err() && request.can_respond do
                     await request.respond(502, "text/plain", "no tunnel");
                   fi
                   return;

@@ -50,7 +50,12 @@ public final class Ast {
         public Program(List<ModuleDecl> modules) { this(null, List.of(), modules); }
     }
 
-    public enum ImportKind { MODULE, ACTOR, CLASS, FUNCTION, INTERFACE, CONTRACT, TRAIT, STRUCT, TYPE, TYPES, ALL }
+    public enum ImportKind {
+        MODULE, ACTOR, CLASS, FUNCTION, INTERFACE, CONTRACT, TRAIT, STRUCT, TYPE, TYPES, ALL;
+
+        /** Whether the imported name is a class, or a struct, which is checked and run as one. */
+        public boolean isClass() { return this == CLASS || this == STRUCT; }
+    }
 
     public record ImportDecl(
             ImportKind kind,
@@ -338,6 +343,9 @@ public final class Ast {
             arguments = List.copyOf(arguments);
         }
         public static TypeRef simple(String name) { return new TypeRef(name, List.of(), false); }
+        /** The result {@code : this}: the method gives back the object it was called on. */
+        public static TypeRef receiver() { return simple("$this"); }
+        public boolean isReceiver() { return name.equals("$this"); }
         /** A compile-time, binding-derived type; never a runtime typeof call. */
         public static TypeRef typeQuery(String binding) {
             if (binding == null || binding.isBlank()) {
@@ -539,12 +547,17 @@ public final class Ast {
      * <p>{@code receives} is the modifier of a parameter that a caller may give a
      * value with {@code take!}, or null. It does not make the parameter an owner.
      */
+    /** @param defaultValue the constant a call may leave out, or null when the argument is required */
     public record Param(TypeRef type, String name, boolean structural, boolean mutable, boolean consuming,
-                        Receives receives) {
+                        Receives receives, Expr defaultValue) {
         public enum Receives {
             REBIND, MUT, REBIND_MUT;
             public boolean writes() { return this != REBIND; }
             public boolean rebinds() { return this != MUT; }
+        }
+        public Param(TypeRef type, String name, boolean structural, boolean mutable, boolean consuming,
+                     Receives receives) {
+            this(type, name, structural, mutable, consuming, receives, null);
         }
         public Param(TypeRef type, String name, boolean structural, boolean mutable, boolean consuming) {
             this(type, name, structural, mutable, consuming, null);
@@ -556,24 +569,31 @@ public final class Ast {
         }
         /** The same parameter with another type. */
         public Param withType(TypeRef other) {
-            return new Param(other, name, structural, mutable, consuming, receives);
+            return new Param(other, name, structural, mutable, consuming, receives, defaultValue);
         }
         public Param withReceives(Receives marker) {
-            return new Param(type, name, structural, mutable, consuming, marker);
+            return new Param(type, name, structural, mutable, consuming, marker, defaultValue);
+        }
+        public Param withDefault(Expr value) {
+            return new Param(type, name, structural, mutable, consuming, receives, value);
         }
     }
 
     /**
      * A source generic name, its optional compile-time default type and its
-     * optional bound. {@code Sendable} is the only bound: a compiler witness
-     * checked at every call, never a guest interface.
+     * optional bound. {@code Sendable} and {@code Eq} are the only bounds: compiler
+     * witnesses checked at every call, never guest interfaces.
      */
     public record GenericParameter(String name, TypeRef defaultType, String bound) {
         public static final String SENDABLE = "Sendable";
+        public static final String EQ = "Eq";
 
         public GenericParameter(String name, TypeRef defaultType) { this(name, defaultType, null); }
 
         public boolean sendable() { return SENDABLE.equals(bound); }
+
+        /** A call gives this parameter a type whose values {@code eq} can compare. */
+        public boolean equatable() { return EQ.equals(bound); }
 
         /** The names a body may treat as task-safe. */
         public static java.util.Set<String> sendableNames(List<GenericParameter> specs) {
@@ -582,9 +602,9 @@ public final class Ast {
         }
 
         public GenericParameter {
-            if (bound != null && !bound.equals(SENDABLE)) {
+            if (bound != null && !bound.equals(SENDABLE) && !bound.equals(EQ)) {
                 throw new IllegalArgumentException("E_GENERIC_BOUND: generic bound '" + bound
-                        + "' on '" + name + "' is not supported; the only bound is Sendable");
+                        + "' on '" + name + "' is not supported; the bounds are Sendable and Eq");
             }
             if (name == null || name.isBlank() || name.equals("_") || name.startsWith("$")) {
                 throw new IllegalArgumentException("invalid generic parameter name");
@@ -1246,10 +1266,35 @@ public final class Ast {
     /** Closed nominal enum case. The positive tag is declaration identity metadata. */
     public record EnumCase(String name, TypeRef payload, int tag) { }
 
-    /** Closed nominal enum declaration used by compiler-owned exhaustive matching. */
-    public record EnumDecl(String name, List<EnumCase> cases) implements Decl {
-        public EnumDecl { cases = List.copyOf(cases); }
+    /**
+     * Closed nominal enum declaration used by compiler-owned exhaustive matching.
+     *
+     * @param origin where it is declared, or null for an enum of this file. An
+     *               imported one has the name that this file uses, such as {@code lib.Poll}.
+     */
+    public record EnumDecl(String name, Visibility visibility, List<EnumParameter> genericParameters,
+                           List<EnumCase> cases, EnumOrigin origin) implements Decl {
+        public EnumDecl {
+            genericParameters = List.copyOf(genericParameters);
+            cases = List.copyOf(cases);
+        }
+        public EnumDecl(String name, List<EnumCase> cases) { this(name, List.of(), cases); }
+        public EnumDecl(String name, List<EnumParameter> genericParameters, List<EnumCase> cases) {
+            this(name, Visibility.PRIVATE, genericParameters, cases, null);
+        }
+        public EnumDecl withVisibility(Visibility visibility) {
+            return new EnumDecl(name, visibility, genericParameters, cases, origin);
+        }
+        public EnumDecl importedAs(String local, EnumOrigin origin) {
+            return new EnumDecl(local, visibility, genericParameters, cases, origin);
+        }
     }
+
+    /** The unit that declares an enum, and its name there, such as {@code paint.Color}. */
+    public record EnumOrigin(String unit, String name) { }
+
+    /** A type parameter of an enum. {@code equatable} is the bound {@code Eq}. */
+    public record EnumParameter(String name, boolean equatable) { }
 
     public record TypeAliasDecl(
             String name, Visibility visibility, List<String> genericParameters, TypeRef target) implements Decl {
@@ -2374,6 +2419,57 @@ public final class Ast {
         }
     }
 
+    /** The value after {@code <-} where only its value matters; any other expression is returned as it is. */
+    public static Expr arrowSource(Expr value) {
+        return value instanceof RuntimeCallExpr arrow && arrow.operation().equals("$binding_transfer")
+                && arrow.arguments().size() == 1 ? arrow.arguments().getFirst() : value;
+    }
+
+    /**
+     * What the type checker proved about the right side of {@code set a <- b}: it is a plain value
+     * (number, bool, string), which the arrow reads and never lends or moves. The ownership checker sees
+     * syntax only, so it cannot tell this for a caught error's message or a conditional with a call in it.
+     * Keyed by the exact node, like {@link CheckedClassView}.
+     */
+    public static final class CheckedArrowValue {
+        private CheckedArrowValue() { }
+
+        private static final java.lang.ref.ReferenceQueue<Expr> CLEARED = new java.lang.ref.ReferenceQueue<>();
+        private static final java.util.Map<Key, Boolean> VALUES = new java.util.HashMap<>();
+
+        private static final class Key extends java.lang.ref.WeakReference<Expr> {
+            private final int hash;
+            private Key(Expr source, java.lang.ref.ReferenceQueue<Expr> queue) {
+                super(source, queue);
+                hash = System.identityHashCode(source);
+            }
+            @Override public int hashCode() { return hash; }
+            @Override public boolean equals(Object other) {
+                if (this == other) return true;
+                if (!(other instanceof Key key)) return false;
+                Expr value = get();
+                return value != null && value == key.get();
+            }
+        }
+
+        /** A node that is checked more than once is a value only if every check says so. */
+        public static synchronized void record(Expr source, boolean value) {
+            expunge();
+            VALUES.merge(new Key(source, CLEARED), value, Boolean::logicalAnd);
+        }
+
+        public static synchronized boolean isValue(Expr source) {
+            expunge();
+            return VALUES.getOrDefault(new Key(source, null), false);
+        }
+
+        private static void expunge() {
+            for (java.lang.ref.Reference<? extends Expr> cleared; (cleared = CLEARED.poll()) != null; ) {
+                VALUES.remove(cleared);
+            }
+        }
+    }
+
     /**
      * Compiler-verified static ordinary-class domain for a computed-index
      * receiver. The key is the exact receiver AST node admitted by the type
@@ -2645,8 +2741,12 @@ public final class Ast {
     public record MemberExpr(Expr receiver, String member) implements Expr { }
     public record IndexExpr(Expr receiver, Expr index) implements Expr { }
 
-    public record NewExpr(TypeRef type, List<Expr> arguments) implements Expr {
+    /** {@code struct} marks the literal {@code P{x: 1}}, which is the only way to build a struct. */
+    public record NewExpr(TypeRef type, List<Expr> arguments, boolean struct) implements Expr {
         public NewExpr { arguments = List.copyOf(arguments); }
+        public NewExpr(TypeRef type, List<Expr> arguments) { this(type, arguments, false); }
+        /** The same expression with other arguments. */
+        public NewExpr with(List<Expr> replaced) { return new NewExpr(type, replaced, struct); }
     }
 
     /**
@@ -3041,8 +3141,20 @@ public final class Ast {
         }
     }
 
+    /** What a trap does with an operand whose static type holds an Option. */
+    public enum TrapOption {
+        /** As the parser leaves it: the checker looks at the type of the operand. */
+        BY_TYPE,
+        /** {@code trap!?}: the Option stays. */
+        KEEP,
+        /** Set by the checker: one Option layer goes away, and None is an Err. */
+        REMOVE
+    }
+
     /** Caller-side capture of ordinary failure as a Result. */
-    public record TrapExpr(Expr expression) implements Expr { }
+    public record TrapExpr(Expr expression, TrapOption option) implements Expr {
+        public TrapExpr(Expr expression) { this(expression, TrapOption.BY_TYPE); }
+    }
 
     public record ChannelOpExpr(
             ChannelOperation operation,
