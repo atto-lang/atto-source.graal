@@ -979,6 +979,13 @@ public final class Parser {
         if (ActorProtocolTypestateV1.containsProtocol(tokens)) {
             ActorProtocolTypestateV1.Catalog protocol =
                     UnarySessionPreflight.declarations(tokens);
+            if (ProtocolSessions.admits(protocol)) {
+                Parser clients = new Parser(ProtocolSessions.expand(protocol, tokens),
+                        attoCallableVersion, canonicalAttoSource, false);
+                Ast.Program parsed = clients.parseProgram();
+                warnings.addAll(clients.warnings);
+                return ProtocolSessions.lower(protocol, parsed);
+            }
             List<Token> withoutProtocol =
                     ActorProtocolTypestateV1.withoutProtocolPrelude(tokens);
             UnarySessionPreflight.check(protocol, withoutProtocol);
@@ -4284,8 +4291,33 @@ public final class Parser {
         int messageConcurrency = 1;
         boolean declaredRequestConcurrency = false;
         boolean declaredMessageConcurrency = false;
+        Integer mailboxCapacity = null;
 
         while (!check(terminator) && !check(EOF)) {
+            if (isContextualIdentifier("mailbox") && tokens.get(current + 1).type() == LBRACE) {
+                Token start = advance();
+                if (mailboxCapacity != null || isAbstract || prefix.transport() != Ast.ActorTransport.GENERIC)
+                    throw error(start, "E_MAILBOX: expected one mailbox on a concrete local actor");
+                advance();
+                boolean overflow = false;
+                do {
+                    Token field = consume(IDENT, "E_MAILBOX: expected capacity or overflow");
+                    consume(COLON, "E_MAILBOX: expected ':'");
+                    if (field.lexeme().equals("capacity") && mailboxCapacity == null) {
+                        Token count = consume(INT, "E_MAILBOX: expected positive integer capacity");
+                        try { mailboxCapacity = Integer.valueOf(count.lexeme()); }
+                        catch (NumberFormatException invalid) { throw error(count, "E_MAILBOX: invalid capacity"); }
+                        if (mailboxCapacity < 1 || mailboxCapacity > 1024) throw error(count, "E_MAILBOX: capacity must be 1..1024");
+                    } else if (field.lexeme().equals("overflow") && !overflow) {
+                        Token mode = consume(SYMBOL_LITERAL, "E_MAILBOX: expected #reject");
+                        if (!mode.lexeme().equals("reject")) throw error(mode, "E_MAILBOX: expected #reject");
+                        overflow = true;
+                    } else throw error(field, "E_MAILBOX: duplicate or unknown mailbox option");
+                } while (match(COMMA) && !check(RBRACE));
+                consume(RBRACE, "E_MAILBOX: expected '}'");
+                if (!overflow || mailboxCapacity == null) throw error(start, "E_MAILBOX: capacity and overflow required");
+                continue;
+            }
             List<Ast.Annotation> annotations = parseAnnotations();
             Modifiers mods = parseModifiers(true);
             if (match(DEFINE)) {
@@ -4675,7 +4707,7 @@ public final class Parser {
         return new Ast.ClassDecl(
                 name, visibility, isAbstract, actorKind, generics, parents, interfaces, fields, null, methods,
                 new Ast.ActorConcurrency(prefix.transport(), requestConcurrency, messageConcurrency,
-                        prefix.serial(), prefix.unary()),
+                        prefix.serial(), prefix.unary(), mailboxCapacity),
                 sealedStateFields, prefix.durable()
                         ? List.of(new Ast.Annotation(dev.oreslang.types.TypeChecker.DURABLE, List.of()))
                         : blockFields > 0 ? List.of(new Ast.Annotation(dev.oreslang.ast.SealedActorState.BLOCK, List.of())) : List.of(),
@@ -12114,6 +12146,8 @@ public final class Parser {
             } else {
                 // No name in the source can be this one, so the clauses cannot see it.
                 errorName = "$caught";
+                // An error class from another file extends Error, also when this file never names it.
+                usedPreludeProducts.add("Error");
                 catchBody = List.of(new Ast.ExprStmt(new Ast.RuntimeCallExpr("throw",
                         List.of(new Ast.NameExpr(errorName)))));
                 for (CatchClause clause : clauses.reversed()) {
@@ -14978,7 +15012,7 @@ public final class Parser {
                 case "<" -> ">="; case "<=" -> ">"; case ">" -> "<="; case ">=" -> "<"; case "==" -> "!="; default -> "==";
             };
             java.util.function.Function<String,Interval> edge=test->{
-                if(test.equals("=="))return binding.range().restrict(">=",peer.minimum()).restrict("<=",peer.maximum());
+                if(test.equals("=="))return binding.range().whenEqual(peer);
                 if(test.equals("!=")&&peer.minimum()!=peer.maximum())return binding.range();
                 return binding.range().restrict(test,test.startsWith("<")?peer.maximum():peer.minimum());
             };
