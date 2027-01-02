@@ -49,12 +49,12 @@ public final class CoreLibrarySources {
     // Existing .ores modules migrated byte-for-byte to .atto; only these
     // names support .ores as a compatibility alias (not a second resource).
     private static final Set<String> MIGRATED_STD_STEMS = Set.of(
-            "core", "assert", "compute", "trace", "db_pool",
+            "core", "assert", "compute", "trace",
             "http_wire", "actor_persistence");
 
     private static final Set<String> STD_SOURCES = Set.of(
             "core.atto", "testing.ores", "assert.atto", "trace.atto", "telemetry.atto",
-            "http_wire.atto", "compute.atto", "db_pool.atto", "db/sqlite.atto", "fs.atto",
+            "http_wire.atto", "compute.atto", "db/sqlite.atto", "fs.atto",
             "actor_persistence.atto",
             "data_pool.ores",
             "otp/supervisor.ores",
@@ -203,6 +203,11 @@ public final class CoreLibrarySources {
             "ores.core/error", "ores.core/error.atto",
             "ores.core/borrow_admission", "ores.core/borrow_admission.atto");
 
+    /** The connection pool needs no operating system, so it moved from std to alloc. */
+    private static final Set<String> DB_POOL_IMPORTS = Set.of(
+            "std/db_pool", "std/db_pool.atto", "atto.std/db_pool", "atto.std/db_pool.atto",
+            "ores.std/db_pool", "ores.std/db_pool.atto");
+
     private record Selector(Layer layer, String rest, boolean v1Root) { }
 
     private static Selector selector(String importPath) {
@@ -211,6 +216,7 @@ public final class CoreLibrarySources {
         if (MOVED_CORE_IMPORTS.contains(importPath)) {
             return new Selector(Layer.CORE, importPath.substring(CORE_IMPORT_PREFIX.length()), true);
         }
+        if (DB_POOL_IMPORTS.contains(importPath)) return new Selector(Layer.ALLOC, "db_pool", true);
         String[][] prefixes = {
                 // AttoLang names only: no other ores.* name selects a v1 unit.
                 {"atto.core/", "CORE", "1"}, {"core/", "CORE", "1"},
