@@ -87,6 +87,11 @@ public final class OresMain {
 
     private static int runForExitStatus(String[] args) throws Exception {
         if (args.length > 0 && "--machine-v1".equals(args[0])) return MachineV1.run(args);
+        if (args.length > 0 && "--select-arms-v1".equals(args[0])) {
+            int status = SelectArmsCliV1.run(args);
+            if (status < 0) throw new UsageException(SelectArmsCliV1.USAGE);
+            return status;
+        }
         // Delegated build/test commands keep their own argument contracts.
         boolean delegated = args.length > 0 && Set.of("build", "test").contains(args[0]);
         int separator = delegated ? -1 : java.util.Arrays.asList(args).indexOf("--");

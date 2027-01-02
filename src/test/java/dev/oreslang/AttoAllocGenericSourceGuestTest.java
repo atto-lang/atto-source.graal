@@ -11,11 +11,13 @@ import static org.junit.jupiter.api.Assertions.*;
 final class AttoAllocGenericSourceGuestTest {
     @Test
     void canonicalGenericModulesPackageExactAttoBytes() throws Exception {
-        for (String name : new String[] {"box", "vec", "string"}) {
-            String canonical = "atto.alloc/" + name;
-            assertEquals(Files.readString(Path.of("stdlib", "alloc", name + ".atto")),
+        // stdlib/alloc/vec.atto is the shared file alloc/policy/vec. The name alloc/vec is another shared file.
+        for (var file : Map.of("box", "box", "policy/vec", "vec", "string", "string").entrySet()) {
+            String canonical = "atto.alloc/" + file.getKey();
+            assertEquals(Files.readString(Path.of("stdlib", "alloc", file.getValue() + ".atto")),
                     CoreLibrarySources.allocSource(canonical));
-            assertEquals(CoreLibrarySources.allocUnitId(canonical), CoreLibrarySources.allocUnitId("alloc/" + name));
+            assertEquals(CoreLibrarySources.allocUnitId(canonical),
+                    CoreLibrarySources.allocUnitId("alloc/" + file.getKey()));
         }
     }
 
