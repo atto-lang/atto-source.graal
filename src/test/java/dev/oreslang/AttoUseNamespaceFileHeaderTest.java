@@ -1,6 +1,7 @@
 package dev.oreslang;
 
 import dev.oreslang.compiler.IncrementalCompiler;
+import dev.oreslang.compiler.PackageLayout;
 import dev.oreslang.parser.Parser;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -34,6 +35,57 @@ final class AttoUseNamespaceFileHeaderTest {
     @Test void useIsStillAnOrdinaryCallableIdentifier() {
         assertNotNull(Parser.parse(
                 "pub routine use(): void { return; }\n"));
+    }
+
+    @Test void fileHeaderIsolatesSiblingProgramsWithoutChangingPackageOrImports() {
+        String first = "src/first.atto", second = "src/second.atto";
+        String program = "use file namespace;\npub fnc main(): int { return 1; }";
+        var inputs = Map.of(first, program, second, program);
+        var layout = new PackageLayout(Map.of("src", "suite"));
+        var result = new IncrementalCompiler().compile(inputs, Map.of(), layout);
+        var one = result.units().get(first);
+        var two = result.units().get(second);
+        assertEquals("pkg:suite", one.packageId());
+        assertEquals(one.packageId(), two.packageId());
+        assertNotEquals(one.namespace(), two.namespace());
+        assertEquals(2, result.namespaceInterfaces().size());
+        String pin = "p_" + "1".repeat(64);
+        var pinned = PackageLayout.pinned(Map.of(first, pin, second, pin));
+        var marker = Parser.parseStrictAtto(program).namespace();
+        assertEquals(one.namespace(), pinned.effectiveNamespace(first, marker));
+        assertEquals(two.namespace(), pinned.effectiveNamespace(second, marker));
+        assertEquals(1, Parser.parseStrictAtto("use file namespace;\n"
+                + "import module math from \"./math.atto\";\n" + MAIN).imports().size());
+        assertNotNull(Parser.parseStrictAtto("pub fnc file(): int { return 0; }"));
+    }
+
+    @Test void strictFileScopeStillRequiresAnExplicitSiblingImport() {
+        var compiler = new IncrementalCompiler();
+        var layout = new PackageLayout(Map.of("src", "suite"));
+        String provider = """
+                use file namespace;
+                define pub module math as
+                  pub fnc positive(int value): bool { return value > 0; }
+                end
+                """;
+        String call = "pub fnc main(): int { if math.positive(42) do return 1; fi return 0; }";
+        String header = "use file namespace;\n";
+        String imported = header + "import module math from \"./math.atto\";\n" + call;
+        var linked = Map.of("src/math.atto", provider, "src/main.atto", imported);
+        var before = compiler.compileStrictAtto(linked, Map.of(), layout);
+        var unlinked = Map.of("src/math.atto", provider, "src/main.atto", header + call);
+        assertThrows(IllegalArgumentException.class,
+                () -> compiler.compileStrictAtto(unlinked, Map.of(), layout));
+        var after = compiler.compileStrictAtto(linked, Map.of(), layout);
+        assertEquals(before.namespaceInterfaces(), after.namespaceInterfaces());
+    }
+
+    @Test void fileNamespaceMustBeAnExactFirstHeader() {
+        for (String header : new String[]{"use file namespace", "use file namespace name;",
+                "use file namespace(1);", "use file namespace; use namespace alias;",
+                "use namespace alias; use file namespace;", "use file namespace; use file namespace;"})
+            assertThrows(IllegalArgumentException.class, () -> Parser.parseStrictAtto(header + "\n" + MAIN), header);
+        assertThrows(IllegalArgumentException.class, () -> Parser.parseStrictAtto(MAIN + "use file namespace;"));
     }
 
     @Test void acceptsDottedNamespaceAndRejectsMissingSemicolon() {

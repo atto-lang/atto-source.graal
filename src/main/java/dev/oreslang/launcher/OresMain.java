@@ -235,11 +235,12 @@ public final class OresMain {
             if (!isGuestSourceFile(path.toString()))
                 throw new UsageException("--verify=strict requires an Atto source file");
             String source = readBoundedOresSource(path);
-            Ast.Program checked = OresCompiler.analyze(Parser.parseVerifiedStrictI64(source));
+            String id = "strict-verified.atto";
+            Ast.Program checked = OresCompiler.analyze(dev.oreslang.compiler.PackageLayout.NONE
+                    .withEffectiveNamespace(id, Parser.parseVerifiedStrictI64(source)));
             if (onlyCheck) return 0;
             // Bind the checked AST to the exact immutable source snapshot.
             // Never read the file a second time or invoke the ordinary parser.
-            String id = "strict-verified.atto";
             var unit = org.graalvm.polyglot.Source.newBuilder(dev.oreslang.OresLanguage.ID, source, id)
                 .mimeType(dev.oreslang.OresLanguage.MIME_TYPE).buildLiteral();
             try (var context = IsolatePolicy.developer().restrictedContextBuilder().build()) {
