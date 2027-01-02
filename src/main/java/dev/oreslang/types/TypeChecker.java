@@ -9965,7 +9965,7 @@ public final class TypeChecker {
             Ast.ClassDecl made = findClass(created.type().name());
             List<Ast.Expr> spreadOut = made == null ? null : spreadOut(created.arguments(), env, generics, self);
             if (spreadOut != null) {
-                Ast.NewExpr whole = new Ast.NewExpr(created.type(), spreadOut);
+                Ast.NewExpr whole = created.with(spreadOut);
                 extensionCalls.put(created, whole);
                 return typeOf(whole, env, generics, self);
             }
@@ -9973,7 +9973,7 @@ public final class TypeChecker {
                 List<Ast.Expr> complete = completeArguments(created.arguments(),
                         List.of(made.constructor().parameters()), "constructor for " + made.name(), env, generics, self);
                 if (complete != null) {
-                    Ast.NewExpr whole = new Ast.NewExpr(created.type(), complete);
+                    Ast.NewExpr whole = created.with(complete);
                     extensionCalls.put(created, whole);
                     return typeOf(whole, env, generics, self);
                 }
@@ -18570,10 +18570,10 @@ public final class TypeChecker {
 
     /** Marks a class whose arrays keep one column per field (atto-spec chapter 27). */
     public static final String INVERTED = "$Inverted";
-    /** Marks an actor whose state and messages the runtime stores (atto-spec chapter 22). */
-    public static final String DURABLE = "$Durable";
     /** Marks a struct that is checked and run as a class with only fields. */
     public static final String STRUCT = "$Struct";
+    /** Marks an actor whose state and messages the runtime stores (atto-spec chapter 22). */
+    public static final String DURABLE = "$Durable";
     /** On a file's root module: an imported class it uses with InvertedArray. */
     public static final String INVERTED_ELEMENT = "$InvertedElement";
 
@@ -18582,10 +18582,6 @@ public final class TypeChecker {
 
     public static boolean isInverted(Ast.ClassDecl klass) {
         return !klass.annotations().isEmpty() && hasClassMarker(klass, INVERTED);
-    }
-
-    public static boolean isDurable(Ast.ClassDecl klass) {
-        return !klass.annotations().isEmpty() && hasClassMarker(klass, DURABLE);
     }
 
     public static boolean isStruct(Ast.ClassDecl klass) {
@@ -18615,6 +18611,10 @@ public final class TypeChecker {
             throw new IllegalArgumentException("E_STRUCT: field " + missing.keySet().iterator().next() + " of "
                     + klass.name() + " has no value");
         }
+    }
+
+    public static boolean isDurable(Ast.ClassDecl klass) {
+        return !klass.annotations().isEmpty() && hasClassMarker(klass, DURABLE);
     }
 
     private boolean isInverted(Type type) {
