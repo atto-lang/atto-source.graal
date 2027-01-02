@@ -333,6 +333,8 @@ endpoint.keepPromoted(Path.of("/var/lib/shop/deploy"), BUILD_COMMIT, 10_000, log
   of one service need one directory each.
 - **Saved actors** (`AttoDurableDeployTargetV1`) take part too. What they saved
   survives anyway, see [DURABLE_KEYED_ACTORS_V1](runtime/DURABLE_KEYED_ACTORS_V1.md).
+  So for them `stage` also records the version that is being tried, as
+  `COHORT+SHA256.record`, until it has left or its promotion is recorded.
 
 The path has not been run in a Native Image.
 

@@ -91,6 +91,10 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
         boolean damaged;
         /** The image that the record is about, and one that it should be about. */
         Object recorded, unsaved;
+        /** SHA-256 of images with a record that they are being tried. */
+        final Set<String> tried = new HashSet<>();
+        /** This start is a good one, which those records do not say yet. */
+        boolean confirmTried;
         /** When this start counts as a good one, or 0. */
         long confirmAt;
         String fault;
@@ -363,7 +367,10 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
         if (!name.matches("[A-Za-z0-9._-]{1,63}") || !actorType.matches("[A-Za-z0-9._]{1,127}")
                 || entries.size() == MAXIMUM_TARGETS || entry(name) != null) return false;
         Entry entry = new Entry(name, actorType, target);
-        if (store != null && target instanceof AttoRestartDeployTargetV1 restarts) begin(entry, restarts);
+        if (store != null && target instanceof AttoRestartDeployTargetV1 restarts) {
+            begin(entry, restarts);
+            if (restarts.stateOutlivesProcess()) takeBack(entry, restarts);
+        }
         entries.add(entry);
         if (store != null) onPoll(() -> { // unload an image that did not fit
             ticks = true;
@@ -406,6 +413,55 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
         }
     }
 
+    /** Versions that were being tried when a process ended. The stable one goes on with what they saved. */
+    private void takeBack(Entry entry, AttoRestartDeployTargetV1 target) {
+        List<String> tried;
+        try {
+            tried = store.tried(entry.name);
+        } catch (IOException failure) {
+            report.accept("the versions of " + entry.name + " that were being tried cannot be read: " + oneLine(String.valueOf(failure.getMessage())));
+            return;
+        }
+        for (String sha256 : tried) {
+            try {
+                takeBack(entry, target, sha256);
+            } catch (IOException | RuntimeException failure) {
+                // The record stays, so staging the same version again still helps.
+                report.accept("what actor " + entry.name + " saved on version " + sha256 + ", which was being tried, cannot be taken back: "
+                        + oneLine(String.valueOf(failure.getMessage())));
+            }
+        }
+    }
+
+    private void takeBack(Entry entry, AttoRestartDeployTargetV1 target, String sha256) throws IOException {
+        String name = AttoDeployStoreV1.triedName(entry.name, sha256);
+        // A process may have ended between the record of its promotion and the end of this one.
+        if (sha256.equals(entry.saved)) {
+            store.forget(name);
+            return;
+        }
+        AttoDeployStoreV1.Promoted record = store.read(name);
+        if (record == null) return;
+        if (!record.sha256().equals(sha256)) throw new IOException("its record names another image");
+        if (!allowed(entry, sha256, record.signature())) throw new IOException("no trusted key signed it");
+        if (Long.compareUnsigned(record.starts(), MAXIMUM_STARTS) >= 0) throw new IOException("none of the last " + MAXIMUM_STARTS + " starts with it was a good one");
+        if (!record.type().equals(entry.type)) throw new IOException("it is one of " + record.type());
+        // Counted before any code of the image runs.
+        store.write(name, new AttoDeployStoreV1.Promoted(record.build(), record.type(), sha256, record.starts() + 1, record.signature()));
+        Object image;
+        try {
+            image = target.load(store.image(sha256), sha256).join();
+        } catch (CompletionException failure) {
+            throw new IOException(String.valueOf(cause(failure).getMessage()), failure);
+        }
+        entry.images.put(image, new Version(sha256, record.signature()));
+        AttoDeployTargetV1.Outcome taken = target.takeBack(image);
+        if (taken.status() != AttoDeployRouteV1.OK)
+            throw new IOException("the version that runs now cannot go on from it: " + (taken.reason() != null ? taken.reason() : STATUS[taken.status()]));
+        entry.tried.add(sha256);
+        entry.confirmAt = now() + confirmMilliseconds;
+    }
+
     private static boolean starts(Entry entry) { return Long.compareUnsigned(entry.starts, MAXIMUM_STARTS) < 0; }
 
     private static Throwable cause(Throwable failure) {
@@ -418,6 +474,7 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
     private void confirm(Entry entry) {
         if (entry.confirmAt == 0) return;
         entry.confirmAt = 0;
+        entry.confirmTried = storeChanged = true;
         if (entry.unsaved != null) return; // another one was promoted, and starts without a count
         entry.unsaved = entry.recorded;
         storeChanged = true;
@@ -574,31 +631,77 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
         storeChanged = false;
         if (store == null) return DONE;
         List<Save> saves = new ArrayList<>();
+        List<Trial> trials = new ArrayList<>();
         Set<String> used = new HashSet<>();
         if (staging != null) used.add(staging);
         for (Entry entry : entries) {
             for (Version version : entry.images.values()) used.add(version.sha256());
+            tried(entry, trials);
             if (entry.unsaved == null) continue;
             Version version = entry.images.get(entry.unsaved);
             saves.add(new Save(entry, entry.unsaved, new AttoDeployStoreV1.Promoted(build, entry.type, version.sha256(), 0, version.signature())));
         }
-        if (saves.isEmpty() && !sweep) return DONE;
+        if (saves.isEmpty() && trials.isEmpty() && !sweep) return DONE;
         sweep = false;
         return storing = CompletableFuture.supplyAsync(() -> {
             List<String> faults = new ArrayList<>();
             for (Save save : saves) {
                 try {
                     store.write(save.entry().name, save.record());
+                    // Its next process starts on it, and so needs no other record of it.
+                    store.forget(AttoDeployStoreV1.triedName(save.entry().name, save.record().sha256()));
                     faults.add(null);
                 } catch (IOException | RuntimeException failure) {
                     faults.add(oneLine(failure.toString()));
                 }
             }
-            try { store.sweep(used); } catch (IOException | RuntimeException failure) { /* the next one removes them */ }
+            try {
+                for (Trial trial : trials) {
+                    String name = AttoDeployStoreV1.triedName(trial.entry().name, trial.sha256());
+                    if (trial.record() == null) store.forget(name); else store.write(name, trial.record());
+                }
+                store.sweep(used);
+            } catch (IOException | RuntimeException failure) {
+                // The next process counts one start more, and takes back a version that had left.
+            }
             return faults;
         }, AttoDeployEndpointV1::offPoll).thenAcceptAsync(faults -> {
+            for (Trial trial : trials) if (trial.record() == null) trial.entry().tried.remove(trial.sha256());
             for (int i = 0; i < saves.size(); i++) saved(saves.get(i), faults.get(i));
         }, this::onPoll);
+    }
+
+    /** @param record null if it has to go */
+    private record Trial(Entry entry, String sha256, AttoDeployStoreV1.Promoted record) { }
+
+    /** What to do with the records of the versions that are being tried. */
+    private void tried(Entry entry, List<Trial> trials) {
+        for (String sha256 : entry.tried) {
+            Version version = entry.images.values().stream().filter(known -> known.sha256().equals(sha256)).findFirst().orElse(null);
+            if (version == null && !sha256.equals(staging)) trials.add(new Trial(entry, sha256, null));
+            else if (version != null && entry.confirmTried && version != entry.images.get(entry.unsaved)) trials.add(new Trial(entry, sha256, trial(entry, version)));
+        }
+        entry.confirmTried = false;
+    }
+
+    private AttoDeployStoreV1.Promoted trial(Entry entry, Version version) {
+        return new AttoDeployStoreV1.Promoted(build, entry.type, version.sha256(), 0, version.signature());
+    }
+
+    /** Before a version runs anything. The result is why that failed, or null, and is there on the polling thread. */
+    private CompletableFuture<String> recordTrial(Entry entry, Version version) {
+        if (!storing.isDone()) return storing.thenCompose(stored -> recordTrial(entry, version));
+        entry.tried.add(version.sha256());
+        CompletableFuture<String> written = CompletableFuture.supplyAsync(() -> {
+            try {
+                store.write(AttoDeployStoreV1.triedName(entry.name, version.sha256()), trial(entry, version));
+                return null;
+            } catch (IOException | RuntimeException failure) {
+                return "the version could not be recorded: " + failure;
+            }
+        }, AttoDeployEndpointV1::offPoll).thenApplyAsync(fault -> fault, this::onPoll);
+        storing = written.thenApply(fault -> null);
+        return written;
     }
 
     private void saved(Save save, String fault) {
@@ -610,6 +713,7 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
         }
         entry.saved = save.record().sha256();
         entry.recorded = save.image();
+        entry.tried.remove(entry.saved);
         entry.starts = 0;
         entry.damaged = false;
         entry.fault = null;
@@ -746,15 +850,25 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
         }
         // All but the copying runs on the polling thread, like every other change.
         return file.thenCompose(path -> entry.target.load(path, sha256)).handleAsync((image, failure) -> {
-            staging = null;
             if (failure != null) {
+                staging = null;
                 if (kept) storeChanged = sweep = true;
-                return nothing(cause(failure) instanceof NotStored ? AttoDeployRouteV1.RESOURCE_LIMIT : AttoDeployRouteV1.INVALID_ARTIFACT,
-                        String.valueOf(cause(failure).getMessage()));
+                return CompletableFuture.completedFuture(nothing(cause(failure) instanceof NotStored ? AttoDeployRouteV1.RESOURCE_LIMIT : AttoDeployRouteV1.INVALID_ARTIFACT,
+                        String.valueOf(cause(failure).getMessage())));
             }
-            entry.images.put(image, new Version(sha256, signature));
-            return submit(entry, own, sequence, request, "stage", new AttoDeployTargetV1.Change.Stage(image, options.keyArgument(), options.drain()), epoch);
-        }, this::onPoll);
+            Version version = new Version(sha256, signature);
+            // What this version saves outlives the process, so the next one must know of it first.
+            boolean outlives = kept && ((AttoRestartDeployTargetV1) entry.target).stateOutlivesProcess();
+            return (outlives ? recordTrial(entry, version) : CompletableFuture.<String>completedFuture(null)).thenApply(fault -> {
+                staging = null;
+                entry.images.put(image, version);
+                if (fault == null) return submit(entry, own, sequence, request, "stage", new AttoDeployTargetV1.Change.Stage(image, options.keyArgument(), options.drain()), epoch);
+                // The target has not seen it, so it only has to be unloaded.
+                ticks = true;
+                nextTick = now();
+                return nothing(AttoDeployRouteV1.RESOURCE_LIMIT, fault);
+            });
+        }, this::onPoll).thenCompose(answer -> answer);
     }
 
     private static final class NotStored extends RuntimeException {

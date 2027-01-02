@@ -52,6 +52,10 @@ import java.util.function.Consumer;
  * program, or pass it to the table as {@code newer}. Actors that it cannot
  * continue stop, and what they saved stays.</p>
  *
+ * <p><b>A crash</b> while a version is being tried leaves keys that it saved. With a
+ * store the next process loads that version too, only to go on from it: it gets no
+ * traffic, and its keys are converted back as after an abort.</p>
+ *
  * <p>Only the thread that polls the endpoint may call this. {@code close} runs
  * there too. A polyglot context may only be closed by the thread that made it,
  * so a host whose nodes have contexts does both on one thread of its own.</p>
@@ -223,6 +227,26 @@ public final class AttoDurableDeployTargetV1 implements AttoRestartDeployTargetV
         version.joined.addAll(version.nodes);
         promoted = version;
         leave(own);
+        return Outcome.of(AttoDeployRouteV1.OK);
+    }
+
+    /** What the actors save is in the table's store. */
+    @Override public boolean stateOutlivesProcess() { return true; }
+
+    /**
+     * As after an abort: the stable version goes on with what this one saved, through its
+     * {@code downgrade to} block if need be, and a few keys per tick are converted. Then the nodes leave.
+     */
+    @Override public Outcome takeBack(Object image) {
+        Version version = (Version) image;
+        try {
+            table.takeBack(version.nodes);
+        } catch (IllegalArgumentException refused) {
+            return incompatible(refused.getMessage());
+        }
+        version.joined.addAll(version.nodes);
+        leave(version);
+        for (Node node : stable().joined) table.retryStopped(node.name()); // if the table is in use already
         return Outcome.of(AttoDeployRouteV1.OK);
     }
 
