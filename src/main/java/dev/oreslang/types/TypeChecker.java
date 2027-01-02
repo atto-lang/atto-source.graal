@@ -1789,7 +1789,10 @@ public final class TypeChecker {
             for (String name : ImportRules.exposedBindings(imported)) {
                 // An explicit import alias may not redirect a compiler-owned
                 // ADT constructor/type to a user package or host interop symbol.
-                if (CoreTypeRegistry.protectedIdentity(name)) {
+                // A module called decimal leaves the type decimal alone.
+                boolean moduleBesideScalar = imported.kind() == Ast.ImportKind.MODULE
+                        && CoreTypeRegistry.scalarType(name);
+                if (CoreTypeRegistry.protectedIdentity(name) && !moduleBesideScalar) {
                     throw new IllegalArgumentException("E_PRELUDE_SPOOF: explicit import cannot "
                             + "rebind compiler-owned prelude identity '" + name + "'");
                 }
@@ -1805,6 +1808,7 @@ public final class TypeChecker {
                         && dev.oreslang.stdlib.CoreLibrarySources.isStdImport(imported.path())
                         && imported.names().contains(name);
                 if (localNames.contains(name) && !stdModuleShadowsBuiltin
+                        && !(moduleBesideScalar && !userDeclaredNames.contains(name))
                         && !(imported.kind() == Ast.ImportKind.FUNCTION
                                 && !imported.wildcard()
                                 // An explicit alias is a declaration of that name.
@@ -4300,8 +4304,8 @@ public final class TypeChecker {
     /**
      * Ordinary modules/classes retain normal same-source-unit visibility.
      * Actor classes are the hard executable dependency boundary: actor code may
-     * use only actor-owned declarations, explicit cross-unit imports and
-     * compiler/runtime intrinsics admitted by policy.
+     * use only actor-owned declarations, the functions of its file, explicit
+     * cross-unit imports and compiler/runtime intrinsics admitted by policy.
      */
     private boolean insideActorLexicalBoundary() {
         return lexicalClassOrigin != null
@@ -4313,12 +4317,11 @@ public final class TypeChecker {
         return lexicalClassOrigin.actorKind() == Ast.ActorKind.NONE ? "class" : "actor";
     }
 
-    private void rejectImplicitClassCallable(String name) {
-        if (!insideActorLexicalBoundary()) return;
+    /** An actor may call the functions of its file (atto-spec, 2027-01-01), but not start the program again. */
+    private void rejectEntryPointInActor(Ast.FunctionDecl function) {
+        if (!insideActorLexicalBoundary() || !function.name().equals("main")) return;
         throw new IllegalArgumentException(
-                "actor '" + lexicalClassOrigin.name()
-                        + "' cannot implicitly access file/module callable '" + name
-                        + "'; move the dependency to another source unit and import it explicitly");
+                "actor '" + lexicalClassOrigin.name() + "' cannot implicitly access the entry point 'main'");
     }
 
     private void rejectUnimportedModuleNamespace(String name) {
@@ -6108,7 +6111,7 @@ public final class TypeChecker {
                     && !importedFunctions.containsKey(name.name())) return Unknown.INSTANCE;
             Ast.FunctionDecl fn = findSingleFunction(name.name());
             if (fn != null) {
-                rejectImplicitClassCallable(name.name());
+                rejectEntryPointInActor(fn);
                 requireBareModuleFunctionVisible(fn);
                 if (fn.actorKind() != Ast.ActorKind.NONE) {
                     throw new IllegalArgumentException("actor callable '" + fn.name()
@@ -7386,7 +7389,7 @@ public final class TypeChecker {
                         "function " + functionName.name());
                 Ast.FunctionDecl target = findFunction(functionName.name(), arity);
                 if (target != null) {
-                    rejectImplicitClassCallable(functionName.name());
+                    rejectEntryPointInActor(target);
                     requireBareModuleFunctionVisible(target);
                     if (target.actorKind() != Ast.ActorKind.NONE
                             && currentActorKind != Ast.ActorKind.NONE) {
@@ -7435,9 +7438,8 @@ public final class TypeChecker {
             // A uniquely linked, concrete named import can be invoked
             // directly when no lexical/local callable family owns the name.
             // Reuse the explicit-import type/effect path, not a local AOT slot
-            // or an opaque first-class callable. Actor calls remain explicit.
-            if (currentActorKind == Ast.ActorKind.NONE
-                    && call.origin() == Ast.CallOrigin.DIRECT
+            // or an opaque first-class callable. Actors call imports the same way.
+            if (call.origin() == Ast.CallOrigin.DIRECT
                     && call.callee() instanceof Ast.NameExpr importedName
                     && env.lookup(importedName.name()) == null
                     && !functions.containsKey(importedName.name())
@@ -17846,7 +17848,7 @@ public final class TypeChecker {
         for (int i = 0; strictAttoEquality && i < values.size(); i++) {
             requireNamedProductSource(params.get(i).type(), values.get(i), env);
         }
-        rejectImplicitClassCallable(target.name());
+        rejectEntryPointInActor(target);
         recordStaticFunctionCall(call, target);
         var dispatch = new CheckedDispatchPlansV1.Plan(AotDispatchPlannerV1.CallKind.FREE_FUNCTION,
                 AotDispatchPlannerV1.Strategy.DIRECT_SYMBOL, target.name(), target.parameters().size(),

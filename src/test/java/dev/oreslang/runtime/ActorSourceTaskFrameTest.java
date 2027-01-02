@@ -405,6 +405,31 @@ final class ActorSourceTaskFrameTest {
     }
 
     @Test
+    void inlineCallsShareQuotaButLeaveTheRootAccessible() {
+        var actor = ExecutionContext.actor(90, 1, 90, 7, 1, 0, 0);
+        var arena = new ActorFrameArena(actor.allocationDomain(), 3, 192);
+        var execution = arena.newSynchronousExecution();
+        var root = arena.admitSourceRoot(execution, 64);
+        arena.write(execution, root, 0, new byte[]{42});
+        arena.pushInline(execution, 1);
+        arena.pushInline(execution, 2);
+        assertThrows(LogicalStackOverflowException.class, () -> arena.pushInline(execution, 3));
+        assertEquals(3, arena.liveFrames());
+        assertEquals(192, arena.usedBytes());
+        arena.suspend(execution, root);
+        arena.resume(execution, root);
+        assertArrayEquals(new byte[]{42}, arena.read(execution, root, 0, 1));
+        arena.popInline(execution, 2);
+        assertEquals(128, arena.usedBytes());
+        arena.suspend(execution, root);
+        arena.cancel(execution);
+        arena.cancel(execution);
+        assertEquals(0, arena.usedBytes());
+        assertEquals(0, arena.liveFrames());
+        assertFalse(arena.isPoisoned());
+    }
+
+    @Test
     void boundSourceSchedulerRejectsParallelCarrierConfiguration() {
         ExecutionContext actor = ExecutionContext.actor(90, 1, 90, 7, 1, 0, 0);
         ActorFrameArena frames = new ActorFrameArena(actor.allocationDomain(), 4, 256);

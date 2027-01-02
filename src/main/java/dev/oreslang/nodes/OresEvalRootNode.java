@@ -3819,9 +3819,15 @@ public final class OresEvalRootNode extends RootNode {
             private boolean typedActorParameters;
 
             // Direct suspends calls share this Task's continuation and identity.
-            // Bound same-turn nesting before a real await; no host stack overflow.
-            private static final int MAX_INLINE_SUSPENDS_DEPTH = 64;
+            // Keep the conservative limit outside an authenticated actor frame.
+            private static final int MAX_UNCHARGED_SUSPENDS_DEPTH = 64;
             private int inlineSuspendsDepth;
+            private boolean chargedInlineCalls;
+
+            private void leaveInlineCall() {
+                if (chargedInlineCalls) OresScheduler.popInlineActorCall(inlineSuspendsDepth);
+                inlineSuspendsDepth--;
+            }
 
             private SourceValueCont awaitingContinuation;
             /** Cleanups that this task runs now because its own code came to them, one inside the other. */
@@ -3954,7 +3960,8 @@ public final class OresEvalRootNode extends RootNode {
                 dev.oreslang.runtime.TaskContext previousContext =
                         dev.oreslang.runtime.TaskContext.install(taskContext);
                 dev.oreslang.runtime.LogicalStackQuota.HeapTurn heapTurn =
-                        dev.oreslang.runtime.LogicalStackQuota.enterHeapTurn(logicalDepth, logicalQuota);
+                        dev.oreslang.runtime.LogicalStackQuota.enterHeapTurn(
+                                logicalDepth, logicalQuota, chargedInlineCalls ? inlineSuspendsDepth : 0);
                 RoutineFrameState previousRoutines = ACTIVE_ROUTINES.get();
                 if (routineAncestry.isEmpty()) ACTIVE_ROUTINES.remove();
                 else ACTIVE_ROUTINES.set(RoutineFrameState.inheriting(routineAncestry));
@@ -4206,6 +4213,18 @@ public final class OresEvalRootNode extends RootNode {
                 return null;
             }
 
+            /** A settled wait that only repeats the failure of an open scope: it stops the scope's body. */
+            private boolean endedWithFailedScope(OresFuture<?> future) {
+                OpenScope failed = failedOpenScope();
+                if (failed == null || !future.isCompletedExceptionally()) return false;
+                try {
+                    future.join();
+                    return false;
+                } catch (RuntimeException | Error failure) {
+                    return failed.scope.followsFromFailure(failure);
+                }
+            }
+
             private OpenScope openScope(TaskScope scope, SourceCleanupFrame cleanup,
                     SourceFlowCont stopped) {
                 OpenScope open = new OpenScope(scope, cleanup, inlineSuspendsDepth, stopped);
@@ -4243,7 +4262,7 @@ public final class OresEvalRootNode extends RootNode {
                 openScopeFloor = stopped.outerFloor;
                 cancellationCause = stopped.outerCause;
                 fatalCleanupFailure = stopped.outerFatal;
-                inlineSuspendsDepth = stopped.inlineSuspendsDepth;
+                while (inlineSuspendsDepth > stopped.inlineSuspendsDepth) leaveInlineCall();
                 pendingTailReturn = null;
                 // The scope adds the child's failure when it ends.
                 stopped.stopped.accept(this,
@@ -4409,11 +4428,14 @@ public final class OresEvalRootNode extends RootNode {
                     return;
                 }
                 awaitingContinuation = (t, value, failure) -> {
+                    OpenScope failed = failure == null ? null : failedOpenScope();
                     if (!OresScheduler.isStoppedWait(failure)) {
-                        continuation.accept(t, value, failure);
+                        // A sibling that the failed scope had cancelled before this wait
+                        // began is no error of its own: the body is stopped here.
+                        if (failed != null && failed.scope.followsFromFailure(failure)) stopScopeBody(failed);
+                        else continuation.accept(t, value, failure);
                         return;
                     }
-                    OpenScope failed = failedOpenScope();
                     if (failed != null && (!future.isDone() || future.isCancelled())) {
                         stopScopeBody(failed);
                     } else {
@@ -9545,6 +9567,11 @@ public final class OresEvalRootNode extends RootNode {
             }
 
             PendingSourceRequest request = task.pendingRequests.get(future);
+            if (task.endedWithFailedScope(future) && !hasLiveMutexGuards(env)) {
+                // The stop needs an empty interpreter stack: it runs on the next turn.
+                task.suspend(future, continuation);
+                return;
+            }
             if (future.isDone()) {
                 try {
                     Object result = finished(future);
@@ -10381,13 +10408,16 @@ public final class OresEvalRootNode extends RootNode {
                         "suspends direct call requires an admitted Task execution context"));
                 return;
             }
-            if (task.inlineSuspendsDepth >= SourceTask.MAX_INLINE_SUSPENDS_DEPTH) {
-                continuation.accept(task, null, new IllegalStateException(
-                        "suspends function continuation nesting exceeds "
-                                + SourceTask.MAX_INLINE_SUSPENDS_DEPTH));
-                return;
-            }
+            // Bounce both descent and return. No Java stack is retained per
+            // suspended guest call, including during synchronous error unwind.
+            task.dispatchImmediateSourceCallback(() -> enterInlineSuspendsFunction(
+                    task, function, supplied, (owner, result, error) ->
+                        owner.dispatchImmediateSourceCallback(() -> continuation.accept(owner, result, error))));
+        }
 
+        private void enterInlineSuspendsFunction(
+                SourceTask task, Ast.FunctionDecl function, List<Object> supplied,
+                SourceValueCont continuation) {
             final Env params;
             try {
                 List<Object> arguments = normalizeFunctionArguments(function, supplied);
@@ -10401,7 +10431,19 @@ public final class OresEvalRootNode extends RootNode {
             }
 
             final int callerCleanups = task.activeCleanup.size();
-            task.inlineSuspendsDepth++;
+            try {
+                boolean charged = OresScheduler.pushInlineActorCall(task.inlineSuspendsDepth + 1);
+                if (task.inlineSuspendsDepth != 0 && charged != task.chargedInlineCalls)
+                    throw new SecurityException("inline call changed its owning execution");
+                if (!charged && task.inlineSuspendsDepth >= SourceTask.MAX_UNCHARGED_SUSPENDS_DEPTH)
+                    throw new IllegalStateException("suspends function continuation nesting exceeds "
+                            + SourceTask.MAX_UNCHARGED_SUSPENDS_DEPTH);
+                task.chargedInlineCalls = charged;
+                task.inlineSuspendsDepth++;
+            } catch (RuntimeException | Error failure) {
+                continuation.accept(task, null, failure);
+                return;
+            }
             final boolean[] delivered = { false };
             try {
                 runCallableBlock(task, function, function.returnType(), function.body(), params, (owner, flow) -> {
@@ -10419,7 +10461,7 @@ public final class OresEvalRootNode extends RootNode {
                                 "suspends function continuation delivered twice", flow.failure());
                     }
                     delivered[0] = true;
-                    task.inlineSuspendsDepth--;
+                    task.leaveInlineCall();
                     switch (flow.kind()) {
                         case NORMAL, RETURN -> {
                             Object result;
@@ -10450,7 +10492,7 @@ public final class OresEvalRootNode extends RootNode {
                 });
             } catch (RuntimeException | Error failure) {
                 if (delivered[0]) throw failure;
-                task.inlineSuspendsDepth--;
+                task.leaveInlineCall();
                 continuation.accept(task, null, recordSuspendingBoundary(function, failure));
             }
         }
@@ -10909,7 +10951,6 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 Ast.FunctionDecl direct = findFunction(name.name(), call.arguments().size());
                 if (direct != null) {
-                    requireExplicitClassCallableImport(env, name.name());
                     evalSuspendableArguments(
                             task,
                             call.arguments(),
@@ -13938,15 +13979,6 @@ public final class OresEvalRootNode extends RootNode {
                     && lexicalClass.actorKind() != Ast.ActorKind.NONE;
         }
 
-        private void requireExplicitClassCallableImport(Env env, String name) {
-            Ast.ClassDecl lexicalClass = env.lexicalContainerClass();
-            if (!isActorLexicalBoundary(lexicalClass)) return;
-            throw new IllegalArgumentException(
-                    "actor '" + lexicalClass.name()
-                            + "' cannot implicitly access file/module callable '"
-                            + name + "'; move the dependency to another source unit and import it explicitly");
-        }
-
         private void requireLexicalNamespaceAccess(Env env, String namespace, String kind) {
             Ast.ClassDecl lexicalClass = env.lexicalContainerClass();
             if (!isActorLexicalBoundary(lexicalClass)) return;
@@ -14086,7 +14118,6 @@ public final class OresEvalRootNode extends RootNode {
             if (name.equals("init")) {
                 throw new IllegalArgumentException("pkg::init is a runtime lifecycle hook");
             }
-            requireExplicitClassCallableImport(env, name);
             Ast.FunctionDecl fn = findQualifiedFunction(Parser.ROOT_MODULE + "." + name, arity);
             if (fn == null || fn.actorKind() != Ast.ActorKind.NONE) {
                 throw new IllegalArgumentException(
@@ -14196,7 +14227,6 @@ public final class OresEvalRootNode extends RootNode {
                         ? plan.function()
                         : findFunction(directName.name(), call.arguments().size());
                 if (direct != null) {
-                    requireExplicitClassCallableImport(env, directName.name());
                     List<Object> args = evaluateArguments(call.arguments(), env);
                     return functionInvocation(direct, args);
                 }
@@ -15225,7 +15255,6 @@ public final class OresEvalRootNode extends RootNode {
                 if (imported != Env.MISSING) return imported;
                 Ast.FunctionDecl fn = findSingleFunction(name.name());
                 if (fn != null) {
-                    requireExplicitClassCallableImport(env, name.name());
                     if (fn.actorKind() != Ast.ActorKind.NONE) {
                         throw new IllegalArgumentException("actor callable " + fn.name()
                                 + " is an actor entry point, not a first-class callable value");
