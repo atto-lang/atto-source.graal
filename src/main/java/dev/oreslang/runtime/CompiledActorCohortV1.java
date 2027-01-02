@@ -74,6 +74,7 @@ final class CompiledActorCohortV1 implements AttoRestartDeployTargetV1 {
         final List<Object> arguments;
         ActorRuntime.ActorRef<Object> ref; // null while it is being started
         Running installed, next;
+        /** Says nothing about any version, and is forgotten once its last work is done. */
         boolean ended;
         /** The version that could not take over its state, or that it is still too busy for. */
         Version refused;
@@ -184,6 +185,11 @@ final class CompiledActorCohortV1 implements AttoRestartDeployTargetV1 {
             var how = ActorUpgrade.source_checkpoint(step.to).drain_deadline(time).on_drain_deadline(late);
             try {
                 step.member.ref.upgrade(how).whenCompleteRuntime((result, failure) -> moved(step.member, step.to, result));
+            } catch (ActorRuntime.ActorTerminatedException tooLate) {
+                synchronized (this) {
+                    step.member.next = null;
+                    step.member.ended = true;
+                }
             } catch (RuntimeException refused) {
                 moved(step.member, step.to, null);
             }
@@ -197,7 +203,8 @@ final class CompiledActorCohortV1 implements AttoRestartDeployTargetV1 {
             messagesLost += result.rejectedMail();
             receivesCancelled += result.cancelledWork();
         }
-        if (member.ended || result != null && result.outcome() == ActorUpgrade.Outcome.ABORTED_ACTOR_TERMINATED) return;
+        if (result != null && result.outcome() == ActorUpgrade.Outcome.ABORTED_ACTOR_TERMINATED) member.ended = true;
+        if (member.ended) return;
         if (result != null && result.outcome() == ActorUpgrade.Outcome.COMMITTED) {
             member.installed = to;
             member.refused = null;
@@ -212,6 +219,7 @@ final class CompiledActorCohortV1 implements AttoRestartDeployTargetV1 {
     /** No actor is on its way, or has work of the old version that it will finish. One that is being started may have the right version already. */
     private synchronized boolean settled() {
         for (Member member : members) {
+            if (member.ended) continue;
             if (member.next != null) return false;
             Version to = chosen(member);
             if (member.installed.version != to && (member.refused != to || member.busy)) return false;
@@ -244,6 +252,7 @@ final class CompiledActorCohortV1 implements AttoRestartDeployTargetV1 {
     @Override public synchronized State state() {
         int onStable = 0, onCandidate = 0, stableUnhealthy = 0, candidateUnhealthy = 0, draining = 0;
         for (Member member : members) {
+            if (member.ended) continue;
             Version to = chosen(member);
             if (member.next != null) draining++;
             boolean unhealthy = member.installed.failures.get() != 0
