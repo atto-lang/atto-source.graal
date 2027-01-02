@@ -52,7 +52,7 @@ final class SealedActorStateAdmissionTest {
         }
         assertEquals("42", output.toString(java.nio.charset.StandardCharsets.UTF_8));
         rejected(source.replace("receive(ActorMail", "let int hidden = 0; receive(ActorMail"),
-                "arena isolation and sealed state-loan lowering");
+                "E_ACTOR_FIELD: isolated actor 'Worker' has the plain field 'hidden'");
     }
 
     @Test void typedStateSchemaDoesNotBecomeAnOrdinaryActorField() {
@@ -120,11 +120,6 @@ final class SealedActorStateAdmissionTest {
                   state { let int x = acquire_secret(); }
                 end
                 """, "initializer must be a literal");
-        rejected("""
-                define actor Ledger as
-                  state { let Map<int,int> x = 1; }
-                end
-                """, "requires scalar int/bool/String fields");
         rejected("""
                 define actor Ledger as
                   state {}

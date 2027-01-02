@@ -94,11 +94,19 @@ The format is `SourceActorCheckpointCodecV1`:
 - header: `ATTOAS01`, then a u32 field count;
 - for each field, in effective declaration order:
   - u16 name length, then the UTF-8 name;
-  - a tag and its value: 1 = `int` (i64 big-endian), 2 = `bool` (one
-    byte), 3 = `string` (u32 length, then UTF-8).
+  - a tag and its value:
 
-Only these three scalar types are supported in v1. Any other field type is
-refused, with no silent serialization of refs, capabilities or handles.
+| Tag | Type | Value |
+| --- | --- | --- |
+| 1 | `int` | i64 big-endian |
+| 2 | `bool` | one byte |
+| 3 | `string` | u32 length, then UTF-8 |
+| 4 | an enum of the types above | u16 length and UTF-8 name of the case, then a tag and value for each part of its payload |
+| 5 | `ActorRef` | u32 position in a table that exists during this one upgrade |
+
+Any other field type is refused, with no silent serialization of capabilities or
+handles. A checkpoint that is stored or moved to another shard cannot hold an
+`ActorRef`.
 
 ## Directly compiled actors
 
@@ -172,9 +180,10 @@ endpoint.add("counters", "Counter", new AttoPoolDeployTargetV1(http, pool, store
 while (running) endpoint.poll(100);
 ```
 
-For a group of ordinary actors, `AttoCohortDeployTargetV1` offers an
-`AttoActorCohortV1` in the same way. There the share is a share of the actors,
-chosen by their keys. The rest of this section is about worker pools.
+A host program in Java can offer a group of ordinary actors in the same way, with
+`AttoCohortDeployTargetV1` over an `AttoActorCohortV1`. A compiled program does it by
+itself, see [Programs with ordinary actors](#programs-with-ordinary-actors). The rest
+of this section is about worker pools.
 
 - **Share:** each listener gives the new version that share of its workers, at
   least one if it is above 0. Requests go to the workers in turn.
@@ -189,6 +198,54 @@ chosen by their keys. The rest of this section is about worker pools.
   all traffic or none, and cannot be a canary.
 - **Afterwards:** the target owns the pool's code, and `Handler.upgrade` is
   refused.
+
+#### Programs with ordinary actors
+
+`ActorProgramAotCli ENTRY.atto OUTPUT_DIRECTORY` compiles a program whose `main` starts
+actors with `spawn`, and prints the name of its class. `ActorImageCli` makes images of
+such actors too.
+
+```sh
+java ... dev.oreslang.generated.ActorProgram_HEX --actor-control-service=shop
+
+atto-deploy inspect --service shop          # arguments  customer:String,number:int
+atto-deploy stage   --service shop --cohort Cart --image cart.image --sha256 HEX --key-argument customer
+atto-deploy canary  --service shop --cohort Cart --steps 1,10,100 --samples 500 --step-timeout 60
+```
+
+- **Cohorts:** each type of actor in the program is one. It covers all its actors, now
+  and later.
+- **Share:** a share of the actors. With `--key-argument` it is a share of the values of
+  that start argument, so all carts of a customer run the same version, in every process.
+  The next version is tried with other ones.
+- **State and messages:** an actor keeps its state, its references and its queued
+  messages. It switches once the messages it has begun are finished.
+- **Old work that takes too long:** after `--actor-drain-ms=30000` the actor stays on its
+  version and is tried again. With `--actor-drain-policy=cancel`, or
+  `stage --drain-policy cancel` for one deploy, the old work is cancelled instead.
+  `inspect` counts it.
+- **Canary:** a good sample is a message that was finished on the new version. A failure
+  is a message that failed on it, or an actor whose state could not be moved.
+- **Limit:** an actor ends if it fails a fourth time within ten seconds, also on a new
+  version. A canary normally takes the version back before that, but on a very busy machine
+  it may be too late. Keeping such an actor on its old version (atto-spec chapter 27, rule
+  24) is not built yet.
+- **Refused by `stage`:** an actor with other start values, a state that cannot be carried
+  over, and a version that uses an actor which the program does not have or has with other
+  messages or start values.
+
+The thread that started the program serves the socket. `--actor-control-store` and
+`--actor-control-trust` work as described below.
+
+These programs may use `int`, `bool`, `String` and references to actors as start values,
+and the first three as messages. Everything the compiler does not know is refused before
+it writes a file. After `main` has returned, the program runs until its actors have
+nothing left to do.
+
+A `finally` runs when a receive is cancelled too, and may wait itself. In an actor it does
+not run after a `panic!`. `await` can stand inside an expression. It is refused on the right
+of `&&` and `||`, in the guard of a `match`, in an arm of a `match` that gives a value, and
+next to an object that has no name.
 
 #### After a restart
 
@@ -278,13 +335,12 @@ incarnations using the committed image and the normal actor initializer.
 
 ## Follow-up scope
 
-- **Schema-changing upgrades.** These need the shared field migrator
-  (Carry / Initialize / Drop / NeedsHandler, atto-borrow-checker #106, status
-  codes 0–6) between snapshot and restore. Until it lands, a schema change
-  is refused.
-- **Canary routing and rollout controls.** The current source slot tracks the
-  committed executor within one Director incarnation. A traffic rollout needs
-  per-key assignments and committed operation receipts.
+- **Schema changes of directly compiled actors** beyond a new field. These
+  actors do not run `upgrade from` and `downgrade to` blocks yet. Other compiled
+  actors do, see [ACTOR_STATE_MIGRATION_BLOCKS_V1](ACTOR_STATE_MIGRATION_BLOCKS_V1.md).
+- **Canary rollouts of actors under a Director.** `AttoActorCohortV1` has
+  traffic shares and operation receipts, but only for the actors it started
+  itself. A Director source slot has one committed version per incarnation.
 - **Moving an actor between `HotReloadManager` generations.** These run in
   separate contexts, so this needs an authenticated cross-context transfer.
 

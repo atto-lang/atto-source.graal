@@ -25,7 +25,7 @@ import java.util.function.Predicate;
  *       continuation target captured under generation N is refused afterwards,
  *       so old code never runs against the new state.</li>
  *   <li><b>Switch.</b> On the actor's own turn, with nothing of generation N in
- *       flight: either {@link #sameSchema rebind} (the heap is kept, offsets
+ *       flight: either {@link #same_schema rebind} (the heap is kept, offsets
  *       stay valid) or {@link #migrating migrate}, which reads the old heap and
  *       writes a fresh one. Behavior, heap and code generation are installed
  *       together; the old heap is then scrubbed and retired.</li>
@@ -71,12 +71,18 @@ public final class ActorUpgrade<M> {
      * @param rejectedMail   queued mail that no generation handled; 0 unless the deadline policy is CANCEL
      * @param heapMigrated   whether a fresh heap replaced the old one
      * @param failureType    the failure's class name for a migration rollback, else empty
+     * @param cancelledWork  receives and other owned Futures that were cancelled; 0 unless the deadline policy is CANCEL
      */
     public record Result(Outcome outcome, long codeGeneration, long rejectedMail,
-                         boolean heapMigrated, String failureType) {
+                         boolean heapMigrated, String failureType, long cancelledWork) {
         public Result {
             Objects.requireNonNull(outcome, "outcome");
             Objects.requireNonNull(failureType, "failureType");
+        }
+
+        /** Nothing was cancelled. */
+        public Result(Outcome outcome, long codeGeneration, long rejectedMail, boolean heapMigrated, String failureType) {
+            this(outcome, codeGeneration, rejectedMail, heapMigrated, failureType, 0);
         }
     }
 
@@ -131,7 +137,7 @@ public final class ActorUpgrade<M> {
         }
     }
 
-    public static <M> ActorUpgrade<M> sameSchema(Rebind<M> rebind) {
+    public static <M> ActorUpgrade<M> same_schema(Rebind<M> rebind) {
         return new ActorUpgrade<>(Objects.requireNonNull(rebind, "rebind"), null, null,
                 message -> true, mail -> { }, DEFAULT_DRAIN_DEADLINE, DeadlinePolicy.ROLL_BACK, false);
     }

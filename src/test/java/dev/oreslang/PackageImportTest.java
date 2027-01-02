@@ -138,6 +138,7 @@ final class PackageImportTest {
         ByteArrayOutputStream err = new ByteArrayOutputStream();
         ByteArrayOutputStream checked = new ByteArrayOutputStream();
         ByteArrayOutputStream graphed = new ByteArrayOutputStream();
+        ByteArrayOutputStream linked = new ByteArrayOutputStream();
         ByteArrayOutputStream host = new ByteArrayOutputStream();
         PrintStream before = System.err;
         System.setErr(new PrintStream(host, true, StandardCharsets.UTF_8));
@@ -147,6 +148,7 @@ final class PackageImportTest {
             LinkedProgramRunner.validate(temp.resolve("app/src/main.atto"), Map.of(), null,
                     PermissionCheckMode.COMPILE, false, checked);
             LinkedProgramRunner.validateStaticSourceGraph(temp.resolve("app/src/plain.atto"), Map.of(), graphed);
+            LinkedProgramRunner.validateCheckedSourceGraph(temp.resolve("app/src/main.atto"), Map.of(), linked);
         } finally {
             System.setErr(before);
         }
@@ -156,6 +158,7 @@ final class PackageImportTest {
         assertTrue(warned.contains("@acme.bar.baz -> @acme.net.http -> @acme.bar.baz"), warned);
         assertTrue(checked.toString(StandardCharsets.UTF_8).contains("W_PACKAGE_CYCLE"));
         assertTrue(graphed.toString(StandardCharsets.UTF_8).contains("W_PACKAGE_CYCLE"));
+        assertTrue(linked.toString(StandardCharsets.UTF_8).contains("W_PACKAGE_CYCLE"));
         assertFalse(host.toString(StandardCharsets.UTF_8).contains("W_PACKAGE_CYCLE"));
     }
 
