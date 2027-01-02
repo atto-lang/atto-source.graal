@@ -82,6 +82,9 @@ public final class StepUndo {
     /** For parts outside this package. */
     public void firstChange(Part part) { first(part); }
 
+    /** Whether the running step has changed anything. */
+    public synchronized boolean stepChanged() { return !changed.isEmpty(); }
+
     public synchronized void commit() {
         for (Part part : changed) part.commitStep();
         changed.clear();

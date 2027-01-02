@@ -50,6 +50,7 @@ public final class AttoActorStateFields extends AbstractMap<String, Object>
             this.undo = undo;
             values().forEach(undo::adopt);
         }
+        @Override public boolean stepChanged() { return committed != null; }
         @Override public void commitStep() { committed = null; }
         @Override public void rollbackStep() {
             if (committed != null) for (var field : committed.entrySet()) super.put(field.getKey(), field.getValue());
@@ -135,6 +136,8 @@ public final class AttoActorStateFields extends AbstractMap<String, Object>
         this.undo = undo;
         for (Object held : objects) undo.adopt(held);
     }
+
+    @Override public boolean stepChanged() { return cells.stepChanged() || committedObjects != null; }
 
     @Override public void commitStep() {
         cells.commitStep();
