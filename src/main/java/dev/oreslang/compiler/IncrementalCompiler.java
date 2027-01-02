@@ -257,8 +257,11 @@ public final class IncrementalCompiler {
             stagedParsed.forEach((id, unit) -> read.put(id, unit.program()));
         }
 
+        // The cache keeps the constants; everything below sees their values.
+        Map<String, Ast.Program> written = new LinkedHashMap<>();
+        stagedParsed.forEach((id, unit) -> written.put(id, unit.rawProgram()));
         Map<String, String> foreignConstants = new LinkedHashMap<>();
-        Map<String, Ast.Program> parsed = FileConstants.expand(read, (unit, imported) -> {
+        Map<String, Ast.Program> raw = FileConstants.expand(written, (unit, imported) -> {
             try {
                 return ImportGraph.resolveImportUnitId(unit, imported, normalized.keySet(), normalizedImportResolutions);
             } catch (IllegalArgumentException unresolved) {
@@ -266,6 +269,9 @@ public final class IncrementalCompiler {
                 return null; // the import checks below report it
             }
         }, foreignConstants);
+        Map<String, Ast.Program> parsed = new LinkedHashMap<>();
+        raw.forEach((id, program) -> parsed.put(id, program == written.get(id)
+                ? read.get(id) : AnnotationExpander.expand(program)));
 
         // Revalidate the complete current package snapshot before any cache
         // reuse or per-file type checking. Metadata only: no executable slots.
@@ -382,9 +388,11 @@ public final class IncrementalCompiler {
                 if (readSlots.contains(original)) readSlots.add(linked);
             });
         } while (!settled);
-        exportsById.keySet().forEach(id -> abiHashes.put(id, abiDigest(parsed.get(id), readSlots, writers)
-                // The values of imported constants are part of this file's code.
-                + foreignConstants.getOrDefault(id, "")));
+        exportsById.keySet().forEach(id -> {
+            String abi = abiDigest(parsed.get(id), readSlots, writers);
+            String constants = foreignConstants.get(id); // part of the code of this file
+            abiHashes.put(id, constants == null ? abi : digest(abi + constants));
+        });
 
         LinkedHashSet<String> dirty = new LinkedHashSet<>();
         LinkedHashSet<String> abiChanged = new LinkedHashSet<>();
@@ -449,7 +457,7 @@ public final class IncrementalCompiler {
                         normalizedImportResolutions, readSlots);
                 TypeChecker.TypeCheckResult analysis =
                         TypeChecker.checkTypesWithLinkedMetadataWithDiagnostics(
-                                withImportedEnums(stagedParsed.get(id).rawProgram(), linkedModules),
+                                withImportedEnums(raw.get(id), linkedModules),
                                 linked.classes(), linked.aliases(), contracts, linkedModules,
                                 linkedFunctions, strictAtto,
                                 dev.oreslang.runtime.AttoCheckedI64Profile.select(normalized.get(id), id),
