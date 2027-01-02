@@ -666,11 +666,6 @@ public final class LinkedProgramRunner {
         return code;
     }
 
-    /**
-     * Graal's UNTRUSTED sandbox rejects raw System.out/System.err as ambient
-     * standard streams. Always present host-selected output as an explicit,
-     * non-closing redirection while preserving the caller-owned destination.
-     */
     /** The embedder's error stream, and the host process's only when none was given. */
     private static void printWarnings(PackageGraph packages, OutputStream err) {
         if (packages == null) return;
@@ -679,6 +674,11 @@ public final class LinkedProgramRunner {
         packages.warnings().forEach(warnings::println);
     }
 
+    /**
+     * Graal's UNTRUSTED sandbox rejects raw System.out/System.err as ambient
+     * standard streams. Always present host-selected output as an explicit,
+     * non-closing redirection while preserving the caller-owned destination.
+     */
     private static OutputStream forwardingStream(OutputStream target) {
         return new OutputStream() {
             @Override public void write(int value) throws IOException {

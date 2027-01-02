@@ -132,9 +132,12 @@ final class PackageImportTest {
         put("net/src/lib.atto", "import default as baz from pkg '@acme.bar.baz';\n"
                 + "pub fnc more(): int { return baz.one() + 41; }\n");
         put("app/src/main.atto", "import default as baz from pkg '@acme.bar.baz';\n" + print("baz.answer()"));
+        // The packages are checked even when a file imports none of them.
+        put("app/src/plain.atto", "pub fnc main(): int { return 0; }\n");
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         ByteArrayOutputStream err = new ByteArrayOutputStream();
         ByteArrayOutputStream checked = new ByteArrayOutputStream();
+        ByteArrayOutputStream graphed = new ByteArrayOutputStream();
         ByteArrayOutputStream host = new ByteArrayOutputStream();
         PrintStream before = System.err;
         System.setErr(new PrintStream(host, true, StandardCharsets.UTF_8));
@@ -143,6 +146,7 @@ final class PackageImportTest {
                     ExecutionProfile.serverJit(), Set.of(), Map.of(), out, err);
             LinkedProgramRunner.validate(temp.resolve("app/src/main.atto"), Map.of(), null,
                     PermissionCheckMode.COMPILE, false, checked);
+            LinkedProgramRunner.validateStaticSourceGraph(temp.resolve("app/src/plain.atto"), Map.of(), graphed);
         } finally {
             System.setErr(before);
         }
@@ -151,6 +155,7 @@ final class PackageImportTest {
         assertTrue(warned.contains("W_PACKAGE_CYCLE"), warned);
         assertTrue(warned.contains("@acme.bar.baz -> @acme.net.http -> @acme.bar.baz"), warned);
         assertTrue(checked.toString(StandardCharsets.UTF_8).contains("W_PACKAGE_CYCLE"));
+        assertTrue(graphed.toString(StandardCharsets.UTF_8).contains("W_PACKAGE_CYCLE"));
         assertFalse(host.toString(StandardCharsets.UTF_8).contains("W_PACKAGE_CYCLE"));
     }
 
