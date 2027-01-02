@@ -2,6 +2,8 @@ package dev.oreslang;
 
 import dev.oreslang.ast.Ast;
 import dev.oreslang.parser.Parser;
+import dev.oreslang.runtime.CapabilityChecker;
+import dev.oreslang.runtime.IsolatePolicy;
 import dev.oreslang.types.TypeChecker;
 import org.junit.jupiter.api.Test;
 
@@ -72,7 +74,21 @@ final class ActorDeclarationLexicalBoundaryTest {
 
                         pub routine main(): void { return; }
                         """)));
-        assertTrue(failure.getMessage().contains("cannot implicitly access"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("entry point 'main'"), failure.getMessage());
+    }
+
+    @Test
+    void fileFunctionsPreserveTheUntrustedActorsCapabilityChecks() {
+        var program = Parser.parse("""
+                fnc inner(): void { val id = process.context_id; return; }
+                fnc outer(): void { inner(); return; }
+                define untrusted actor A as
+                  pub run(): void { outer(); return; }
+                end
+                """);
+        var denied = assertThrows(SecurityException.class,
+                () -> CapabilityChecker.check(program, IsolatePolicy.developer()));
+        assertTrue(denied.getMessage().contains("PROCESS_INFO"), denied::getMessage);
     }
 
     @Test
@@ -679,10 +695,10 @@ final class ActorDeclarationLexicalBoundaryTest {
     @Test
     void actorFieldInitializersAndStaticFunctionsMayCallFunctionsOfTheFile() {
         assertDoesNotThrow(() -> TypeChecker.check(Parser.parse("""
-                        fnc helper(): int { return 7; }
+                        fnc helper(): Array<int> { return [7]; }
 
                         define actor Worker as
-                          let int value = helper();
+                          state { let Array<int> value = helper(); }
 
                           receive(ActorMail<String> mail): void {
                             self.end();

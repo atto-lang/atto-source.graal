@@ -63,7 +63,7 @@ final class ProgramActorRestartTest {
     void textFieldsKeepTheirCommittedValue() throws Exception {
         check("""
                 define actor Log as
-                  let String text = "";
+                  state { let String text = ""; }
                   receive(ActorMail<String> mail): void using state.read, state.write {
                     val String more = mail.value;
                     self.handle_state(critical-write |s| -> { s.text = s.text + more; });
@@ -153,6 +153,36 @@ final class ProgramActorRestartTest {
                 List.of("actor Worker restarted after a failure: thrown", "actor Worker restarted after a failure: panicked"));
     }
 
+    /** The receive that fails has other tasks: they end without cleanup after a panic, as the receive does. */
+    @Test
+    void otherTasksCleanUpAfterAThrowInATaskButNotAfterAPanic() throws Exception {
+        check("""
+                define actor Worker as
+                  susp receive(ActorMail<int> mail): void {
+                    val int n = mail.value;
+                    val other = task<int> {
+                      try { await process.sleep_async(600000); } finally { stdio.println("cleanup " + to_string(n)); }
+                      return 1;
+                    };
+                    val fails = task<int> {
+                      await process.sleep_async(5);
+                      if n == 1 do panic! new Error("panicked"); fi
+                      throw! new Error("thrown");
+                    };
+                    val x = await fails;
+                    stdio.println("survived");
+                    val y = await other;
+                  }
+                end
+                pub susp fnc main(): int {
+                  val w = spawn Worker();
+                  w.send(1); await process.sleep_async(300); w.send(2);
+                  return 0;
+                }
+                """, 0, List.of("cleanup 2"),
+                List.of("actor Worker restarted after a failure: panicked", "actor Worker restarted after a failure: thrown"));
+    }
+
     @Test
     void onStartRunsForEveryIncarnation() throws Exception {
         check("""
@@ -180,7 +210,7 @@ final class ProgramActorRestartTest {
     void aReferenceToAnotherActorSurvivesAndSoDoesThatActor() throws Exception {
         check("""
                 define actor Sink as
-                  let int total = 0;
+                  state { let int total = 0; }
                   receive(ActorMail<int> mail): void using state.read, state.write {
                     val int n = mail.value;
                     self.handle_state(critical-write |s| -> { s.total = s.total + n; });
@@ -188,7 +218,7 @@ final class ProgramActorRestartTest {
                   }
                 end
                 define actor Relay as
-                  let ActorRef<Sink> sink = spawn Sink();
+                  state { let ActorRef<Sink> sink = spawn Sink(); }
                   receive(ActorMail<int> mail): void using state.read {
                     val int n = mail.value;
                     if n == 2 do throw! new Error("two"); fi
@@ -210,7 +240,7 @@ final class ProgramActorRestartTest {
     void anActorWithAnArrayInItsStateEndsAlone() throws Exception {
         check("""
                 define actor Keeper as
-                  let mut Array<int> items = new Array<int>();
+                  state { let Array<int> items = new Array<int>(); }
                   receive(ActorMail<int> mail): void using state.read, state.write {
                     val int n = mail.value; self.handle_state(critical-write |s| -> { s.items.add(n); });
                     if n == 2 do throw! new Error("two"); fi

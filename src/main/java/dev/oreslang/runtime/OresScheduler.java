@@ -644,6 +644,24 @@ public final class OresScheduler implements AutoCloseable {
         return frame;
     }
 
+    /** Charge a same-task suspending call to its authenticated actor, when present. */
+    public static boolean pushInlineActorCall(int depth) {
+        ActorSourceTaskFrame frame = currentActorSourceTaskFrame();
+        if (frame == null) return false;
+        frame.requireContinuationTurn();
+        LogicalStackQuota.changeInlineDepth(depth - 1, depth,
+                () -> frame.arena().pushInline(frame.executionContext(), depth));
+        return true;
+    }
+
+    public static void popInlineActorCall(int depth) {
+        ActorSourceTaskFrame frame = currentActorSourceTaskFrame();
+        if (frame == null) throw new SecurityException("missing actor call owner");
+        frame.requireContinuationTurn();
+        LogicalStackQuota.changeInlineDepth(depth, depth - 1,
+                () -> frame.arena().popInline(frame.executionContext(), depth));
+    }
+
     /** Bind supported compiler-admitted scalar arguments for the current actor SourceTask. */
     public static List<?> bindActorSourceParameters(List<?> arguments) {
         ActorSourceTaskFrame frame = currentActorSourceTaskFrame();
