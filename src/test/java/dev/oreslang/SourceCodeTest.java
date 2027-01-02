@@ -35,12 +35,12 @@ final class SourceCodeTest {
     void functionsWithArraysNestedLoopsAndLoopingCallsRunAsBytecode() throws Exception {
         String program = """
                 fnc contains(Array<int> values, int wanted): bool {
-                  for (let int i = 0; i < values.size; i = i + 1) { if values.get(i) == wanted; do return true; fi }
+                  for (let int i = 0; i < values.size; set i <- i + 1) { if values.get(i) == wanted; do return true; fi }
                   return false;
                 }
                 fnc distinct(int count, int spread): Array<int> {
                   val seen = new Array<int>();
-                  for (let int i = 0; i < count; i = i + 1) {
+                  for (let int i = 0; i < count; set i <- i + 1) {
                     val int next = Integer.rem(i * i, spread);
                     if !contains(borrow! seen, next); do seen.add(next); fi
                   }
@@ -50,7 +50,7 @@ final class SourceCodeTest {
                   val mine = distinct(count, spread);
                   let int sum = 0;
                   for (const item of mine) {
-                    for (let int k = 0; k < 3; k = k + 1) { sum = sum + item * k; }
+                    for (let int k = 0; k < 3; set k <- k + 1) { set sum <- sum + item * k; }
                   }
                   mine.set(0, sum);
                   return mine.get(0) + mine.size;
@@ -71,7 +71,7 @@ final class SourceCodeTest {
         assertEquals("45#1", run("""
                 fnc sum(int n): int {
                   let int t = 0;
-                  for (let int i = 0; i < n; i = i + 1) { t = t + i; }
+                  for (let int i = 0; i < n; set i <- i + 1) { set t <- t + i; }
                   return t;
                 }
                 fnc init(): void { stdio.stdout.write(sum(10)); return; }
@@ -84,12 +84,12 @@ final class SourceCodeTest {
         String output = run("""
                 fnc inner(int start): int {
                   let int sum = start;
-                  for (let int i = 0; i < 3000; i = i + 1) { sum = Integer.rem(sum + i, 100003); }
+                  for (let int i = 0; i < 3000; set i <- i + 1) { set sum <- Integer.rem(sum + i, 100003); }
                   return sum;
                 }
                 fnc outer(): int {
                   let int sum = 1;
-                  for (let int i = 0; i < 10; i = i + 1) { sum = sum * 2 + inner(sum) - inner(i); }
+                  for (let int i = 0; i < 10; set i <- i + 1) { set sum <- sum * 2 + inner(sum) - inner(i); }
                   return sum;
                 }
                 pub fnc main(): void {
@@ -106,14 +106,14 @@ final class SourceCodeTest {
         String program = """
                 fnc deep(Array<int> values, int at): int {
                   let int sum = 0;
-                  for (let int i = 0; i < 700; i = i + 1) { sum = sum + i; %s }
+                  for (let int i = 0; i < 700; set i <- i + 1) { set sum <- sum + i; %s }
                   return sum;
                 }
                 fnc run(): int {
                   val values = new Array<int>();
                   values.add(4);
                   let int sum = 0;
-                  for (let int i = 0; i < 3; i = i + 1) { sum = sum + deep(borrow! values, i); }
+                  for (let int i = 0; i < 3; set i <- i + 1) { set sum <- sum + deep(borrow! values, i); }
                   return sum;
                 }
                 fnc guarded(): void {
@@ -142,10 +142,10 @@ final class SourceCodeTest {
                   let float sum = 0.0;
                   let int truncated = 0;
                   let int infinite = 0;
-                  for (let int i = 0; i < 700; i = i + 1) {
-                    if i < b; do sum = sum + i / 4 - i / 8; fi
-                    if 4 > 9 / 2; do truncated = truncated + 1; fi
-                    if 1 / zero > 1000000.0; do infinite = infinite + 1; fi
+                  for (let int i = 0; i < 700; set i <- i + 1) {
+                    if i < b; do set sum <- sum + i / 4 - i / 8; fi
+                    if 4 > 9 / 2; do set truncated <- truncated + 1; fi
+                    if 1 / zero > 1000000.0; do set infinite <- infinite + 1; fi
                   }
                   stdio.stdout.write(sum);
                   stdio.stdout.write("|");
@@ -164,9 +164,9 @@ final class SourceCodeTest {
                 fnc find(int wanted): int {
                   let int i = 0;
                   loop do
-                    i = i + 1;
+                    set i <- i + 1;
                     if Integer.rem(i, 2) == 0; do continue; fi
-                    for (let int j = 0; j < 9; j = j + 1) {
+                    for (let int j = 0; j < 9; set j <- j + 1) {
                       if j == 5; do break; fi
                       if i * j == wanted; do return i * 1000 + j; fi
                     }
@@ -178,18 +178,18 @@ final class SourceCodeTest {
                   let string out = "";
                   let bool flip = false;
                   let float f = 1.0;
-                  for (let int i = 0; i < n; i = i + 1) {
-                    flip = !flip && (f > 0.5 || i < 3);
-                    f = f * 1.25 - 0.5;
-                    if flip; do val string out2 = out + "y"; out = out2; else out = out + "n"; fi
+                  for (let int i = 0; i < n; set i <- i + 1) {
+                    set flip <- !flip && (f > 0.5 || i < 3);
+                    set f <- f * 1.25 - 0.5;
+                    if flip; do val string out2 = out + "y"; set out <- out2; else set out <- out + "n"; fi
                   }
                   return flip ? out : out + "!";
                 }
                 fnc rows(int n): Array<Array<int>> {
                   val all = new Array<Array<int>>();
-                  for (let int i = 0; i < n; i = i + 1) {
+                  for (let int i = 0; i < n; set i <- i + 1) {
                     val row = new Array<int>();
-                    for (let int j = 0; j < i; j = j + 1) { row.add(i * j); }
+                    for (let int j = 0; j < i; set j <- j + 1) { row.add(i * j); }
                     all.add(take! row);
                   }
                   return take! all;
@@ -212,7 +212,7 @@ final class SourceCodeTest {
         Outcome ran = same("""
                 fnc sum(int n): int {
                   let int extra = 0;
-                  for (let int i = 0; i < 2; i = i + 1) { extra = extra + i; }
+                  for (let int i = 0; i < 2; set i <- i + 1) { set extra <- extra + i; }
                   if n == 0; do return extra; fi
                   val int rest = sum(n - 1);
                   return rest + extra;
