@@ -58,6 +58,7 @@ final class SourceActorUpgradeTrialGuestTest {
         @Override public void wentBack(String type, ActorRuntime.ActorCodeExecutor earlier, Throwable cause, long lostChanges) {
             told.add(name + " back to " + ((Code) earlier).name + ", lost " + lostChanges);
         }
+        @Override public void keepsNoState(String type) { told.add(name + " has no memory for it"); }
         @Override public void lostMail(String type, long messages) { told.add(name + " lost mail " + messages); }
         @Override public void reportFailure(String type, Throwable failure, boolean restarts) {
             if (restarts) failed = true;
@@ -65,7 +66,7 @@ final class SourceActorUpgradeTrialGuestTest {
         }
     }
 
-    private final Context context = Context.newBuilder(OresLanguage.ID).allowAllAccess(true).build();
+    private Context context = Context.newBuilder(OresLanguage.ID).allowAllAccess(true).build();
     private ActorRuntime actors;
     private ActorRuntime.ActorCodeExecutor v1, v2;
     private ActorRuntime.ActorRef<Object> ref;
@@ -244,8 +245,8 @@ final class SourceActorUpgradeTrialGuestTest {
         start(V1, V2);
         actors.upgradeTrial(2, Duration.ofMillis(300));
         assertEquals(5, answer(5L));
-        toV2();
         long start = System.nanoTime();
+        toV2();
         assertEquals(1006, answer(1L));
         assertEquals(1007, answer(1L));
         awaitTold("v2 keeps nothing"); // without a further message
@@ -262,6 +263,37 @@ final class SourceActorUpgradeTrialGuestTest {
         assertEquals(List.of("v2 keeps v1", "v2 keeps nothing"), told);
         fail(3L);
         ends();
+    }
+
+    /** The kept state is the first thing to go when the actor needs the memory itself. */
+    @Test void theKeptStateMakesRoomForTheActor() throws Exception {
+        context.close();
+        long limit = 16 << 20;
+        context = Context.newBuilder(OresLanguage.ID).allowAllAccess(true).arguments(OresLanguage.ID, new String[] {
+                "--ores-capabilities=STDOUT,ACTOR_SPAWN,SHARED_MEMORY,HOT_CODE_LOAD", "--ores-max-heap-bytes=" + limit}).build();
+        String field = "let int count: 0\n    let String text: \"\"", adds = "s.count = s.count + mail.value;";
+        start(V1.replace("let int count: 0", field).replace(adds, adds + " s.text = \"" + "x".repeat(50_000) + "\";"),
+                V2.replace("let int count: 0", field).replace(adds, adds + " s.text = \"" + "y".repeat(5_000) + "\";"));
+        assertEquals(5, answer(5L));
+        toV2();
+        // Another actor takes all memory but a little.
+        OresFuture<Integer> taken = new OresFuture<>();
+        IsolatePolicy policy = new IsolatePolicy(java.util.Set.of(IsolatePolicy.Capability.SHARED_MEMORY), limit, 16, Duration.ofSeconds(20), false);
+        var other = actors.<String>spawnSharedTrusted(policy, factory -> (mail, on) -> {
+            int bytes = (int) (limit - actors.actorMemoryBytes());
+            while (true) {
+                try { on.heap().region(bytes); break; }
+                catch (IllegalStateException full) { bytes -= 512; }
+            }
+            taken.completeFromRuntime(bytes);
+        });
+        other.send("take");
+        taken.get(10, TimeUnit.SECONDS);
+        assertEquals(1006, answer(1L));
+        assertEquals(List.of("v2 keeps v1", "v2 keeps nothing", "v2 has no memory for it"), told);
+        assertFalse(failed, "no message has failed for it");
+        other.stop();
+        assertTrue(other.awaitTermination(10, TimeUnit.SECONDS));
     }
 
     @Test void withoutATrialNothingIsKept() throws Exception {
