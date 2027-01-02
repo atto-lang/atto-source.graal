@@ -85,7 +85,7 @@ final class ActorGuardLoopsGuestTest {
                   for (let int i = 0; i < s.a.size; i++) { if s.a[i] == 2 do continue; fi s.n = s.n + s.a[i]; }
                   for val x of s.a do s.n = s.n + x * 10; if x == 2 do break; fi done
                   let int k = 0;
-                  while k < 2 do k = k + 1; s.n = s.n + 100; done
+                  while k < 2 do set k <- k + 1; s.n = s.n + 100; done
                   loop { s.n = s.n + 1000; if s.n > 3000 do break; fi }
                 });
                 stdio.println(self.handle_state(critical-read |s| -> s.n));
@@ -109,7 +109,7 @@ final class ActorGuardLoopsGuestTest {
                 val int total = self.handle_state(critical-write |s| -> { s.a.add(m); s.n = s.n + m; return s.n; });
                 val twice = self.handle_state(critical-read |s| -> {
                   let int t = 0;
-                  for val x of s.a do t = t + x; done
+                  for val x of s.a do set t <- t + x; done
                   return t * 2;
                 });
                 stdio.println(to_string(total) + " " + to_string(twice));

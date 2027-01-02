@@ -9238,7 +9238,7 @@ public final class Parser {
         if (checkNext(IDENT) || checkNext(BANG)) return true;
         // `set self.field ...`: a field write always names its receiver.
         if (checkNext(SELF) && current + 2 < tokens.size()
-                && tokens.get(current + 2).type() == DOT) return true;
+                && (tokens.get(current + 2).type() == DOT || tokens.get(current + 2).type() == LT)) return true;
         if (current + 2 >= tokens.size()) return false;
         Token first = tokens.get(current + 1);
         Token second = tokens.get(current + 2);
@@ -9277,6 +9277,7 @@ public final class Parser {
             value = takesItself ? new Ast.RuntimeCallExpr("$binding_transfer", List.of(rhs)) : arrowValue(rhs);
         } else {
             consume(EQUAL, "expected '=' or explicit update operator");
+            if (!bang && target instanceof Ast.NameExpr local) throw error(previous(), oldLocalWrite(local.name()));
             value = parseExpression();
         }
         if (wrapped) consume(RPAREN, "expected ')' after explicit update");
@@ -9350,7 +9351,7 @@ public final class Parser {
         Ast.Expr place;
         if (match(SELF)) {
             if (!check(DOT)) {
-                throw error(previous(), "explicit update requires a place; write `set self.field <- value`");
+                throw error(previous(), "E_IMMUTABLE_REBIND: 'self' always names the receiver; explicit update requires a place; write `set self.field <- value`");
             }
             place = new Ast.NameExpr("self");
         } else {
@@ -9404,6 +9405,12 @@ public final class Parser {
                 ? "E_ARROW_NEEDS_SET: an element is replaced with '=', as in 'items[0] = value'"
                 : "E_ARROW_NEEDS_SET: write 'set' before the name, as in 'set a <- value', "
                         + "or 'let' to declare a new name");
+    }
+
+    /** A variable is written only with the arrow, in statements and in loop steps alike. */
+    private static String oldLocalWrite(String name) {
+        return "E_ASSIGN_NEEDS_ARROW: a variable is written with 'set' and an arrow, as in 'set "
+                + name + " <- value'";
     }
 
     private Ast.Expr parseForUpdate() {
@@ -12349,6 +12356,7 @@ public final class Parser {
             if (!(expr instanceof Ast.NameExpr) && !(expr instanceof Ast.MemberExpr) && !(expr instanceof Ast.IndexExpr)) {
                 throw error(previous(), "assignment target must be a local, field, or index");
             }
+            if (expr instanceof Ast.NameExpr local) throw error(previous(), oldLocalWrite(local.name()));
             return new Ast.AssignExpr(expr, parseAssignment());
         }
         if (compoundAssignmentAhead()) {
