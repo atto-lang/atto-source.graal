@@ -18549,8 +18549,6 @@ public final class TypeChecker {
     public static final String STRUCT = "$Struct";
     /** Marks an actor whose state and messages the runtime stores (atto-spec chapter 22). */
     public static final String DURABLE = "$Durable";
-    /** Marks a struct that is checked and run as a class with only fields. */
-    public static final String STRUCT = "$Struct";
     /** On a file's root module: an imported class it uses with InvertedArray. */
     public static final String INVERTED_ELEMENT = "$InvertedElement";
 
@@ -18592,35 +18590,6 @@ public final class TypeChecker {
 
     public static boolean isDurable(Ast.ClassDecl klass) {
         return !klass.annotations().isEmpty() && hasClassMarker(klass, DURABLE);
-    }
-
-    public static boolean isStruct(Ast.ClassDecl klass) {
-        return !klass.annotations().isEmpty() && hasClassMarker(klass, STRUCT);
-    }
-
-    /** `P{x: 1}` builds a struct and `new C(...)` a class. A literal gives every field once. */
-    private void checkStructConstruction(Ast.NewExpr created, Ast.ClassDecl klass) {
-        if (!isStruct(klass)) {
-            if (!created.struct()) return;
-            throw new IllegalArgumentException("E_STRUCT: " + klass.name() + " is a class; build it with new "
-                    + klass.name() + "(...)");
-        }
-        if (!created.struct()) {
-            throw new IllegalArgumentException("E_STRUCT: " + klass.name() + " is a struct; build it with "
-                    + klass.name() + "{field: value}");
-        }
-        Map<String, Ast.FieldDecl> missing = new LinkedHashMap<>();
-        for (Ast.FieldDecl field : klass.fields()) missing.put(field.name(), field);
-        for (Ast.Expr argument : created.arguments()) {
-            String name = ((Ast.NamedArgExpr) argument).name();
-            Ast.FieldDecl field = missing.remove(name);
-            if (field == null) throw new IllegalArgumentException("E_STRUCT: " + klass.name() + " has no field " + name);
-            requireClassMemberVisible(field.visibility(), klass, "field", name);
-        }
-        if (!missing.isEmpty()) {
-            throw new IllegalArgumentException("E_STRUCT: field " + missing.keySet().iterator().next() + " of "
-                    + klass.name() + " has no value");
-        }
     }
 
     private boolean isInverted(Type type) {

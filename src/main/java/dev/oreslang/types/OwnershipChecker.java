@@ -9175,12 +9175,6 @@ public final class OwnershipChecker {
                 ? place : receiver;
     }
 
-    /** The receiver of a call that may change all of it, so no match may be reading its fields. */
-    private void requireChangeableReceiver(Ast.Expr receiver, Scope scope, String what) {
-        ensureMutableReceiver(receiver, scope, what);
-        if (!lentPlaces.isEmpty()) requirePlaceNotLent(receiver, scope, "change");
-    }
-
     private void ensureMutableReceiver(Ast.Expr receiver, Scope scope, String what) {
         if (receiver instanceof Ast.NameExpr name) {
             VarState state = requireState(scope, name.name());
