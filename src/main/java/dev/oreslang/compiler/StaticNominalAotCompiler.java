@@ -1643,13 +1643,26 @@ public final class StaticNominalAotCompiler {
             Code code = lowerWaiting(target);
             require(function.result.element, code.result);
             if (task.payloadType() != null) require(code.result, type(callable.module, task.payloadType()));
+            Ast.Program program = graph.build().units().get(callable.module.unit()).program();
+            var admission = Ast.CheckedTaskCaptures.require(program, task,
+                    Ast.CheckedTaskCaptures.requireProgramEpoch(program));
+            var admitted = admission.captureTransfers();
+            Set<String> used = new HashSet<>();
             List<Value> captures = new ArrayList<>();
             for (int i = 0; i < code.params.size(); i++) {
                 Ast.Expr capture = call.arguments().get(i);
-                boolean transfer = capture instanceof Ast.RuntimeCallExpr op && op.operation().equals("take")
-                        && op.arguments().size() == 1 && op.arguments().getFirst() instanceof Ast.NameExpr;
-                if (!transfer && !(capture instanceof Ast.NameExpr || capture instanceof Ast.LiteralExpr))
-                    throw unsupported("task needs a simple capture");
+                boolean transfer = false;
+                Ast.Expr input = capture;
+                if (capture instanceof Ast.RuntimeCallExpr op && op.operation().equals("take")
+                        && op.arguments().size() == 1) {
+                    input = op.arguments().getFirst();
+                    transfer = true;
+                }
+                if (input instanceof Ast.NameExpr local) {
+                    var mode = transfer ? Ast.TaskCaptureTransfer.MOVE : Ast.TaskCaptureTransfer.COPY;
+                    if (admitted.get(local.name()) != mode) throw unsupported("unproven task capture");
+                    used.add(local.name());
+                } else if (!(capture instanceof Ast.LiteralExpr)) throw unsupported("task needs a simple capture");
                 Type expected = code.params.get(i);
                 Value value = expression(capture, false, depth + 1, expected);
                 require(expected, value.type);
@@ -1658,6 +1671,7 @@ public final class StaticNominalAotCompiler {
                     throw unsupported("task capture requires a scalar or a transferred owner");
                 captures.add(value);
             }
+            if (!used.equals(admitted.keySet())) throw unsupported("unlowered task capture");
             // Java evaluates every constructor argument (including Slot.take)
             // before startTask can publish the frame to another carrier.
             return "host.startTask(" + frameCode(code, join(captures)) + ")";
