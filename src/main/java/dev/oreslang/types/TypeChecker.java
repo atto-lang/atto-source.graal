@@ -4136,6 +4136,8 @@ public final class TypeChecker {
             Set<Ast.CallExpr> previousReplySites = checkedReplySites;
             try {
                 checkedReplySites = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+                replyEnvelope = actorReceiveHook && method.parameters().size() == 1
+                        ? method.parameters().getFirst().name() : null;
                 if (actorReceiveHook && method.parameters().size() == 1 && containsReplyStage(method.body())) {
                     Ast.Param mail = method.parameters().getFirst();
                     countReplyStages(method.body(), mail.name(), checkedReplySites, 0);
