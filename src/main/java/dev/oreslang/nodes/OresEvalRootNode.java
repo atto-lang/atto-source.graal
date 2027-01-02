@@ -22566,7 +22566,7 @@ public final class OresEvalRootNode extends RootNode {
         @Override public String toString(){return "OptionUnwrapError(" + reason + ")";}
     }
     private static final class OresPanic extends RuntimeException
-            implements dev.oreslang.runtime.UntrappableTaskFailure {
+            implements dev.oreslang.runtime.UntrappableTaskFailure, dev.oreslang.runtime.GuestErrorCause {
         private OresPanic(String message) { super(message, null, true, false); }
     }
 
@@ -22582,7 +22582,8 @@ public final class OresEvalRootNode extends RootNode {
     }
 
     /** Ordinary source `throw`: visits catch and trap boundaries; carries its Error. */
-    private static final class GuestThrow extends RuntimeException {
+    private static final class GuestThrow extends RuntimeException
+            implements dev.oreslang.runtime.GuestErrorCause {
         private final Object payload;
         private GuestThrow(Object payload) {
             super(guestErrorMessage(payload), null, true, false);
@@ -22592,7 +22593,7 @@ public final class OresEvalRootNode extends RootNode {
 
     /** Source `raise`: bypasses catch and trap; only a registered `recover` handles it. */
     private static final class GuestRaise extends RuntimeException
-            implements dev.oreslang.runtime.UntrappableTaskFailure {
+            implements dev.oreslang.runtime.UntrappableTaskFailure, dev.oreslang.runtime.GuestErrorCause {
         private final Object payload;
         private GuestRaise(Object payload) {
             super(guestErrorMessage(payload), null, true, false);
