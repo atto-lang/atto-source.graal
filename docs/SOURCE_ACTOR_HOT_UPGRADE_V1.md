@@ -174,6 +174,24 @@ same actor are `Counter-2` and so on. `--actor-control-socket=PATH` uses one
 socket path instead. The thread that prints the program's output serves the
 socket, so there is no extra thread. Without either option nothing listens.
 
+A program that runs from source with the evaluator takes
+`--actor-control-socket=PATH` too. The image is then an `.atto` file with a name
+of its own that defines the same actor, and the SHA-256 is that of the file:
+
+```sh
+java ... dev.oreslang.launcher.OresMain --allow-net=127.0.0.1:8080 --actor-control-socket=/run/shop/ctl shop.atto
+
+atto-deploy stage --socket /run/shop/ctl --cohort Counter --image shop-2.atto --sha256 HEX
+```
+
+- The file is checked and linked into the running program. Only its actor is
+  used, so its `main` never runs.
+- It may import the standard library and unchanged files of the program, but no
+  other file, because the SHA-256 covers only the version itself.
+- A linked version stays in memory until the program ends.
+- One extra host thread serves the socket. `--actor-control-service` and
+  `--actor-control-store` need a compiled program.
+
 A host program in Java offers a pool itself, and polls from a thread that runs
 no actors:
 
