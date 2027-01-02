@@ -94,10 +94,10 @@ final class ConditionalCleanupGuestTraceTest {
                     pub fnc main(): int {
                         defer stdio.stdout.write("M");
                         let int a = 0;
-                        if predicate(%s) do a = arm(7); else a = arm(9); fi
+                        if predicate(%s) do set a <- arm(7); else set a <- arm(9); fi
                         stdio.stdout.write("J");
                         let int b = 0;
-                        if predicate(%s) do b = arm(9); else b = arm(7); fi
+                        if predicate(%s) do set b <- arm(9); else set b <- arm(7); fi
                         stdio.stdout.write("K");
                         return a * 10 + b;
                     }
@@ -105,5 +105,17 @@ final class ConditionalCleanupGuestTraceTest {
             run(source, first * 10 + second,
                     "P" + first + "i2i1a2a1J" + "P" + second + "i2i1a2a1KM");
         }
+    }
+
+    @Test void selectedElifYieldsItsLastExpression() throws Exception {
+        run("""
+                pub fnc main(): int {
+                    const int x = if false then 0 elif true then
+                        const int n = 20;
+                        n + 22
+                    else 5 fi;
+                    return x;
+                }
+                """, 42, "");
     }
 }

@@ -8,6 +8,8 @@ import dev.oreslang.types.TypeChecker;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -53,8 +55,9 @@ final class ImportsQualifiedCallTest {
     }
 
     @Test
-    void opaqueImportCannotSuspendAcrossSelfLoan() throws Exception {
-        Files.writeString(temp.resolve("lib.ores"), "pub fnc roodles(): int { return 23; }");
+    void importThatMayWaitCannotRunAcrossSelfLoan() throws Exception {
+        Path lib = temp.resolve("lib.ores");
+        Files.writeString(lib, "pub fnc roodles(): int { return 23; }");
         Path entry = temp.resolve("caller.ores");
         Files.writeString(entry, """
                 import fnc roodles from "./lib.ores";
@@ -63,6 +66,8 @@ final class ImportsQualifiedCallTest {
                 end
                 pub routine main(): void { val foo = new Foo(); stdio.stdout.write(foo.park_it()); }
                 """);
+        assertEquals("23", run(entry));
+        Files.writeString(lib, "pub fnc roodles(): int { val Channel<int> ch = Channel.new<int>(1); return readch ch; }");
         var failure = assertThrows(IllegalArgumentException.class, () -> LinkedProgramRunner.validate(entry));
         assertTrue(failure.getMessage().contains("E_LOAN_SUSPEND"), failure::getMessage);
     }
@@ -95,6 +100,9 @@ final class ImportsQualifiedCallTest {
                   return;
                 }
                 """);
+        LinkedProgramRunner.validate(entry);
+        Files.writeString(temp.resolve("math.atto"),
+                "pub fnc answer(): int { val Channel<int> ch = Channel.new<int>(1); return readch ch; }");
         assertThrows(IllegalArgumentException.class, () -> LinkedProgramRunner.validate(entry));
     }
 
@@ -124,6 +132,84 @@ final class ImportsQualifiedCallTest {
             Files.writeString(entry, program.formatted(unsafe));
             assertThrows(IllegalArgumentException.class,
                     () -> LinkedProgramRunner.validate(entry), unsafe);
+        }
+    }
+
+    /** An actor calls an import by its name, as all other code does, also in a task and under an alias. */
+    @ParameterizedTest @ValueSource(strings = {"", "serial ", "isolated "})
+    void actorsCallImportsByTheirBareName(String kind) throws Exception {
+        Files.writeString(temp.resolve("lib.atto"), """
+                pub fnc twice(int n): int { return n * 2; }
+                pub susp fnc later(int n): int { await process.sleep_async(1); return n + 1; }
+                """);
+        Path entry = temp.resolve("main.atto");
+        Files.writeString(entry, """
+                import fnc twice from "./lib.atto";
+                import fnc later as soon from "./lib.atto";
+                define %sactor Worker as
+                  susp receive(ActorMail<int> mail): void {
+                    val int got = mail.value;
+                    stdio.println(to_string(twice(got)));
+                    val a = task<int> { return await soon(twice(got)); };
+                    val n = await a;
+                    stdio.println(to_string(n + imports::twice(got)));
+                  }
+                end
+                pub susp fnc main(): void {
+                  val w = await spawn Worker();
+                  w.send(4);
+                  stop! w;
+                  await w.get_done();
+                }
+                """.formatted(kind));
+        assertEquals("8\n17\n", run(entry));
+    }
+
+    @Test
+    void aMethodOfTheActorHidesAnImportOfTheSameName() throws Exception {
+        Files.writeString(temp.resolve("lib.atto"), "pub fnc twice(int n): int { return n * 2; }\n");
+        Path entry = temp.resolve("main.atto");
+        Files.writeString(entry, """
+                import fnc twice from "./lib.atto";
+                define actor Worker as
+                  twice(int n): int { return n * 3; }
+                  receive(ActorMail<int> mail): void {
+                    stdio.println(to_string(twice(mail.value)));
+                    stdio.println(to_string(imports::twice(mail.value)));
+                  }
+                end
+                pub susp fnc main(): void {
+                  val w = await spawn Worker();
+                  w.send(10);
+                  stop! w;
+                  await w.get_done();
+                }
+                """);
+        assertEquals("30\n20\n", run(entry));
+    }
+
+    @Test
+    void anActorCallOfAnImportIsCheckedLikeAnyOther() throws Exception {
+        Files.writeString(temp.resolve("lib.atto"), """
+                pub fnc twice(int n): int { return n * 2; }
+                pub susp fnc later(int n): int { await process.sleep_async(1); return n + 1; }
+                """);
+        Path entry = temp.resolve("main.atto");
+        for (String[] each : new String[][] {
+                {"val int n = twice(1, 2);", "no matching arity"},
+                {"val int n = twice(\"a\");", "argument 1"},
+                {"val string s = twice(1);", "expected STRING"},
+                {"val int n = later(1);", "later"},
+                {"val int n = thrice(1);", "unknown name 'thrice'"}}) {
+            Files.writeString(entry, """
+                    import fnc twice, later from "./lib.atto";
+                    define actor Worker as
+                      receive(ActorMail<int> mail): void { %s }
+                    end
+                    pub fnc main(): void { return; }
+                    """.formatted(each[0]));
+            var failure = assertThrows(IllegalArgumentException.class, () -> LinkedProgramRunner.validate(entry), each[0]);
+            assertTrue(failure.getMessage().contains(each[1]), failure::getMessage);
         }
     }
 

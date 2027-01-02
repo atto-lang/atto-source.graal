@@ -5,8 +5,34 @@ so a key survives the loss of the process that owned it. Use
 `AttoKeyedActorShardsV1` instead when state may be lost with its owner: it is
 faster and moves live actors in memory.
 
-Both are host APIs. Neither is reachable from Atto source, and `define durable
-actor` is not lowered to this table yet.
+Both are host APIs: a program cannot start such an actor itself.
+
+## Declaring it
+
+```atto
+define durable actor Counter as
+  state { let int count = 0; }
+
+  receive(ActorMail<int> mail): void {
+    self.handle_state(critical-write |s| -> { set s.count <- s.count + mail.value; });
+    return;
+  }
+end
+```
+
+`durable` says that the runtime stores the actor, so it never runs in memory only:
+
+- `spawn Counter()` does not compile. The host starts one actor per key, with this table.
+- Any other host API that starts actors refuses it, and a running actor without
+  storage cannot be upgraded to a durable version (`E_PERSISTENCE_IO`).
+- It needs a `state` block, which may be empty. Its fields are `int`, `bool`
+  or `String` (`E_NON_PERSISTABLE_STATE`).
+- It may not declare `load_state` or `save_state` (`E_DURABLE_HOOK_OVERRIDE`), and
+  `persistent`, for actors that do, is not supported yet.
+- `serial durable` is allowed. Transports such as `http` are not.
+
+The table also runs actors without the word, as before. Adding or removing it does
+not change the saved state.
 
 ## What it guarantees
 
@@ -46,7 +72,8 @@ owner's writes are refused, even if it was only slow and not dead.
 - `takeOver` does not wait. A message that was running runs again.
 
 Tables in different processes may share a store, and it keeps two of them from
-both writing a key. Nothing here decides which one *should* own a shard.
+both writing a key. Which one should own a shard is up to the host, or to
+`shareShards`: see "Several processes".
 
 ## When a key stops
 
@@ -187,6 +214,9 @@ atto-deploy stage  --cohort orders --image order-v2 --sha256 "$DIGEST"
 atto-deploy canary --cohort orders --steps 1,10,50,100 --samples 500 --step-timeout 120
 ```
 
+With `endpoint.trust(file)` it takes only signed versions, see
+[SOURCE_ACTOR_HOT_UPGRADE_V1](../SOURCE_ACTOR_HOT_UPGRADE_V1.md#signed-versions).
+
 - **The host loads the code.** `nodesFor` must check that the file has this
   SHA-256, and return nodes with names that the table does not use. What kind of
   file it is, is up to the host.
@@ -231,6 +261,44 @@ with. So build the promoted version into the next program, or pass it as `newer`
 it has a `downgrade to` block. Otherwise the actors that it saved stop, with their
 data unchanged.
 
+## Several processes
+
+Several processes on one machine can run one actor type on one file, and share its
+shards. They may be Java and .NET processes, since the tables and rules are the same:
+
+```java
+var table = new AttoDurableKeyedActorsV1(store, ...).share("web-1", Duration.ofSeconds(10));
+// again and again, for instance every 10 ms from the host's own timer:
+table.shareShards();
+```
+
+- **Who runs a shard.** Each process gets the same number of shards, or one more. When one
+  joins, the others give it some of theirs, each after its running messages. All processes
+  need the same number of shards; `shareShards` refuses another one.
+- **Messages.** Any process may accept a message for any key. The process that has the
+  key's shard finds it in the file at its next `shareShards`.
+- **A process that dies.** It counts as dead when it has not called `shareShards` for the
+  time of its lease. Then the others take its shards and run the messages that wait there.
+  A process that closes its table gives its shards back at once.
+- **A process that was only slow** may still believe that it has a shard. That does no
+  harm: a key is activated only if the process has the shard, in the same transaction, and
+  activating raises the key's epoch, without which nothing is saved. An output can be
+  delivered by both, with the same ID.
+- **A key that stopped** is stopped only in the process where it did. When its shard moves,
+  the next process tries it again.
+- **Code.** Each process has its own nodes and its own deploys. A process with an older
+  version cannot continue keys that a newer one saved, unless it was given the newer one.
+  They stop there. A canary counts only the messages of its own process: if the shards that try
+  the new version are in other processes, it ends without evidence and goes back.
+
+SQLite lets one process write at a time. A process that stands still in the middle of a
+write, for instance in a debugger, blocks all others until it goes on or ends. After 30
+seconds their calls fail, and the keys that they were saving stop. While one stands
+still in a read, the file's log (`-wal`) cannot be reset and grows with every message.
+
+The tables are `durable_processes` and `durable_shards`. A table without `share` does not
+look at them, so do not use both kinds on one file at the same time.
+
 ## Storage
 
 `SqliteDurableActorStore` keeps everything in one file, in WAL mode with
@@ -238,8 +306,23 @@ data unchanged.
 accept, one to save, and one per output delivered. Writes are not grouped yet.
 
 Payloads are dropped once a message is consumed or an output is acknowledged.
-Their IDs stay, because they are what recognizes a repeat, so the file still
-grows slowly with the number of messages.
+Their IDs stay for 7 days after the message was accepted, because they are what
+recognizes a repeat. After that the same ID runs again. `table.remember(Duration)`
+sets another time, and null keeps them for ever. An ID also stays until its message
+has run and its outputs were acknowledged.
+
+Old IDs are removed while the table accepts messages, 256 at a time, and a search
+starts at most once an hour. There is no thread for it, so a table that accepts nothing
+removes nothing. The table `durable_inbox_times` notes which message was the newest at
+each search. A file that is older than this rule is therefore cleaned 7 days after its
+first note. Owners that share a file should use the same time: the shortest one counts
+for all. `PostgresDurableActorStore` does not remove IDs yet.
+
+The table `durable_state_schemas` holds the fields and types of every state schema
+that was saved, with a fingerprint for each enum. A conversion needs it, because the
+saved bytes do not say what an enum's cases were. State with an enum that was saved
+before this table existed can be converted once the version that saved it has run
+again.
 
 `PostgresDurableActorStore` implements the same interface, but this table has not
 been tested with it.
@@ -248,13 +331,17 @@ been tested with it.
 
 - Messages and outputs are `int`, `double`, `bool` or `String`.
 - State is what a hot-upgrade checkpoint supports: `int`, `bool` and `String`
-  fields, and enums of them. Saved state with an enum field cannot be converted
-  to another schema yet, because it does not hold the enum's definition: the
-  check reports it, and such a key stops with its state unchanged. Methods may
-  declare `using state.read` or `using state.write`.
+  fields, and enums of them, declared directly in the actor. Methods may declare
+  `using state.read` or `using state.write`. A `state { }` block cannot hold an enum
+  yet.
+- An enum whose cases changed is another type. Keep the old enum, give the new one
+  another name, and convert the field in an `upgrade from` block. The order of the
+  fields in a payload does not matter.
 - Output from `on_start` is refused.
 - Mail an actor sends straight to another actor is neither held back nor saved.
-- A key's actor stays in memory once started.
+- Each shard keeps the actors of up to 256 idle keys in memory; `keepIdle` sets another
+  number. Of more, it drops the one that was idle for longest. Its next message loads it
+  again, which costs a write.
 
 ## Evidence
 

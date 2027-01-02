@@ -53,7 +53,7 @@ final class AttoDurableKeyedActorsGuestTest {
                 let int i = 0 - add;
                 loop {
                   if i <= 0 then break; fi
-                  i = i - 1;
+                  set i <- i - 1;
                 }
                 self.handle_state(critical-write |s| -> { set s.count <- s.count + add; });
                 self.send(self.handle_state(critical-read |s| -> s.count) + Integer.div_trunc(0, add));
@@ -105,11 +105,17 @@ final class AttoDurableKeyedActorsGuestTest {
         Faults(DurableActorStore real) { this.real = real; }
         @Override public List<SavedStates> savedStates(String t, String w, String r) { return real.savedStates(t, w, r); }
         @Override public List<WaitingMessages> waitingMessages(String t, String w, String r) { return real.waitingMessages(t, w, r); }
+        @Override public void describeState(String generation, String descriptor) { real.describeState(generation, descriptor); }
+        @Override public String stateDescription(String generation) { return real.stateDescription(generation); }
         @Override public boolean exists(Address a) { return real.exists(a); }
         @Override public boolean bootstrap(Address a, Snapshot s) { return real.bootstrap(a, s); }
         @Override public Activation activate(Address a) { return real.activate(a); }
         @Override public boolean enqueue(Address a, Inbound m) { return real.enqueue(a, m); }
         @Override public void hibernate(Address a, long epoch) { real.hibernate(a, epoch); }
+        @Override public ReceiptPass beginReceiptPass(long now, long acceptedUntil) { return real.beginReceiptPass(now, acceptedUntil); }
+        @Override public ReceiptPass forgetReceipts(String t, String w, String r, ReceiptPass pass, int limit) {
+            return real.forgetReceipts(t, w, r, pass, limit);
+        }
         @Override public List<String> savedByOthers(String t, String w, String r, String generation, String after, int limit) {
             return real.savedByOthers(t, w, r, generation, after, limit);
         }
@@ -148,7 +154,7 @@ final class AttoDurableKeyedActorsGuestTest {
         final ExecutorService storage = Executors.newFixedThreadPool(4, task -> new Thread(task, "storage"));
         final Map<String, List<String>> outputs = new ConcurrentHashMap<>();
         final List<Node> nodes;
-        final AttoDurableKeyedActorsV1 table;
+        AttoDurableKeyedActorsV1 table;
 
         Host() throws Exception { this(COUNTER, 8); }
 
@@ -169,6 +175,21 @@ final class AttoDurableKeyedActorsGuestTest {
             }, newer == null ? null : link(contexts, "newer", newer).executor());
             open.add(this);
         }
+
+        /** The store without the faults, which are not for several processes. */
+        Host shared(String process, java.time.Duration lease) throws Exception {
+            return shared(process, lease, sqlite);
+        }
+
+        Host shared(String process, java.time.Duration lease, SharedDurableActorStore sharedStore) throws Exception {
+            table.close();
+            table = new AttoDurableKeyedActorsV1(sharedStore, storage, "tenant", "test", "Counter", ActorRuntime.ActorKind.SHARED,
+                    IsolatePolicy.developer(), table.shardCount(), nodes, (key, id, value) ->
+                    outputs.computeIfAbsent(key, k -> Collections.synchronizedList(new ArrayList<>())).add(id + "=" + value))
+                    .share(process, lease);
+            return this;
+        }
+        int shards() throws RuntimeException { return table.shards().size(); }
 
         Status tell(String key, String id, Object message) throws Exception {
             return table.tell(key, id, message).get(60, TimeUnit.SECONDS);
@@ -219,6 +240,163 @@ final class AttoDurableKeyedActorsGuestTest {
         h.awaitOut("x", "m4/0=10");
         var reused = assertThrows(java.util.concurrent.ExecutionException.class, () -> h.tell("x", "m3", 99L));
         assertInstanceOf(IllegalArgumentException.class, reused.getCause());
+    }
+
+    @Test void oldReceiptsAreRemoved() throws Exception {
+        try (Host h = new Host()) { // for 7 days
+            for (int i = 1; i <= 300; i++) h.tell("x", "m" + i, 1L);
+            await(() -> h.out("x").size() == 300);
+            h.tell("y", "m1", 1L);
+            h.awaitOut("y", "m1/0=1");
+            h.store.failAcknowledge = true;
+            h.tell("y", "m2", 2L);
+            h.awaitStopped("y");
+            assertEquals(Status.DUPLICATE, h.tell("x", "m1", 1L));
+        }
+        open.clear();
+        Host h = new Host();
+        h.table.remember(java.time.Duration.ofMillis(1));
+        for (int i = 0; i < 6; i++) {
+            Thread.sleep(5);
+            h.tell("z", "m" + i, 1L);
+        }
+        // Telling y would also deliver the output that waits. So this looks at the file.
+        assertFalse(h.sqlite.enqueue(new DurableActorStore.Address("tenant", "test", "Counter", "y"),
+                new DurableActorStore.Inbound("m2", AttoDurableKeyedActorsV1.encode(2L))), "its output waits");
+        assertEquals(Status.OK, h.tell("y", "m3", 3L));
+        h.awaitOut("y", "m2/0=3", "m3/0=6");
+        for (int i = 6; i < 12; i++) {
+            Thread.sleep(5);
+            h.tell("z", "m" + i, 1L);
+        }
+        assertEquals(Status.OK, h.tell("y", "m2", 2L), "this ID is new again");
+        for (int i : new int[] {1, 256, 257, 300}) assertEquals(Status.OK, h.tell("x", "m" + i, 1L));
+        h.awaitOut("x", "m1/0=301", "m256/0=302", "m257/0=303", "m300/0=304");
+        h.awaitOut("y", "m2/0=3", "m3/0=6", "m2/0=8");
+    }
+
+    @Test void keysThatWereIdleForLongestAreDropped() throws Exception {
+        Host h = new Host();
+        h.table.keepIdle(2);
+        List<String> keys = new ArrayList<>();
+        for (int i = 0; keys.size() < 6; i++) if (h.table.shardOf("i" + i) == 0) keys.add("i" + i);
+        for (long round = 1; round <= 3; round++)
+            for (String key : keys) {
+                h.tell(key, "m" + round, round);
+                h.awaitOut(key, java.util.stream.LongStream.rangeClosed(1, round)
+                        .mapToObj(n -> "m" + n + "/0=" + (n * (n + 1) / 2)).toArray(String[]::new));
+            }
+        await(() -> keys.stream().filter(key -> active(h, key)).toList().equals(keys.subList(4, 6)));
+        h.tell(keys.get(4), "m4", 1L);
+        h.awaitOut(keys.get(4), "m1/0=1", "m2/0=3", "m3/0=6", "m4/0=7");
+        h.tell(keys.get(0), "m4", 1L);
+        h.awaitOut(keys.get(0), "m1/0=1", "m2/0=3", "m3/0=6", "m4/0=7");
+        await(() -> keys.stream().filter(key -> active(h, key)).toList().equals(List.of(keys.get(0), keys.get(4))));
+    }
+
+    private static boolean active(Host h, String key) {
+        return h.table.keyStatus(key).join().state() == AttoDurableKeyedActorsV1.KeyState.ACTIVE;
+    }
+
+    private static void until(BooleanSupplier done, Host... hosts) throws Exception {
+        for (long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60); !done.getAsBoolean(); Thread.sleep(1)) {
+            assertTrue(System.nanoTime() < deadline, "timed out");
+            for (Host host : hosts) host.table.shareShards().get(60, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test void transferAfterGuestExecutionFencesTheFirstCommitAttempt() throws Exception {
+        var lease = java.time.Duration.ofMinutes(2);
+        Host old = new Host(COUNTER, 1);
+        Host next = new Host(COUNTER, 1).shared("next", lease);
+        var denied = new java.util.concurrent.CompletableFuture<String>();
+        var owner = new java.util.concurrent.atomic.AtomicReference<String>();
+
+        // Use the existing guest, scheduler and stores. Interpose only to move
+        // the shard at the exact boundary between a completed receive and its save.
+        var api = SharedDurableActorStore.class;
+        var boundary = (SharedDurableActorStore) java.lang.reflect.Proxy.newProxyInstance(
+                api.getClassLoader(), new Class<?>[] {api}, (self, method, args) -> {
+                    // The scheduler appends a unique incarnation to the display name.
+                    if (method.getName().equals("activate") && args.length == 2)
+                        owner.set(((SharedDurableActorStore.ShardClaim) args[1]).process());
+                    boolean move = method.getName().equals("commitTurn")
+                            && args[0] instanceof DurableActorStore.Turn turn
+                            && turn.consumedDeliveryId().equals("m2");
+                    try {
+                        if (move) {
+                            next.sqlite.leave("tenant", "test", "Counter", java.util.Objects.requireNonNull(owner.get()));
+                            // Claim the shard without opening the key. The actor epoch still matches.
+                            var claims = next.sqlite.share("tenant", "test", "Counter", "handoff", 1, lease, List.of());
+                            if (claims.claims().size() != 1) throw new IllegalStateException("transfer failed");
+                        }
+                        var result = method.invoke(old.sqlite, args);
+                        if (move) denied.completeExceptionally(new AssertionError("old owner saved m2"));
+                        return result;
+                    } catch (java.lang.reflect.InvocationTargetException invoked) {
+                        var cause = invoked.getCause();
+                        if (move && cause instanceof IllegalStateException
+                                && cause.getMessage().contains("no longer owns")) denied.complete(cause.getMessage());
+                        else if (move) denied.completeExceptionally(cause);
+                        throw cause;
+                    } catch (Throwable failure) {
+                        if (move) denied.completeExceptionally(failure);
+                        throw failure;
+                    }
+                });
+        old.shared("old", lease, boundary);
+        assertEquals(1, old.table.shareShards().get(60, TimeUnit.SECONDS).size());
+        old.tell("k", "m1", 5L);
+        old.awaitOut("k", "m1/0=5");
+        old.tell("k", "m2", 6L);
+        denied.get(60, TimeUnit.SECONDS);
+        var address = new DurableActorStore.Address("tenant", "test", "Counter", "k");
+        assertEquals(List.of("m2"), next.sqlite.unread(address).stream().map(DurableActorStore.Inbound::deliveryId).toList());
+        next.sqlite.leave("tenant", "test", "Counter", "handoff");
+        until(() -> next.out("k").size() >= 1, next);
+        next.tell("k", "m3", 8L);
+        next.awaitOut("k", "m2/0=11", "m3/0=19");
+        assertEquals(List.of("m1/0=5"), old.out("k"));
+        assertTrue(next.sqlite.unread(address).isEmpty());
+    }
+
+    @Test void processesShareTheShards() throws Exception {
+        var lease = java.time.Duration.ofMillis(600);
+        List<String> keys = java.util.stream.IntStream.range(0, 16).mapToObj(i -> "k" + i).toList();
+        Host a = new Host(COUNTER, 9).shared("a", lease), b = new Host(COUNTER, 9).shared("b", lease);
+        assertEquals(9, a.table.shareShards().get(60, TimeUnit.SECONDS).size());
+        assertEquals(List.of(), b.table.shareShards().get(60, TimeUnit.SECONDS));
+        // b accepts messages for shards of a, between those that a accepts.
+        for (String key : keys) {
+            a.tell(key, "m1", 1L);
+            b.tell(key, "m2", 2L);
+            a.tell(key, "m3", 3L);
+        }
+        until(() -> keys.stream().allMatch(key -> a.out(key).size() == 3), a);
+        for (String key : keys) assertEquals(List.of("m1/0=1", "m2/0=3", "m3/0=6"), a.out(key));
+
+        until(() -> a.shards() == 5 && b.shards() == 4 || a.shards() == 4 && b.shards() == 5, a, b);
+        Host other = new Host(COUNTER, 8).shared("c", lease);
+        var refused = assertThrows(java.util.concurrent.ExecutionException.class, () -> other.table.shareShards().get(60, TimeUnit.SECONDS));
+        assertTrue(refused.getCause().getMessage().contains("into 9 shards, not 8"), refused.toString());
+        other.close();
+        open.remove(other);
+
+        // a stands still, and its lease ends. b gets all, and a can save nothing more for the keys that b went on with.
+        for (String key : keys) b.tell(key, "m4", 4L);
+        until(() -> b.shards() == 9 && keys.stream().allMatch(key -> b.out(key).contains("m4/0=10")), b);
+        for (String key : keys) a.tell(key, "m5", 5L);
+        until(() -> keys.stream().allMatch(key -> b.out(key).contains("m5/0=15")), b);
+        for (String key : keys) {
+            assertEquals(List.of("m4/0=10", "m5/0=15"), b.out(key));
+        }
+
+        // It comes back, and ends. b does not wait for its lease.
+        until(() -> a.shards() >= 4 && b.shards() <= 5, a, b);
+        for (String key : keys) a.tell(key, "m6", 6L);
+        a.close();
+        open.remove(a);
+        until(() -> b.shards() == 9 && keys.stream().allMatch(key -> a.out(key).contains("m6/0=21") || b.out(key).contains("m6/0=21")), b);
     }
 
     @Test void anActorThatHoldsAReferenceCannotBeStored() throws Exception {
@@ -467,7 +645,7 @@ final class AttoDurableKeyedActorsGuestTest {
     private static final String LEVEL = """
             define enum Level { Low, High { by: int } }
             define actor Counter as
-              let Level level = Level.Low;
+              state { let Level level = Level.Low; }
 
               receive(ActorMail<int> mail): void {
                 val int add = mail.value;
@@ -485,12 +663,87 @@ final class AttoDurableKeyedActorsGuestTest {
             }
             """;
 
-    @Test void anEnumInTheStateIsSavedButNotYetConverted() throws Exception {
+    /** LEVEL with a case more, in an enum with a name of its own. */
+    private static final String MOOD = LEVEL
+            .replace("define actor", "define enum Mood { Calm, Loud { by: int }, Silent }\ndefine actor")
+            .replace("state { let Level level = Level.Low; }", """
+                    state { let Mood mood = Mood.Calm; }
+                      upgrade from (Level level) as |old, s| -> {
+                        s.mood = match old.level over on Level.Low -> Mood.Calm, on Level.High { by } -> Mood.Loud { by: by + 100 } end;
+                      }
+                      downgrade to (Level level) as |s, old| -> {
+                        old.level = match s.mood over on Mood.Calm -> Level.Low, on Mood.Loud { by } -> Level.High { by: by - 100 }, on Mood.Silent -> Level.Low end;
+                      }
+                    """)
+            .replace("s.level", "s.mood")
+            .replace("on Level.Low -> 0, on Level.High { by } -> by end", "on Mood.Calm -> 0, on Mood.Loud { by } -> by, on Mood.Silent -> 0 end")
+            .replace("val next = Level.High", "val next = Mood.Loud");
+
+    @Test void anEnumInTheStateIsConverted() throws Exception {
+        try (Host h = new Host(LEVEL, 8)) {
+            for (String key : List.of("x", "y")) {
+                h.tell(key, "m1", 5L);
+                h.awaitOut(key, "m1/0=5");
+            }
+        }
+        open.clear();
+        // The same enum beside a new field.
+        String more = LEVEL.replace("= Level.Low;", "= Level.Low; let int extra = 1;");
+        var states = check(more, null);
+        assertTrue(states.ok(), states.toString());
+        assertTrue(states.states().getFirst().descriptor().contains("|0:level:Level#"), states.toString());
+        try (Host h = new Host(more, 8)) {
+            h.tell("x", "m2", 6L);
+            h.awaitOut("x", "m2/0=11");
+        }
+        open.clear();
+        // Another enum, converted by a block, and back by the newer version's block.
+        try (Host h = new Host(MOOD, 8)) {
+            h.tell("y", "m2", 6L);
+            h.awaitOut("y", "m2/0=111");
+        }
+        open.clear();
+        assertFalse(check(LEVEL, null).ok());
+        assertEquals(1, check(LEVEL, MOOD).states().stream().filter(saved -> saved.problem() != null).count()); // x has `extra`
+        try (Host h = new Host(LEVEL, 8, MOOD)) {
+            h.tell("y", "m3", 1L);
+            h.awaitOut("y", "m3/0=12");
+        }
+        open.clear();
+    }
+
+    @Test void anEnumWhoseCasesChangedIsAnotherType() throws Exception {
         try (Host h = new Host(LEVEL, 8)) {
             h.tell("x", "m1", 5L);
             h.awaitOut("x", "m1/0=5");
         }
         open.clear();
+        for (String changed : List.of(
+                LEVEL.replace("{ Low, High { by: int } }", "{ Low, High { by: int }, Top }").replace("-> by end", "-> by, on Level.Top -> 0 end"),
+                LEVEL.replace("{ Low, High { by: int } }", "{ High { by: int }, Low }"))) {
+            String problem = check(changed, null).states().getFirst().problem();
+            assertTrue(problem != null && problem.contains("field level retyped Level#"), problem);
+            try (Host h = new Host(changed, 8)) {
+                h.tell("x", "m2", 1L);
+                assertTrue(h.awaitStopped("x").reason().contains("field level retyped Level#"), h.status("x").toString());
+            }
+            open.clear();
+        }
+        try (Host h = new Host(LEVEL, 8)) {
+            h.resume("x", Resume.RETRY);
+            h.awaitOut("x", "m2/0=6");
+        }
+        open.clear();
+    }
+
+    /** Actors saved before the table kept descriptions, and a damaged description. */
+    @Test void anEnumWithoutItsDescriptionIsNotConverted() throws Exception {
+        try (Host h = new Host(LEVEL, 8)) {
+            h.tell("x", "m1", 5L);
+            h.awaitOut("x", "m1/0=5");
+        }
+        open.clear();
+        sql("DELETE FROM durable_state_schemas");
         var same = check(LEVEL, null);
         assertTrue(same.ok(), same.toString());
         try (Host h = new Host(LEVEL, 8)) {
@@ -498,6 +751,7 @@ final class AttoDurableKeyedActorsGuestTest {
             h.awaitOut("x", "m2/0=11");
         }
         open.clear();
+        sql("DELETE FROM durable_state_schemas");
         String more = LEVEL.replace("= Level.Low;", "= Level.Low; let int extra = 1;");
         var states = check(more, null).states();
         assertEquals(1, states.size());
@@ -513,6 +767,129 @@ final class AttoDurableKeyedActorsGuestTest {
             h.awaitOut("x", "m3/0=12", "m4/0=14");
         }
         open.clear();
+        assertTrue(check(more, null).ok()); // the version that saved it has run again
+        sql("UPDATE durable_state_schemas SET descriptor=replace(descriptor, 'Low', 'low') || 'x'");
+        assertTrue(check(more, null).states().getFirst().problem().contains("description of the saved state is damaged"));
+        assertTrue(check(LEVEL, null).ok(), "it needs no description");
+    }
+
+    /** The stored bytes do not show that the cases moved, so nothing may be read as another case. */
+    @Test void anEnumWithMovedCasesAndNoDescriptionKeepsItsState() throws Exception {
+        try (Host h = new Host(LEVEL, 8)) {
+            h.tell("x", "m1", 5L);
+            h.awaitOut("x", "m1/0=5");
+        }
+        open.clear();
+        sql("DELETE FROM durable_state_schemas");
+        String before = storedState();
+        String moved = LEVEL.replace("{ Low, High { by: int } }", "{ High { by: int }, Low }");
+        assertTrue(check(moved, null).states().getFirst().problem().contains("field level is an enum"));
+        try (Host h = new Host(moved, 8)) {
+            h.tell("x", "m2", 1L);
+            assertTrue(h.awaitStopped("x").reason().contains("field level is an enum"), h.status("x").toString());
+        }
+        open.clear();
+        assertEquals(before, storedState());
+        try (Host h = new Host(LEVEL, 8)) {
+            h.resume("x", Resume.RETRY);
+            h.awaitOut("x", "m2/0=6");
+        }
+        open.clear();
+    }
+
+    private String storedState() throws Exception {
+        try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + folder.resolve("actors.db"));
+                var row = db.createStatement().executeQuery(
+                        "SELECT code_generation || '/' || state_version || '/' || hex(state) FROM durable_actors")) {
+            assertTrue(row.next());
+            return row.getString(1);
+        }
+    }
+
+    /** Chapter 22 of the spec: the declaration says that the runtime stores the actor. */
+    static final String DURABLE = COUNTER.replace("define actor", "define durable actor");
+
+    @Test void aDurableActorIsSaved() throws Exception {
+        run(DURABLE, null, "k", 1, 3, 1, 2);
+        run(DURABLE, null, "k", 3, 6, 3);
+        // The word adds no state, so an actor may gain or lose it between versions.
+        run(COUNTER, null, "k", 4, 10, 4);
+        run(DURABLE.replace("durable actor", "serial durable actor"), null, "k", 5, 15, 5);
+        run(DURABLE.replace("durable actor", "durable serial actor"), null, "k", 6, 21, 6);
+    }
+
+    /** Its messages are stored all the same. .NET stores the same bytes for it. */
+    @Test void aDurableActorMayHaveNoFields() throws Exception {
+        String echo = """
+                define durable actor Counter as
+                  state { }
+
+                  receive(ActorMail<int> mail): void { self.send(mail.value); return; }
+                end
+                pub routine main(): void { return; }
+                """;
+        try (Host h = new Host(echo, 8)) {
+            h.tell("x", "m1", 5L);
+            h.awaitOut("x", "m1/0=5");
+        }
+        open.clear();
+        assertTrue(storedState().endsWith("/1/4154544F4153303100000000"), storedState());
+        try (Host h = new Host(echo, 8)) {
+            h.tell("x", "m1", 5L);
+            h.tell("x", "m2", 6L);
+            h.awaitOut("x", "m2/0=6");
+        }
+        open.clear();
+    }
+
+    @Test void aDurableActorDoesNotRunInMemoryOnly() throws Exception {
+        List<Context> contexts = new ArrayList<>();
+        try {
+            Node durable = link(contexts, "a", DURABLE), plain = link(contexts, "b", COUNTER);
+            for (ActorRuntime.ActorKind kind : List.of(ActorRuntime.ActorKind.SHARED, ActorRuntime.ActorKind.PRIVATE)) {
+                var refused = assertThrows(IllegalArgumentException.class, () -> durable.actors().spawnCodeActor(
+                        kind, IsolatePolicy.developer(), durable.executor(), "Counter"));
+                assertTrue(refused.getMessage().startsWith("E_PERSISTENCE_IO: actor Counter is durable"), refused.getMessage());
+            }
+            var live = plain.actors().spawnCodeActor(
+                    ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), plain.executor(), "Counter");
+            var refused = assertThrows(Exception.class, () -> live.upgrade(ActorUpgrade.source_checkpoint(durable.executor()))
+                    .get(60, TimeUnit.SECONDS));
+            assertTrue(refused.toString().contains("E_PERSISTENCE_IO: the new version of Counter is durable"), refused.toString());
+        } finally {
+            contexts.forEach(Context::close);
+        }
+        String spawns = DURABLE.replace("  return;\n}\n", "  val c = spawn Counter();\n  return;\n}\n");
+        assertNotEquals(DURABLE, spawns);
+        refused(spawns, "E_PERSISTENCE_IO: spawn has no storage for the durable actor 'Counter'");
+    }
+
+    @Test void whatADurableActorMayNotDeclare() {
+        String state = "state { let int count = 0; }";
+        refused(DURABLE.replace("durable actor", "persistent durable actor"), "E_ACTOR_PERSISTENCE_MODIFIER");
+        refused(DURABLE.replace("durable actor", "durable persistent actor"), "E_ACTOR_PERSISTENCE_MODIFIER");
+        refused(DURABLE.replace("durable actor", "durable durable actor"), "E_ACTOR_PERSISTENCE_MODIFIER");
+        refused(DURABLE.replace("durable actor", "persistent actor"), "persistent actors");
+        refused("define durable class Cart as\nend\n", "E_ACTOR_PERSISTENCE_MODIFIER");
+        refused(DURABLE.replace("durable actor", "durable http actor"), "a durable actor cannot have a transport");
+        refused(DURABLE.replace(state, ""), "a durable actor needs a state block");
+        refused(DURABLE.replace(state, state + "\n" + state), "duplicate sealed actor state container");
+        refused(DURABLE.replace(state, "state { let int count = 0; let Option<Counter> other = None; }"), "E_NON_PERSISTABLE_STATE");
+        for (String hook : List.of("load_state", "save_state"))
+            refused(DURABLE.replace(state, state + "\n  susp fnc " + hook + "(int snapshot): int { return snapshot; }"),
+                    "E_DURABLE_HOOK_OVERRIDE");
+    }
+
+    private static void refused(String source, String reason) {
+        var problem = assertThrows(IllegalArgumentException.class, () -> dev.oreslang.types.TypeChecker.check(
+                dev.oreslang.parser.Parser.parse(source)));
+        assertTrue(problem.getMessage().contains(reason), problem.getMessage());
+    }
+
+    private void sql(String statement) throws Exception {
+        try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + folder.resolve("actors.db"))) {
+            assertTrue(db.createStatement().executeUpdate(statement) > 0);
+        }
     }
 
     @Test void newFieldsStartFromTheirLiteralsWithoutABlock() throws Exception {

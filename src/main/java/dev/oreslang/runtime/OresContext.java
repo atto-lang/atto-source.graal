@@ -51,6 +51,8 @@ public final class OresContext implements AutoCloseable {
     private final AsyncRuntime asyncRuntime;
     private final RuntimeGarbageCollector garbageCollector;
     private final AsyncNativeIo nativeIo = new AsyncNativeIo();
+    private final HostFiles hostFiles = new HostFiles(this);
+    public HostFiles hostFiles() { return hostFiles; }
     private final SourceSqlite sourceSqlite = new SourceSqlite(this);
     public SourceSqlite sourceSqlite() { return sourceSqlite; }
     private final SourceStdin sourceStdin = new SourceStdin();
@@ -195,10 +197,10 @@ public final class OresContext implements AutoCloseable {
         this.env = env;
         this.guestArguments = GuestProcessArguments.forNewContext();
         this.input = new BufferedReader(new InputStreamReader(env.in(), StandardCharsets.UTF_8));
-        this.output = new PrintWriter(new OutputStreamWriter(env.out(), StandardCharsets.UTF_8), true);
+        this.output = new PrintWriter(new OutputStreamWriter(IsolateHostStream.of(env.out()), StandardCharsets.UTF_8), true);
         this.asyncStdio = AsyncStdioLogs.standardOutput(this.output, env::createSystemThread);
         this.asyncStderr = new AsyncStdioLogs(new PrintWriter(
-                new OutputStreamWriter(env.err(), StandardCharsets.UTF_8), true), env::createSystemThread);
+                new OutputStreamWriter(IsolateHostStream.of(env.err()), StandardCharsets.UTF_8), true), env::createSystemThread);
         this.bufferedOutputs = new BufferedStdioOutputs(asyncStdio, asyncStderr, null);
         this.isolatePolicy = IsolatePolicy.fromApplicationArguments(env.getApplicationArguments());
         if (isolatePolicy.adversarial()
@@ -765,10 +767,24 @@ public final class OresContext implements AutoCloseable {
      * the context. General Context.close remains cancelling. */
     public boolean drainLinkedExit(Node location) {
         com.oracle.truffle.api.TruffleSafepoint.setBlockedThreadInterruptible(
-                location, ignored -> actors.drainLinkedExit(), this);
+                location, ignored -> {
+                    // Actors keep working after main returns: one may still wait, and then
+                    // send to another. Mailboxes close when no work is left.
+                    actors.awaitProgramQuiet(null);
+                    actors.drainLinkedExit();
+                }, this);
         com.oracle.truffle.api.TruffleSafepoint.setBlockedThreadInterruptible(
                 location, AsyncRuntime::awaitCancelledTurns, asyncRuntime);
         return actors.workerFailed();
+    }
+
+    /** One line on stderr. Output that is closed or full drops it: a report must not fail an actor. */
+    public void reportActorFailure(String line) {
+        try {
+            asyncStderr.logAsync(line + "\n");
+        } catch (RuntimeException unavailable) {
+            // Nothing is left that could take the report.
+        }
     }
 
     private void executeRootTurn(Runnable turn) {
@@ -990,7 +1006,7 @@ public final class OresContext implements AutoCloseable {
         // exporter, no guest hot-path I/O, and never enabled by default.
         if (autoTraceReceipt) {
             java.io.PrintWriter diagnostics = new java.io.PrintWriter(
-                    new OutputStreamWriter(env.err(), StandardCharsets.UTF_8), true);
+                    new OutputStreamWriter(IsolateHostStream.of(env.err()), StandardCharsets.UTF_8), true);
             autoTrace.dumpNumericReceipt(diagnostics);
         }
         QUARANTINED_CONTEXTS.remove(this);

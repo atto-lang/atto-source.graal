@@ -371,7 +371,8 @@ public final class TreeShaker {
                         substitute(binary.right(), substitutions, shadowed));
             }
             if (expression instanceof Ast.TrapExpr trapped) {
-                return new Ast.TrapExpr(substitute(trapped.expression(), substitutions, shadowed));
+                return new Ast.TrapExpr(substitute(trapped.expression(), substitutions, shadowed),
+                        trapped.option());
             }
             if (expression instanceof Ast.UnaryExpr unary) {
                 return new Ast.UnaryExpr(
@@ -986,7 +987,7 @@ public final class TreeShaker {
             }
             if (expression instanceof Ast.TrapExpr trapped) {
                 // A trap is an effect boundary, never a constant-folding shortcut.
-                return new Ast.TrapExpr(rewriteExpression(trapped.expression(), module, locals));
+                return new Ast.TrapExpr(rewriteExpression(trapped.expression(), module, locals), trapped.option());
             }
             if (expression instanceof Ast.UnaryExpr unary) {
                 Ast.UnaryExpr rewritten = new Ast.UnaryExpr(
@@ -1696,7 +1697,7 @@ public final class TreeShaker {
                     if (raw.equalsIgnoreCase("false")) return Boolean.FALSE;
                     throw new IllegalArgumentException("expected true or false");
                 }
-                if ("int".equals(type) || "uint".equals(type) || original instanceof Long) {
+                if ("int".equals(type) || "u64".equals(type) || original instanceof Long) {
                     return Long.parseLong(raw.replace("_", ""));
                 }
                 if ("float".equals(type) || "decimal".equals(type) || original instanceof Double) {

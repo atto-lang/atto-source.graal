@@ -11,6 +11,31 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @Timeout(30)
 final class LogicalStackQuotaTest {
+    @Test
+    void heapCallsIncludeSuspendedInlineParentsAndRejectPartialAdmission() {
+        var turn = LogicalStackQuota.enterHeapTurn(2, 4);
+        try {
+            LogicalStackQuota.changeInlineDepth(0, 1, () -> {});
+            assertEquals(4, LogicalStackQuota.chargeHeapCall());
+            assertThrows(IllegalStateException.class, () ->
+                    LogicalStackQuota.changeInlineDepth(1, 2, () -> { throw new IllegalStateException(); }));
+            assertEquals(4, LogicalStackQuota.chargeHeapCall());
+        } finally {
+            LogicalStackQuota.exitHeapTurn(turn);
+        }
+        turn = LogicalStackQuota.enterHeapTurn(2, 4, 1);
+        try {
+            LogicalStackQuota.changeInlineDepth(1, 2, () -> {});
+            assertThrows(LogicalStackOverflowException.class, LogicalStackQuota::chargeHeapCall);
+            assertThrows(LogicalStackOverflowException.class, () ->
+                    LogicalStackQuota.changeInlineDepth(2, 3, () -> fail("over-quota commit")));
+            LogicalStackQuota.changeInlineDepth(2, 1, () -> {});
+            assertEquals(4, LogicalStackQuota.chargeHeapCall());
+        } finally {
+            LogicalStackQuota.exitHeapTurn(turn);
+        }
+    }
+
     /** Run on a fresh Oreslang-style carrier with a known stack, isolated from other tests. */
     private static void onCarrier(Runnable body) throws Exception {
         AtomicReference<Throwable> failure = new AtomicReference<>();

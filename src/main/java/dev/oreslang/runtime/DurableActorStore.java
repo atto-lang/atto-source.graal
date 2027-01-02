@@ -195,6 +195,27 @@ public interface DurableActorStore {
         throw new UnsupportedOperationException("durable actor summaries are not supported");
     }
 
+    /** A pass over old messages: it goes on after one message number, up to the last one. */
+    record ReceiptPass(long after, long last) { }
+
+    /**
+     * Note the time, in Unix milliseconds, and begin a pass over the messages accepted until
+     * {@code acceptedUntil}. Their age is only known between two notes. Null if this store
+     * keeps receipts for ever.
+     */
+    default ReceiptPass beginReceiptPass(long now, long acceptedUntil) {
+        return null;
+    }
+
+    /**
+     * Look at the next {@code limit} messages. Remove the receipts of those that have run and whose
+     * outputs were acknowledged, with these outputs. Outputs are found by the intent IDs
+     * {@code {delivery ID}/...}. Returns the rest of the pass, or null at its end.
+     */
+    default ReceiptPass forgetReceipts(String tenantId, String workflowId, String runId, ReceiptPass pass, int limit) {
+        return null;
+    }
+
     /**
      * Replace the state by the same state in another code generation, without
      * consuming a message. Like commitTurn, it requires the epoch, and that the
@@ -203,6 +224,19 @@ public interface DurableActorStore {
      */
     default void convert(Address address, long epoch, Snapshot next, String convertedFrom) {
         throw new UnsupportedOperationException("durable state conversion is not supported");
+    }
+
+    /**
+     * Keep what a code generation's state looks like, for a later version that
+     * converts it. No change if it is already there.
+     */
+    default void describeState(String codeGeneration, String descriptor) {
+        throw new UnsupportedOperationException("durable state descriptions are not supported");
+    }
+
+    /** What {@link #describeState} kept, or null. */
+    default String stateDescription(String codeGeneration) {
+        throw new UnsupportedOperationException("durable state descriptions are not supported");
     }
 
     /** Provision an actor with its initial state. False, and no change, if it already exists. */

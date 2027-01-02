@@ -182,9 +182,10 @@ endpoint.add("counters", "Counter", new AttoPoolDeployTargetV1(http, pool, store
 while (running) endpoint.poll(100);
 ```
 
-For a group of ordinary actors, `AttoCohortDeployTargetV1` offers an
-`AttoActorCohortV1` in the same way. There the share is a share of the actors,
-chosen by their keys. The rest of this section is about worker pools.
+A host program in Java can offer a group of ordinary actors in the same way, with
+`AttoCohortDeployTargetV1` over an `AttoActorCohortV1`. A compiled program does it by
+itself, see [Programs with ordinary actors](#programs-with-ordinary-actors). The rest
+of this section is about worker pools.
 
 - **Share:** each listener gives the new version that share of its workers, at
   least one if it is above 0. Requests go to the workers in turn.
@@ -199,6 +200,49 @@ chosen by their keys. The rest of this section is about worker pools.
   all traffic or none, and cannot be a canary.
 - **Afterwards:** the target owns the pool's code, and `Handler.upgrade` is
   refused.
+
+#### Programs with ordinary actors
+
+`ActorProgramAotCli ENTRY.atto OUTPUT_DIRECTORY` compiles a program whose `main` starts
+actors with `spawn`, and prints the name of its class. `ActorImageCli` makes images of
+such actors too.
+
+```sh
+java ... dev.oreslang.generated.ActorProgram_HEX --actor-control-service=shop
+
+atto-deploy inspect --service shop          # arguments  customer:String,number:int
+atto-deploy stage   --service shop --cohort Cart --image cart.image --sha256 HEX --key-argument customer
+atto-deploy canary  --service shop --cohort Cart --steps 1,10,100 --samples 500 --step-timeout 60
+```
+
+- **Cohorts:** each type of actor in the program is one. It covers all its actors, now
+  and later.
+- **Share:** a share of the actors. With `--key-argument` it is a share of the values of
+  that start argument, so all carts of a customer run the same version, in every process.
+  The next version is tried with other ones.
+- **State and messages:** an actor keeps its state, its references and its queued
+  messages. It switches once the messages it has begun are finished.
+- **Old work that takes too long:** after `--actor-drain-ms=30000` the actor stays on its
+  version and is tried again. With `--actor-drain-policy=cancel`, or
+  `stage --drain-policy cancel` for one deploy, the old work is cancelled instead.
+  `inspect` counts it.
+- **Canary:** a good sample is a message that was finished on the new version. A failure
+  is a message that failed on it, or an actor whose state could not be moved.
+- **Limit:** an actor ends if it fails a fourth time within ten seconds, also on a new
+  version. A canary normally takes the version back before that, but on a very busy machine
+  it may be too late. Keeping such an actor on its old version (atto-spec chapter 27, rule
+  24) is not built yet.
+- **Refused by `stage`:** an actor with other start values, a state that cannot be carried
+  over, and a version that uses an actor which the program does not have or has with other
+  messages or start values.
+
+The thread that started the program serves the socket. `--actor-control-store` and
+`--actor-control-trust` work as described below.
+
+These programs may use `int`, `bool`, `String` and references to actors as start values,
+and the first three as messages. Everything the compiler does not know is refused before
+it writes a file. After `main` has returned, the program runs until its actors have
+nothing left to do.
 
 #### After a restart
 
@@ -236,6 +280,36 @@ endpoint.keepPromoted(Path.of("/var/lib/shop/deploy"), BUILD_COMMIT, 10_000, log
   survives anyway, see [DURABLE_KEYED_ACTORS_V1](runtime/DURABLE_KEYED_ACTORS_V1.md).
 
 The path has not been run in a Native Image.
+
+#### Signed versions
+
+With a file of trusted keys, the program takes only versions that are signed with one
+of them:
+
+```sh
+atto-deploy keygen --out deploy.pem --name release-2027   # prints the line for deploy.keys
+java ... Main --allow-net-listen=127.0.0.1:8080 --actor-control-service=shop --actor-control-trust=/etc/shop/deploy.keys
+
+atto-deploy stage --service shop --cohort Counter --image counter.image --sha256 HEX --sign-with deploy.pem
+```
+
+A host program in Java calls `endpoint.trust(Path.of("/etc/shop/deploy.keys"))` before
+`keepPromoted` and its first `add`.
+
+- A signature is for one version and one cohort. `stage` refuses anything else before
+  any code of the version is loaded.
+- The store keeps the signature, and the next process checks it again. If no trusted
+  key made it, the program uses the version it was built with.
+- Only `stage` needs a key. Whoever can connect can still move traffic, promote, abort
+  and roll back versions that were staged.
+- The program does not start if the file has no key, more than 16, or a line that is
+  not a key, or if its group or others can write it. Keep it, and the way the program
+  is started, out of reach of those who only deploy.
+- Without trusted keys only the SHA-256 is checked, and a request with a signature is
+  refused.
+
+The format is that of every Atto runtime: atto-common-source
+`contracts/v1/hot-deploy/README.md`.
 
 ## Director inventory
 

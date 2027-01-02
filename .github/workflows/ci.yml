@@ -16,12 +16,12 @@ concurrency:
 
 jobs:
   shared-source:
-    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@08944878aae73494c9464f62ad14d3efd80bd914
+    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@8e4dd53bf2a183f82c4a6a5984536e5ad44b0503
     with:
-      tool_revision: '08944878aae73494c9464f62ad14d3efd80bd914'
+      tool_revision: '8e4dd53bf2a183f82c4a6a5984536e5ad44b0503'
       require_lock: true
       compare_base: true
-      profile_backend: 'java'
+      profile_backend: 'graal'
   test:
     runs-on: ubuntu-latest
     steps:
@@ -67,7 +67,7 @@ jobs:
               -cp "$classpath" dev.oreslang.launcher.OresMain "$1"
           }
           for guest in tests/atto_libraries/{core_cmp,core_mem_align_edges,java_core_cmp_extensions}.atto \
-                       tests/fixtures/alloc_foundations_smoke.atto; do
+                       tests/fixtures/alloc_foundations_smoke.atto tests/fixtures/byte_region_regrowth.atto; do
             status=0
             run_guest "$guest" || status=$?
             test "$status" -eq 42
@@ -96,7 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           for suite in parameter-order-v1 field-receivers-v1; do
-            node "$RUNNER_TEMP/conformance/bin/std-async-composition-v1.mjs" --backend java --suite "$suite" -- \
+            node "$RUNNER_TEMP/conformance/bin/std-async-composition-v1.mjs" --backend graal --suite "$suite" -- \
               java --enable-native-access=ALL-UNNAMED -Dpolyglot.engine.WarnInterpreterOnly=false \
               -cp "$PWD/target/classes:$(cat target/shared-stdlib-classpath)" dev.oreslang.launcher.OresMain
           done
@@ -221,6 +221,13 @@ jobs:
         run: bash scripts/run-replay-video-aot-smoke.sh
       - name: Load packaged native stdlib under AOT
         run: ./target/ores-aot --mode=aot --platform=linux examples/native-core-library.ores
+      - name: Run the file programs with the AOT image
+        run: mvn -B -ntp -Dtest=SharedFileProgramsTest -Datto.files.image=target/ores-aot test
+      - name: Read standard input with the AOT image
+        run: |
+          code=0
+          { sleep 1; echo; sleep 1; printf 'café'; } | ./target/ores-aot --mode=aot --platform=linux src/test/resources/oreslang/stdin-pipe.atto || code=$?
+          test "$code" = 42
       - name: Run AOT proper tail-call stress
         run: |
           ./target/ores-aot --mode=aot --platform=linux examples/proper-tail-call.ores | tee /tmp/ores-aot-tail.out
@@ -397,6 +404,11 @@ jobs:
         run: |
           timeout 180s mvn -B -ntp -Dpolyglot.engine.IsolateLibrary="${{ steps.isolate.outputs.path }}" -DskipTests exec:java -Dexec.args="--strict-isolate --mode=hybrid --platform=linux examples/strict-root-await.ores" | tee /tmp/ores-strict-root-await.out
           grep -x "42" /tmp/ores-strict-root-await.out
+      - name: End the threads of a strict isolate after a timer
+        run: |
+          set -euo pipefail
+          timeout 180s mvn -B -ntp -Dpolyglot.engine.IsolateLibrary="${{ steps.isolate.outputs.path }}" -DskipTests exec:java -Dexec.args="--strict-isolate --mode=hybrid --platform=linux examples/strict-timer.atto" | tee /tmp/ores-strict-timer.out
+          grep -x "5" /tmp/ores-strict-timer.out
       - name: Reject JVM JIT mode inside the native polyglot isolate
         shell: bash
         run: |

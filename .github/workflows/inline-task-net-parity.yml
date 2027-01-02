@@ -1,14 +1,17 @@
 name: Inline task guests shared with .NET
+# Runs nightly, and on a change to its own files. fast-ci tests every source change.
 on:
   pull_request:
     paths:
-      - 'src/main/**'
-      - 'src/test/java/dev/oreslang/InlineTaskTerminalReturnTest.java'
-      - 'pom.xml'
-      - 'tests/fixtures/inline-task-net-parity/**'
-      - 'tools/run-inline-task-net-parity.py'
-      - '.github/workflows/inline-task-net-parity.yml'
+      - src/test/java/dev/oreslang/InlineTaskTerminalReturnTest.java
+      - pom.xml
+      - tests/fixtures/inline-task-net-parity/**
+      - tools/guest-host-checks/**
+      - .github/workflows/inline-task-net-parity.yml
+  schedule:
+    - cron: 45 7 * * *
   workflow_dispatch:
+
 permissions:
   contents: read
 jobs:
@@ -66,7 +69,8 @@ jobs:
           MODE: ${{ matrix.mode }}
         run: |
           set -euo pipefail
-          python3 tools/run-inline-task-net-parity.py "$MODE" | tee target/inline-task-net-parity.log
+          cargo test -q --manifest-path tools/guest-host-checks/Cargo.toml
+          cargo run -q --manifest-path tools/guest-host-checks/Cargo.toml --bin inline-task-net-parity -- "$MODE" | tee target/inline-task-net-parity.log
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -212,6 +216,7 @@ jobs:
               "nestedEarlyReturnsUnwindBothDefersOnce",
               "cancellationUnwindsInlineAndScheduledTaskDefersBeforeDone",
               "inlineTaskNumericProvenanceIsCheckedAtEveryTypedBoundary",
+              "guestsSharedWithDotnetReturnTheSameResult",
           }
           cases = result.findall("testcase")
           assert result.tag == "testsuite", result.tag
