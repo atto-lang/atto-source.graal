@@ -248,6 +248,7 @@ final class SourceActorUpgradeTrialGuestTest {
         assertEquals(6, answer(1L));
     }
 
+    @org.junit.jupiter.api.parallel.ResourceLock(org.junit.jupiter.api.parallel.Resources.SYSTEM_PROPERTIES)
     @Test void mailOfAnUnfinishedStepThatTheWaitingVersionCannotReadIsCounted() throws Exception {
         var sent = new CountDownLatch(1);
         var commit = new CountDownLatch(1);
@@ -264,7 +265,7 @@ final class SourceActorUpgradeTrialGuestTest {
             assertTrue(sent.await(10, TimeUnit.SECONDS));
         };
         try {
-            var result = v3Waits(V2_MORE, true).get(10, TimeUnit.SECONDS);
+            var result = onTwoCarriers(() -> v3Waits(V2_MORE, true)).get(10, TimeUnit.SECONDS);
             assertEquals(new ActorUpgrade.Result(ActorUpgrade.Outcome.COMMITTED, 3, 0, false, ""), result);
             assertEquals(1008, answer("a"));
             assertFalse(told.contains("v2 lost mail 1"), "its sender may still fail");
@@ -357,22 +358,33 @@ final class SourceActorUpgradeTrialGuestTest {
         else System.setProperty(name, previous);
     }
 
-    @org.junit.jupiter.api.parallel.ResourceLock(org.junit.jupiter.api.parallel.Resources.SYSTEM_PROPERTIES)
-    @Test void mailOfAnUnfinishedStepThatTheEarlierCodeCannotReadIsCounted() throws Exception {
-        // A host latch holds the sender inside a turn while the receiver must run four turns.
-        // Neither actor may have to wait for that same carrier. Configure only this test runtime.
+    /**
+     * A host latch holds the sender inside a turn while the receiver must run several turns.
+     * Neither actor may have to wait for that same carrier. Configures only this test runtime.
+     */
+    private <T> T onTwoCarriers(java.util.concurrent.Callable<T> started) throws Exception {
         String affinity = System.getProperty("ores.actor.affinity");
         String workers = System.getProperty("ores.runtime.actor.shared.parallelism");
+        T result;
         try {
             System.setProperty("ores.actor.affinity", "none");
             System.setProperty("ores.runtime.actor.shared.parallelism", "2");
-            start(V1, V2.replace("ActorMail<int>", "ActorMail<String>").replace("mail.value == 3", "mail.value == \"3\"")
-                    .replace("s.count + mail.value", "s.count + 1"));
+            result = started.call();
         } finally {
             restoreProperty("ores.runtime.actor.shared.parallelism", workers);
             restoreProperty("ores.actor.affinity", affinity);
         }
         assertEquals(2, actors.dispatcherConfig().sharedParallelism());
+        return result;
+    }
+
+    @org.junit.jupiter.api.parallel.ResourceLock(org.junit.jupiter.api.parallel.Resources.SYSTEM_PROPERTIES)
+    @Test void mailOfAnUnfinishedStepThatTheEarlierCodeCannotReadIsCounted() throws Exception {
+        onTwoCarriers(() -> {
+            start(V1, V2.replace("ActorMail<int>", "ActorMail<String>").replace("mail.value == 3", "mail.value == \"3\"")
+                    .replace("s.count + mail.value", "s.count + 1"));
+            return null;
+        });
         assertEquals(5, answer(5L));
         toV2();
         var sent = new java.util.concurrent.CountDownLatch(1);
