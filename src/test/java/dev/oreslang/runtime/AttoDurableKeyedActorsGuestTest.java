@@ -1378,6 +1378,9 @@ class AttoDurableKeyedActorsGuestTest {
             List<String> keys = aKeyPerShard(h);
             for (String key : keys) h.tell(key, "m1", 4L);
             await(() -> h.outputs.size() == 8);
+            h.store.failBeforeCommit = true;
+            h.tell(keys.get(1), "m2", 2L);
+            h.awaitStopped(keys.get(1));
             var canary = new AttoDurableCanaryV1(h.table, List.of("b"), policy(1, null), 100);
             assertThrows(IllegalArgumentException.class, () -> new AttoDurableCanaryV1(h.table, List.of("a"), policy(1, null), 100));
             long[] shards = {1, 4, 8};
@@ -1390,11 +1393,13 @@ class AttoDurableKeyedActorsGuestTest {
                 await(() -> h.table.stats("b").saved() == canary.savedInTotal() && canary.savedInTotal() == waiting.step() + 1);
                 canary.tick(now);
             }
+            assertEquals(List.of("m1/0=4017"), h.out(keys.get(1)), "what stopped on the old version waits for the end");
             assertEquals(AttoDurableCanaryV1.Phase.PROMOTED, canary.tick(104).phase());
+            h.awaitOut(keys.get(1), "m1/0=4017", "m2/0=6024");
             assertEquals(AttoDurableCanaryV1.Phase.PROMOTED, canary.cancel().phase());
             assertEquals(8, shardsOn(h, "b"));
             h.awaitOut(keys.get(7), "m1/0=4017", "s2/0=6024");
-            assertEquals(new AttoDurableKeyedActorsV1.NodeStats(3, 0, 3), h.table.stats("b"));
+            assertEquals(new AttoDurableKeyedActorsV1.NodeStats(4, 0, 4), h.table.stats("b"));
         }
         open.clear();
     }
