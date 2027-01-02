@@ -339,7 +339,9 @@ been tested with it.
   fields in a payload does not matter.
 - Output from `on_start` is refused.
 - Mail an actor sends straight to another actor is neither held back nor saved.
-- A key's actor stays in memory once started.
+- Each shard keeps the actors of up to 256 idle keys in memory; `keepIdle` sets another
+  number. Of more, it drops the one that was idle for longest. Its next message loads it
+  again, which costs a write.
 
 ## Evidence
 
