@@ -5194,7 +5194,9 @@ public final class OwnershipChecker {
                     return new ValueInfo(plan.result(), kindOfType(plan.result()), null);
                 }
                 String result = dev.oreslang.runtime.SealedScalarState.resultType(currentInstanceMethodOwner, runtime, name -> {
-                    ValueInfo value = checkExpr(new Ast.NameExpr(name), scope, false);
+                    String mail = dev.oreslang.runtime.SealedScalarState.mailName(name);
+                    ValueInfo value = checkExpr(mail == null ? new Ast.NameExpr(name)
+                            : new Ast.MemberExpr(new Ast.NameExpr(mail), "value"), scope, false);
                     if (value.kind != ValueKind.COPY || value.type == null || value.type.isBorrow()) return null;
                     return value.type.name();
                 });
