@@ -5805,7 +5805,12 @@ public final class TypeChecker {
                     element, loop.mutableReferent(),
                     "for-of binding '" + loop.bindingName() + "'");
             loopEnv.define(loop.bindingName(), element, loop.bindingKind());
-            boolean provedIntElement = freshInt && iterable instanceof ListType list && list.element() == Primitive.INT
+            // `val Array<int> chunk = ...` states the element width in the source.
+            Ast.TypeRef declaredArray = closedAotNominals && !loop.asyncIteration() && !loop.mutableReferent()
+                    && loop.bindingKind() == Ast.BindingKind.CONST ? strictSourceRef(loop.iterable(), env) : null;
+            boolean declaredInt = declaredArray != null && declaredArray.name().equals("Array")
+                    && declaredArray.arguments().equals(List.of(Ast.TypeRef.simple("int")));
+            boolean provedIntElement = (freshInt || declaredInt) && iterable instanceof ListType list && list.element() == Primitive.INT
                     && element == Primitive.INT;
             if (provedIntElement) loopEnv.defineStrictSourceType(loop.bindingName(), Ast.TypeRef.simple("int"));
             checkLoopBlock(loop.body(), loopEnv, generics, expectedReturn, self);
@@ -6075,6 +6080,7 @@ public final class TypeChecker {
                     || name.name().equals("network")
                     || name.name().equals("net")
                     || name.name().equals("http")
+                    || name.name().equals(Parser.ORIGIN_CLIENT)
                     || name.name().equals("env")) {
                 return new Named(name.name(), List.of());
             }
@@ -9249,6 +9255,7 @@ public final class TypeChecker {
                 }
                 Type actualArgument = expandedCallArgumentType(
                         argument, fn.parameters().get(i), env, generics, self);
+                if (isOriginClientCall(call) && headerPairs(actualArgument)) actualArgument = fn.parameters().get(i);
                 requireReadonlyCapabilityPreserved(
                         actualArgument,
                         fn.parameters().get(i),
@@ -13753,11 +13760,25 @@ public final class TypeChecker {
             case "http" -> switch (name) {
                 case "handler" -> new Function(List.of(Primitive.STRING), new Named("HttpHandler", List.of()));
                 case "listen" -> new Function(List.of(Primitive.STRING, Primitive.INT, Primitive.INT, Primitive.INT, Primitive.INT), server);
+                case "listen_proxy" -> new Function(List.of(Primitive.STRING, Primitive.INT, Primitive.INT, Primitive.INT, Primitive.INT), server);
                 case "claim" -> new Function(List.of(Primitive.STRING), exchange);
                 case "response" -> new Function(List.of(Primitive.INT, Primitive.STRING, Primitive.STRING), new Named("HttpResponse", List.of()));
                 case "response_empty" -> new Function(List.of(Primitive.INT), new Named("HttpResponse", List.of()));
                 default -> null;
             };
+            case Parser.ORIGIN_CLIENT -> {
+                Type headers = new ListType(new Tuple(List.of(Primitive.STRING, Primitive.STRING), TupleKind.TUPLE));
+                Type response = new Named("Future", List.of(new Named("HttpClientResponse", List.of())));
+                yield switch (name) {
+                    case "configure_pool" -> new Function(List.of(Primitive.STRING, Primitive.INT, Primitive.INT,
+                            Primitive.INT, Primitive.INT, Primitive.INT),
+                            new Named("Result", List.of(Primitive.VOID, new Named("Error", List.of()))));
+                    case "request" -> new Function(List.of(Primitive.STRING, Primitive.STRING, headers), response);
+                    case "forward" -> new Function(List.of(new Borrow(exchange, false), Primitive.STRING,
+                            Primitive.STRING, headers, Primitive.INT), response);
+                    default -> null;
+                };
+            }
             case "HttpHandler" -> switch (name) {
                 case "isolated" -> Primitive.BOOL;
                 case "created", "reused" -> Primitive.INT;
@@ -13840,6 +13861,11 @@ public final class TypeChecker {
                 case "respond" -> new Function(List.of(Primitive.INT, Primitive.STRING, Primitive.STRING), voidFuture);
                 case "respond_response" -> new Function(List.of(new Named("HttpResponse", List.of())), voidFuture);
                 case "start" -> new Function(List.of(Primitive.INT, Primitive.STRING), voidFuture);
+                case "relay" -> new Function(List.of(Primitive.INT, Primitive.STRING,
+                        new Named("HttpClientBody", List.of()), Primitive.INT), voidFuture);
+                case "relay_response" -> new Function(
+                        List.of(new Named("HttpClientResponse", List.of()), Primitive.INT), voidFuture);
+                case "tunnel" -> new Function(List.of(Primitive.STRING, Primitive.INT), voidFuture);
                 case "write" -> new Function(List.of(Primitive.STRING), voidFuture);
                 case "finish" -> new Function(List.of(), voidFuture);
                 case "abort" -> new Function(List.of(), Primitive.VOID);
@@ -17578,6 +17604,18 @@ public final class TypeChecker {
     }
 
     /** One proven sized operand is enough: both sides have the same type. */
+    /** The plain synchronous function that `module.name(...)` calls, or null. */
+    private Ast.FunctionDecl importedModuleTarget(Ast.CallExpr call, Env env) {
+        if (call.origin() != Ast.CallOrigin.DIRECT || call.typeArgumentsPresent()
+                || !(call.callee() instanceof Ast.MemberExpr member)
+                || !(member.receiver() instanceof Ast.NameExpr module)
+                || env.lookup(module.name()) != null || !modules.containsKey(module.name())) return null;
+        Ast.FunctionDecl target = findQualifiedFunction(
+                module.name() + "." + member.member(), call.arguments().size());
+        return target == null || !target.genericParameters().isEmpty() || target.async()
+                || target.generator() || target.trapped() ? null : target;
+    }
+
     private String strictNumericSource(Ast.Expr expr, Env env) {
         while (extensionCalls.containsKey(expr)) expr = extensionCalls.get(expr);
         if (closedAotNominals && expr instanceof Ast.RuntimeCallExpr transfer
@@ -17606,6 +17644,11 @@ public final class TypeChecker {
         }
         Ast.TypeRef declared = strictSourceRef(expr, env);
         if (declared != null) return strictNumericName(declared);
+        if (closedAotNominals && expr instanceof Ast.CallExpr call) {
+            // `policy.status(target)`: the imported function declares its result width.
+            Ast.FunctionDecl target = importedModuleTarget(call, env);
+            if (target != null && target.returnType() != null) return strictNumericName(target.returnType());
+        }
         if (expr instanceof Ast.UnaryExpr unary
                 && Set.of("+", "-", "~").contains(unary.operator())) {
             return strictNumericSource(unary.operand(), env);
@@ -21445,6 +21488,24 @@ public final class TypeChecker {
         if (!seen.add(iface)) return true;
         return iface.members().stream().allMatch(Ast.InterfaceFunctionDecl.class::isInstance)
                 && iface.parents().stream().allMatch(parent -> hasOnlyMethods(findInterface(parent.name()), seen));
+    }
+
+    private static boolean isOriginClientCall(Ast.CallExpr call) {
+        return call.callee() instanceof Ast.MemberExpr member && member.receiver() instanceof Ast.NameExpr owner
+                && owner.name().equals(Parser.ORIGIN_CLIENT);
+    }
+
+    /**
+     * An array of string pairs, whatever literal types its elements were inferred
+     * with. The origin client only reads its headers, and reads them before it
+     * returns, so it needs no invariant element type.
+     */
+    private static boolean headerPairs(Type type) {
+        if (!(type instanceof ListType list)) return false;
+        List<Type> options = list.element() instanceof Union union ? List.copyOf(union.options()) : List.of(list.element());
+        return options.stream().allMatch(option -> option instanceof Tuple pair && pair.kind() == TupleKind.TUPLE
+                && pair.elements().size() == 2
+                && pair.elements().stream().allMatch(text -> text == Primitive.STRING || text instanceof StringLiteral));
     }
 
     private boolean assignable(Type actual, Type expected) {
