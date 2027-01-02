@@ -184,6 +184,7 @@ public final class Parser {
     private final AttoCallableVersion attoCallableVersion;
     /** Canonical AttoLang source rules, never guessed from a legacy filename. */
     private final boolean canonicalAttoSource;
+    private final boolean attoBlankFields;
     /** Whether the statements being read end at a "fi" of an enclosing "then" or "do". */
     private boolean insideKeywordArm;
     private boolean strictStaticTemplateKeys;
@@ -637,6 +638,12 @@ public final class Parser {
 
     private Parser(List<Token> tokens, AttoCallableVersion version, boolean canonicalAttoSource,
                    boolean singletonCheckOnly) {
+        this(tokens, version, canonicalAttoSource, singletonCheckOnly, canonicalAttoSource);
+    }
+
+    private Parser(List<Token> tokens, AttoCallableVersion version, boolean canonicalAttoSource,
+                   boolean singletonCheckOnly, boolean attoBlankFields) {
+        this.attoBlankFields = attoBlankFields;
         this.singletonCheckOnly = singletonCheckOnly;
         this.attoCallableVersion = version;
         this.canonicalAttoSource = canonicalAttoSource;
@@ -738,8 +745,15 @@ public final class Parser {
     }
 
     public static Ast.Program parse(String source) {
-        return new Parser(ContextualIntLowering.lower(
-                ClosedStructLowering.lower(ReactiveSignalLowering.scan(source)))).parseProgram();
+        return parseSourceUnit(source, "");
+    }
+
+    /** Keep the ordinary grammar while preserving blank-field semantics
+     * for a named .atto unit. Legacy and unversioned inputs are unchanged. */
+    public static Ast.Program parseSourceUnit(String source, String unitId) {
+        var scanned = ContextualIntLowering.lower(
+                ClosedStructLowering.lower(ReactiveSignalLowering.scan(source)));
+        return new Parser(scanned, null, false, false, unitId.endsWith(".atto")).parseProgram();
     }
 
     /** Explicit draft v1/v2 source grammar. This is a real parser entrypoint,
@@ -984,7 +998,7 @@ public final class Parser {
                     UnarySessionPreflight.declarations(tokens);
             if (ProtocolSessions.admits(protocol)) {
                 Parser clients = new Parser(ProtocolSessions.expand(protocol, tokens),
-                        attoCallableVersion, canonicalAttoSource, false);
+                        attoCallableVersion, canonicalAttoSource, false, attoBlankFields);
                 Ast.Program parsed = clients.parseProgram();
                 warnings.addAll(clients.warnings);
                 return ProtocolSessions.lower(protocol, parsed);
@@ -995,7 +1009,7 @@ public final class Parser {
             // Use the REAL Parser and source-local nominal class/interface AST;
             // never manufacture reply modes from user-supplied string maps.
             Ast.Program nominalAst = new Parser(withoutProtocol,
-                    attoCallableVersion, canonicalAttoSource, false).parseProgram();
+                    attoCallableVersion, canonicalAttoSource, false, attoBlankFields).parseProgram();
             ActorProtocolNominalResolverV1.resolve(protocol, nominalAst);
             // The declaration proof is not a runtime-owned affine handle,
             // a stream continuation, or a validated guest backend.
@@ -3282,6 +3296,7 @@ public final class Parser {
         List<Ast.MethodDecl> methods = new ArrayList<>();
         Ast.ConstructorDecl constructor = null;
         java.util.Set<String> deferredFinals = new java.util.LinkedHashSet<>();
+        boolean bareBlank = false;
 
         while (!check(classTerminator) && !check(EOF)) {
             List<Ast.Annotation> annotations = parseAnnotations();
@@ -3339,7 +3354,12 @@ public final class Parser {
                     || looksLikeTypeFirstClassField()) {
                 validateClassFieldModifiers(mods);
                 Ast.FieldDecl field = parseTypeFirstClassField(annotations, mods.visibility);
-                if (field.initializer() == null) deferredFinals.add(field.name());
+                // A bare .atto field follows the val dataflow rules. Only
+                // explicit finals and legacy fields need the prefix gate.
+                if (field.initializer() == null) {
+                    if (field.finalDeclaration() || !attoBlankFields) deferredFinals.add(field.name());
+                    else bareBlank = true;
+                }
                 fields.add(field);
                 continue;
             }
@@ -3405,6 +3425,8 @@ public final class Parser {
         // Newly admitted explicit deferred-final syntax is restricted to a
         // definite, straight-line initialization prefix. Do not mistake a
         // conditional/loop/deferred write or early return for initialization.
+        if (bareBlank && constructor == null)
+            throw error(previous(), "E_INIT: blank fields require an explicit constructor");
         if (!deferredFinals.isEmpty()) {
             if (constructor == null) throw error(previous(), "E_INIT: deferred final fields require an explicit constructor");
             java.util.Set<String> pending = new java.util.LinkedHashSet<>(deferredFinals);
@@ -5215,7 +5237,7 @@ public final class Parser {
             if (compileTimeOnly) {
                 throw error(previous(), "'final const' field '" + name + "' requires a constant initializer");
             }
-            return new Ast.FieldDecl(name, visibility, isFinal ? Ast.BindingKind.VAL : Ast.BindingKind.LET,
+            return new Ast.FieldDecl(name, visibility, isFinal || attoBlankFields ? Ast.BindingKind.VAL : Ast.BindingKind.LET,
                     type, annotations, null, mutableReferent, isFinal, false);
         }
         if (!match(COLON, EQUAL)) {
