@@ -271,6 +271,29 @@ final class AttoDurableKeyedActorsGuestTest {
         h.awaitOut("y", "m2/0=3", "m3/0=6", "m2/0=8");
     }
 
+    @Test void keysThatWereIdleForLongestAreDropped() throws Exception {
+        Host h = new Host();
+        h.table.keepIdle(2);
+        List<String> keys = new ArrayList<>();
+        for (int i = 0; keys.size() < 6; i++) if (h.table.shardOf("i" + i) == 0) keys.add("i" + i);
+        for (long round = 1; round <= 3; round++)
+            for (String key : keys) {
+                h.tell(key, "m" + round, round);
+                h.awaitOut(key, java.util.stream.LongStream.rangeClosed(1, round)
+                        .mapToObj(n -> "m" + n + "/0=" + (n * (n + 1) / 2)).toArray(String[]::new));
+            }
+        await(() -> keys.stream().filter(key -> active(h, key)).toList().equals(keys.subList(4, 6)));
+        h.tell(keys.get(4), "m4", 1L);
+        h.awaitOut(keys.get(4), "m1/0=1", "m2/0=3", "m3/0=6", "m4/0=7");
+        h.tell(keys.get(0), "m4", 1L);
+        h.awaitOut(keys.get(0), "m1/0=1", "m2/0=3", "m3/0=6", "m4/0=7");
+        await(() -> keys.stream().filter(key -> active(h, key)).toList().equals(List.of(keys.get(0), keys.get(4))));
+    }
+
+    private static boolean active(Host h, String key) {
+        return h.table.keyStatus(key).join().state() == AttoDurableKeyedActorsV1.KeyState.ACTIVE;
+    }
+
     private static void until(BooleanSupplier done, Host... hosts) throws Exception {
         for (long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60); !done.getAsBoolean(); Thread.sleep(1)) {
             assertTrue(System.nanoTime() < deadline, "timed out");
