@@ -1091,6 +1091,40 @@ class AttoDurableKeyedActorsGuestTest {
         run(v1, null, "k", 4, 8045, 1);         // all of it is v1's again
     }
 
+    /** The next process starts with the stable version, and has the candidate only later. */
+    @Test void aTrialThatWasCutShortStopsOnlyWhatItSaved() throws Exception {
+        String v1 = version("v1"), v2 = version("v2");
+        List<String> keys = LongStream.range(0, 12).mapToObj(i -> "k" + i).toList();
+        Set<String> saved = new java.util.TreeSet<>();
+        try (Host h = new Host(v1, v2, 4, null)) {
+            for (String key : keys) h.tell(key, "m1", 4L);
+            for (String key : keys) h.awaitOut(key, "m1/0=4017");
+            for (int shard = 0; shard < 2; shard++) move(h, shard, "b");
+            for (String key : keys) {
+                h.tell(key, "m2", 2L);
+                if (h.table.shardOf(key) < 2) saved.add(key);
+            }
+            for (String key : keys) await(() -> h.out(key).size() == 2);
+            assertTrue(!saved.isEmpty() && saved.size() < keys.size(), "keys on both");
+        }
+        open.clear();
+        try (Host h = new Host(v1, 4)) {
+            for (String key : keys) assertEquals(Status.OK, h.tell(key, "m3", 1L), "accepted");
+            for (String key : keys)
+                if (saved.contains(key)) h.awaitStopped(key);
+                else await(() -> h.out(key).size() == 1);
+            AttoDurableReportV1 report = h.table.report(99).get(60, TimeUnit.SECONDS);
+            assertEquals(saved, new java.util.TreeSet<>(report.stoppedKeys().stream().map(AttoDurableReportV1.StoppedKey::key).toList()));
+            assertEquals(saved.size(), report.waitingMessages(), "their messages wait");
+        }
+        open.clear();
+        Host h = new Host(v1, 4, v2);
+        for (String key : saved) {
+            h.resume(key, Resume.RETRY);
+            h.awaitOut(key, "m3/0=7035"); // from the state of v2, through its downgrade block
+        }
+    }
+
     @Test void versionsThatCannotGoBothWaysAreNotMixed() throws Exception {
         String v1 = version("v1"), v3 = version("v3-one-way");
         String oneWay = assertThrows(IllegalArgumentException.class, () -> new Host(v1, v3, 8, null)).getMessage();
