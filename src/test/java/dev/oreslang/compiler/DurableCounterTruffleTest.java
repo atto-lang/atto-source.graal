@@ -37,6 +37,35 @@ class DurableCounterTruffleTest {
         assertThrows(IllegalArgumentException.class, () -> turn.call(0L, 1L, 1.0));
     }
 
+    @Test void typedBrokerStateAndExplicitSetRemainDistinct() {
+        String typed = """
+            define durable actor Counter as
+              state { let int count = 0; }
+              receive(ActorMail<int> mail) -> void {
+                self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+              }
+            end
+            """;
+        for (String name : new String[]{"count", "balance"}) {
+            CallTarget broker = DurableCounterTruffleV1.compile(typed.replace("count", name));
+            CallTarget block = DurableCounterTruffleV1.compile(SOURCE.replace("count", name));
+            assertEquals("Counter." + name + ".receive", ((RootCallTarget)broker).getRootNode().getName());
+            for (long state : new long[]{0, 99, 999999999, 1000000000})
+                for (long delta : new long[]{-1, 0, 1, Long.MAX_VALUE}) {
+                    long op = delta == 0 ? 2L : 1L;
+                    assertEquals(block.call(state,op,delta),broker.call(state,op,delta));
+                }
+        }
+        for (String bad : new String[]{
+                typed.replace("count = 0", "count: 0"),
+                typed.replace("-> void", ": void using state.write"),
+                typed.replace("critical-write", "critical-read"),
+                typed.replace("s.count", "self.count"),
+                typed.replace("0; }", "0; let int balance = 0; }"),
+                SOURCE.replace("count: 0", "count = 0")})
+            assertThrows(IllegalArgumentException.class, () -> DurableCounterTruffleV1.compile(bad), bad);
+    }
+
     @Test void noCallTargetForAnInvalidGuard() {
         assertThrows(IllegalArgumentException.class,
                 () -> DurableCounterTruffleV1.compile(SOURCE.replace("s.count", "self.count")));
