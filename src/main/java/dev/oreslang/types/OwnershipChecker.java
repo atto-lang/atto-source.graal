@@ -8923,19 +8923,22 @@ public final class OwnershipChecker {
     }
 
     /**
-     * A field path passed to a shared implicitly borrowed formal lends the
-     * field (implicit-argument-borrow-v1). The loan is held on the path's named
+     * A path of fields and elements, such as {@code a.b} or {@code rows[i]}, passed
+     * to a shared implicitly borrowed formal lends that place, as {@code borrow!}
+     * does (implicit-argument-borrow-v1). The loan is held on the path's named
      * root for the whole call. Exclusive formals and mutex-protected roots keep
      * the by-value rules.
      */
     private boolean isImplicitProjectedLoan(Ast.Expr argument, Ast.Param param, Scope scope) {
         if (argument instanceof Ast.IndexExpr && isEnum(param.type()) && isImplicitBorrowParam(param)
                 && readonlyInvocationRoot(argument, scope) != null) return true;
-        if (!(argument instanceof Ast.MemberExpr) || !param.type().isBorrow()
+        if (!(argument instanceof Ast.MemberExpr || argument instanceof Ast.IndexExpr) || !param.type().isBorrow()
                 || param.type().mutableBorrow() || !isImplicitBorrowParam(param)
                 || implicitBorrowOwnedByOverride.contains(param)) return false;
-        for (Ast.Expr at = argument; !(at instanceof Ast.NameExpr); at = ((Ast.MemberExpr) at).receiver()) {
-            if (!(at instanceof Ast.MemberExpr)) return false;
+        for (Ast.Expr at = argument; !(at instanceof Ast.NameExpr name && !name.name().equals("arguments")); ) {
+            if (at instanceof Ast.MemberExpr field) at = field.receiver();
+            else if (at instanceof Ast.IndexExpr element) at = element.receiver();
+            else return false;
         }
         VarState root = readonlyInvocationRoot(argument, scope);
         return root != null && !isScopedMutexReceiver(root);
