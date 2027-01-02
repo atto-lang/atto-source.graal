@@ -266,7 +266,7 @@ final class ActorFrameArena {
         if (s.suspended || s.top == null || depth != s.inlineDepth + 1) throw protocol();
         int size = ActorSourceTaskFrame.FRAME_CHARGE_BYTES;
         if (frames == maxFrames || size > maxBytes - usedBytes)
-            throw new LogicalStackOverflowException("actor-inline-call", frames, frames, false);
+            throw new LogicalStackOverflowException("source-call-chain", frames, frames, false);
         if (s.inline == null) s.inline = new Stack();
         allocate(e, s.inline, size, null);
         s.inlineDepth++;

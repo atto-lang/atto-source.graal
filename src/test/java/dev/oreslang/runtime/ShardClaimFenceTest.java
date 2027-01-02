@@ -19,6 +19,20 @@ final class ShardClaimFenceTest {
         }
     }
 
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = AttoTestStores.DATABASE, matches = "jdbc:.+")
+    void postgresTransferPrecedesKeyActivation() throws Exception {
+        String schema = AttoTestStores.schema(directory);
+        var database = AttoTestStores.database(schema);
+        try {
+            transfer(new AttoPostgresActorStoreV1(database), new AttoPostgresActorStoreV1(database));
+        } finally {
+            try (var db = database.getConnection(); var sql = db.createStatement()) {
+                sql.execute("DROP SCHEMA " + schema.substring("postgres:".length()) + " CASCADE");
+            }
+        }
+    }
+
     private static Snapshot snapshot(int n) {
         return new Snapshot(0, 0, "counter", n, new byte[] {(byte)n});
     }

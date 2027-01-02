@@ -186,7 +186,7 @@ public final class LogicalStackQuota {
      * caller's depth.</p>
      */
     public static final class HeapTurn {
-        private final int depth;
+        private int depth;
         private final int maxFrames;
         private final int syncBase;
         private final HeapTurn previous;
@@ -278,10 +278,18 @@ public final class LogicalStackQuota {
                 || (after != before + 1 && after != before - 1))
             throw new IllegalStateException("invalid inline call transition");
         if (after > turn.maxFrames - turn.depth)
-            throw new LogicalStackOverflowException("actor-inline-call",
+            throw new LogicalStackOverflowException("source-call-chain",
                     turn.depth + before, turn.maxFrames, false);
         commit.run();
         turn.inlineDepth = after;
+    }
+
+    /** A task outside any actor now holds {@code calls} direct suspending calls on top of {@code base} frames. */
+    public static void holdInlineCalls(int base, int calls, int maxFrames) {
+        if (calls > maxFrames - base)
+            throw new LogicalStackOverflowException("source-call-chain", base + calls - 1, maxFrames, false);
+        HeapTurn turn = HEAP_TURN.get();
+        if (turn != null) turn.inlineDepth = calls;
     }
 
     public static void exitHeapTurn(HeapTurn turn) {

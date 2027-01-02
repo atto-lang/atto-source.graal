@@ -2532,6 +2532,56 @@ public final class TypeChecker {
                             + "declare the enclosing callable susp");
     }
 
+    /** A caller sees only the interface, so a method waits exactly when its interface says so. */
+    private void requireSameWaiting(Ast.ClassDecl klass, Ast.InterfaceDecl iface, Set<Ast.InterfaceDecl> seen) {
+        if (!seen.add(iface)) return;
+        for (Ast.InterfaceMember member : iface.members()) {
+            if (!(member instanceof Ast.InterfaceFunctionDecl slot)) continue;
+            ResolvedMethod found = findMethodTarget(klass, nominalClassType(klass), slot.name(),
+                    slot.parameters().size(), new LinkedHashSet<>());
+            if (found == null) continue;
+            boolean waits = found.method().suspends() || found.method().async();
+            if (waits == slot.suspends()) continue;
+            throw new IllegalArgumentException("E_INTERFACE: method '" + klass.name() + "." + slot.name()
+                    + (waits ? "' waits, but interface '" : "' never waits, but interface '") + iface.name()
+                    + (waits ? "' does not declare it with susp" : "' declares it with susp; declare the method with susp too"));
+        }
+        for (Ast.TypeRef parentRef : iface.parents()) {
+            Ast.InterfaceDecl parent = findInterface(parentRef.name());
+            if (parent != null) requireSameWaiting(klass, parent, seen);
+        }
+    }
+
+    /** Whether the interface, or one that it extends, has a method declared with susp. */
+    private boolean declaresWaiting(Ast.InterfaceDecl iface, Set<Ast.InterfaceDecl> seen) {
+        if (iface == null || iface.moduleContract() || !seen.add(iface)) return false;
+        for (Ast.InterfaceMember member : iface.members()) {
+            if (member instanceof Ast.InterfaceFunctionDecl slot && slot.suspends()) return true;
+        }
+        return iface.parents().stream().anyMatch(parent -> declaresWaiting(findInterface(parent.name()), seen));
+    }
+
+    /**
+     * A suspending function may take the interface as a parameter and then knows nothing about the
+     * object. So each class proves here, once, that its fields stay valid while a task waits.
+     */
+    private void requireFieldsOutliveWait(Ast.ClassDecl klass, Named interfaceType) {
+        Map<String, Type> visible = new HashMap<>();
+        // The caller proves the type arguments that the interface shows.
+        for (Type argument : interfaceType.arguments()) {
+            if (argument instanceof Generic shown) visible.put(shown.name(), Primitive.INT);
+        }
+        boolean previous = staysWithCaller;
+        staysWithCaller = true;
+        try {
+            if (isSendSafe(nominalClassType(klass), new LinkedHashSet<>(), visible)) return;
+        } finally {
+            staysWithCaller = previous;
+        }
+        throw new IllegalArgumentException("E_INTERFACE: class '" + klass.name() + "' cannot implement interface '"
+                + interfaceType.name() + "', which has a waiting method: a field holds something that cannot be kept across a wait");
+    }
+
     private void requireSuspendableCall(boolean suspends, String label) {
         if (suspends && !currentMaySuspend)
             throw new IllegalArgumentException(
@@ -3888,10 +3938,10 @@ public final class TypeChecker {
                     throw new IllegalArgumentException(
                             "actor lifecycle hook '" + klass.name() + ".on_start' must have an implementation");
                 }
-                if (method.async() || method.suspends()) {
+                if (method.async() || method.suspends() && positionalActorInit) {
                     throw new IllegalArgumentException(
-                            "actor lifecycle hook '" + klass.name() + ".on_start' must be synchronous; "
-                                    + "readiness settles only after startup completes on the actor execution domain");
+                            "actor lifecycle hook '" + klass.name() + "." + method.name() + "' must be synchronous; "
+                                    + "a start that waits is 'susp on_start(): void'");
                 }
                 if (!method.genericParameters().isEmpty()) {
                     throw new IllegalArgumentException(
@@ -4084,21 +4134,21 @@ public final class TypeChecker {
             String previousRequestMail = narrowedRequestMail;
             String previousEnvelope = replyEnvelope;
             Set<Ast.CallExpr> previousReplySites = checkedReplySites;
+            Type previousRequestReply = narrowedRequestReply;
+            String previousRequestMail = narrowedRequestMail;
             try {
                 checkedReplySites = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-                replyEnvelope = actorReceiveHook && method.parameters().size() == 1
-                        ? method.parameters().getFirst().name() : null;
-                if (replyEnvelope != null && containsReplyStage(method.body())) {
-                    var parameter = method.parameters().getFirst();
-                    countReplyStages(method.body(), parameter.name(), checkedReplySites);
-                    // A single nominal message already fixes its response type.
-                    // Union mail still needs a checked match arm.
-                    if (!checkedReplySites.isEmpty() && parameter.type().arguments().size() == 1
-                            && !parameter.type().arguments().getFirst().isUnion()) {
-                        var request = resolve(parameter.type().arguments().getFirst(), generics, callableSelf);
-                        var ref = new Named("ActorRef", List.of(nominalClassType(klass)));
-                        narrowedRequestReply = checkedUnaryRequestActorReply(ref, request);
-                        narrowedRequestMail = parameter.name();
+                if (actorReceiveHook && method.parameters().size() == 1 && containsReplyStage(method.body())) {
+                    Ast.Param mail = method.parameters().getFirst();
+                    countReplyStages(method.body(), mail.name(), checkedReplySites, 0);
+                    // One message type already says what the reply is. Mail that can
+                    // hold several needs a checked match arm first.
+                    Type request = checkedReplySites.isEmpty() || mail.type().arguments().size() != 1 ? null
+                            : resolve(mail.type().arguments().getFirst(), generics, callableSelf);
+                    if (request != null && unaryRequestReply(request) != null) {
+                        narrowedRequestReply = checkedUnaryRequestActorReply(
+                                new Named("ActorRef", List.of(nominalClassType(klass))), request);
+                        narrowedRequestMail = mail.name();
                     }
                 }
                 List<Ast.Stmt> body = method.body();
@@ -4144,6 +4194,8 @@ public final class TypeChecker {
                 narrowedRequestMail = previousRequestMail;
                 replyEnvelope = previousEnvelope;
                 checkedReplySites = previousReplySites;
+                narrowedRequestReply = previousRequestReply;
+                narrowedRequestMail = previousRequestMail;
                 strictCallableReturnSource = previousStrictReturnSource;
                 receiverReturningMethod = previousReceiverReturn;
                 currentActorKind = previousActorKind;
@@ -4218,6 +4270,8 @@ public final class TypeChecker {
             if (!assignable(actual, expected)) {
                 throw new IllegalArgumentException("class '" + klass.name() + "' does not implement interface '" + interfaceRef.name() + "': expected " + expected + " but got " + actual);
             }
+            requireSameWaiting(klass, iface, new LinkedHashSet<>());
+            if (declaresWaiting(iface, new LinkedHashSet<>())) requireFieldsOutliveWait(klass, interfaceType);
         }
         // An inherited HasFuture<T> witness constrains the effective
         // implementation slot even when the child never says 'implements'.
@@ -5537,6 +5591,10 @@ public final class TypeChecker {
                     // Inferring Unknown for a multi-statement block could
                     // otherwise hide a nested value-return from deferred
                     // cleanup, and defer must not publish any result.
+                    if (defer.waits()) {
+                        requireAwaitContext();
+                        suspendingValue = lambda;
+                    }
                     validateLambdaAgainstExpected(lambda,
                             new Function(List.of(), Primitive.VOID), env, generics, self);
                 } else {
@@ -7354,10 +7412,15 @@ public final class TypeChecker {
             // generic, actor-turn, loan and suspension requirements.
             if (call.callee() instanceof Ast.NameExpr implicit
                     && lexicalMethodOwnsCallName(call, env, implicit.name())) {
-                return typeOfRewritten(call, call.rewrite(
-                                new Ast.MemberExpr(new Ast.NameExpr("self"), implicit.name()),
-                                call.typeArguments(), call.typeArgumentsPresent(), call.arguments()),
-                        env, generics, self);
+                Ast.CallExpr qualified = call.rewrite(
+                        new Ast.MemberExpr(new Ast.NameExpr("self"), implicit.name()),
+                        call.typeArguments(), call.typeArgumentsPresent(), call.arguments());
+                Type result = typeOfRewritten(call, qualified, env, generics, self);
+                // Strict assignment checks visit the original syntax. Only carry
+                // a width already proved for this exact qualified call.
+                String width = checkedFreshMethodWidths.get(qualified);
+                if (width != null) recordMethodWidth(call, width);
+                return result;
             }
             // A lexical value shadows all method overloads. A non-callable
             // shadow is an error, not a reason to search another namespace.
@@ -7454,7 +7517,7 @@ public final class TypeChecker {
             // A uniquely linked, concrete named import can be invoked
             // directly when no lexical/local callable family owns the name.
             // Reuse the explicit-import type/effect path, not a local AOT slot
-            // or an opaque first-class callable. Actors call imports the same way.
+            // or an opaque first-class callable.
             if (call.origin() == Ast.CallOrigin.DIRECT
                     && call.callee() instanceof Ast.NameExpr importedName
                     && env.lookup(importedName.name()) == null
@@ -9116,11 +9179,7 @@ public final class TypeChecker {
                                     && !method.returnType().inferArguments()
                                     && Set.of("int","i8","i16","i32","i64","u8","u16","u32","u64","uint",
                                             "float","f32","f64").contains(method.returnType().name())) {
-                                String width = method.returnType().name();
-                                String previous = checkedFreshMethodWidths.putIfAbsent(call, width);
-                                if (previous != null && !previous.equals(width)) {
-                                    throw new IllegalStateException("checked fresh method width changed");
-                                }
+                                recordMethodWidth(call, method.returnType().name());
                             }
                         }
                         return result;
@@ -9144,6 +9203,7 @@ public final class TypeChecker {
                         Ast.InterfaceFunctionDecl method = target.function();
                         Ast.InterfaceDecl owner = target.owner();
                         conditionalCalls.dispatched(call, named.name(), method.name());
+                        requireSuspendableCall(method.suspends(), "interface method '" + method.name() + "'");
                         Named ownerType = target.ownerType();
                         String label = "interface method " + owner.name() + "." + method.name();
                         validateCallTypeArgumentMarker(call, method.genericParameters(), label);
@@ -9168,6 +9228,7 @@ public final class TypeChecker {
                                 bindings,
                                 label);
                         channelPayloadGenerics.recordCall(currentGenericCaller, method, acceptedCallBindings, label);
+                        requireSendableBindings(method.suspends(), label);
                         return result;
                     }
                 }
@@ -11285,6 +11346,13 @@ public final class TypeChecker {
         }
     }
 
+    private void recordMethodWidth(Ast.CallExpr call, String width) {
+        String previous = checkedFreshMethodWidths.putIfAbsent(call, width);
+        if (previous != null && !previous.equals(width)) {
+            throw new IllegalStateException("checked fresh method width changed");
+        }
+    }
+
     private boolean lexicalMethodOwnsCallName(Ast.CallExpr call, Env env, String name) {
         return currentInstanceMethodOwner != null && currentClassOwner == currentInstanceMethodOwner
                 && call.origin() == Ast.CallOrigin.DIRECT && env.lookup(name) == null
@@ -13241,44 +13309,67 @@ public final class TypeChecker {
     private String narrowedRequestMail;
     private Set<Ast.CallExpr> checkedReplySites = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
 
-    /** Only direct statement settlement is admitted. Structural recursion counts
-     * stages along every possible branch, and excludes escape via callback/loop. */
-    private int countReplyStages(List<Ast.Stmt> body, String mail, Set<Ast.CallExpr> sites) {
-        int count = 0;
+    /** No path gets past this point. */
+    private static final int NO_PATH = -1;
+
+    /** Only direct statement settlement is admitted: a reply inside a loop or callback
+     * is refused. Returns the most replies on any path that runs on after {@code body},
+     * or {@link #NO_PATH} when every path leaves the receive. {@code before} replies
+     * were staged on the way in. */
+    private int countReplyStages(List<Ast.Stmt> body, String mail, Set<Ast.CallExpr> sites, int before) {
+        int count = before;
         for (Ast.Stmt statement : body) {
-            if (statement instanceof Ast.ExprStmt expression && expression.expression() instanceof Ast.CallExpr unwrap
-                    && unwrap.callee() instanceof Ast.MemberExpr outer && outer.member().equals("unwrap")
-                    && outer.receiver() instanceof Ast.CallExpr reply && reply.callee() instanceof Ast.MemberExpr stage
-                    && isReplyMethod(stage.member()) && stage.receiver() instanceof Ast.NameExpr name
-                    && name.name().equals(mail) && unwrap.arguments().isEmpty() && reply.arguments().size() == 1) {
+            if (directReply(statement, mail) instanceof Ast.CallExpr reply) {
                 if (containsReplyStage(reply.arguments())) throw new IllegalArgumentException("E_TYPED_REQUEST: nested response stage");
                 sites.add(reply);
-                count++;
+                if (++count > 1) throw new IllegalArgumentException("E_TYPED_REQUEST: more than one reply on a possible receive path");
+            } else if (statement instanceof Ast.BlockStmt block) {
+                count = countReplyStages(block.body(), mail, sites, count);
             } else if (statement instanceof Ast.IfStmt conditional) {
-                int most = countReplyStages(conditional.elseBody(), mail, sites);
+                int most = countReplyStages(conditional.elseBody(), mail, sites, count);
                 for (Ast.IfBranch arm : conditional.branches()) {
                     if (containsReplyStage(arm.condition())) throw new IllegalArgumentException("E_TYPED_REQUEST: response in condition");
-                    most = Math.max(most, countReplyStages(arm.body(), mail, sites));
+                    most = Math.max(most, countReplyStages(arm.body(), mail, sites, count));
                 }
-                count += most;
+                count = most;
             } else if (statement instanceof Ast.MatchStmt matched) {
-                int most = 0;
                 if (containsReplyStage(matched.subject())) throw new IllegalArgumentException("E_TYPED_REQUEST: response in match subject");
+                int most = NO_PATH;
                 for (Ast.MatchArm arm : matched.arms()) {
                     if (containsReplyStage(arm.guard())) throw new IllegalArgumentException("E_TYPED_REQUEST: response in guard");
-                    most = Math.max(most, countReplyStages(arm.body(), mail, sites));
+                    most = Math.max(most, countReplyStages(arm.body(), mail, sites, count));
                 }
-                count += most;
+                count = most;
+            } else if (statement instanceof Ast.SwitchStmt switched) {
+                if (containsReplyStage(switched.subject())) throw new IllegalArgumentException("E_TYPED_REQUEST: response in switch subject");
+                int most = countReplyStages(switched.defaultBody(), mail, sites, count);
+                for (Ast.SwitchCase arm : switched.cases()) {
+                    if (containsReplyStage(arm.constants())) throw new IllegalArgumentException("E_TYPED_REQUEST: response in switch case");
+                    most = Math.max(most, countReplyStages(arm.body(), mail, sites, count));
+                }
+                count = most;
             } else if (containsReplyStage(statement)) {
                 throw new IllegalArgumentException("E_TYPED_REQUEST: reply must be a direct checked statement, outside loops/callbacks");
+            } else if (definitelyReturns(List.of(statement))) {
+                count = NO_PATH;
             }
-            if (count > 1) throw new IllegalArgumentException("E_TYPED_REQUEST: more than one reply on a possible receive path");
+            // What follows never runs; the reachability check reports it.
+            if (count == NO_PATH) return NO_PATH;
         }
         return count;
     }
 
     private static boolean isReplyMethod(String name) {
         return name.equals("respond_with") || name.equals("reply");
+    }
+
+    /** The reply in {@code mail.respond_with(value).unwrap();}, or null for any other statement. */
+    private static Ast.CallExpr directReply(Ast.Stmt statement, String mail) {
+        if (!(statement instanceof Ast.ExprStmt expression) || !(expression.expression() instanceof Ast.CallExpr call)) return null;
+        return call.arguments().isEmpty() && call.callee() instanceof Ast.MemberExpr outer && outer.member().equals("unwrap")
+                && outer.receiver() instanceof Ast.CallExpr reply && reply.callee() instanceof Ast.MemberExpr stage && isReplyMethod(stage.member())
+                && stage.receiver() instanceof Ast.NameExpr name && name.name().equals(mail)
+                && reply.arguments().size() == 1 ? reply : null;
     }
 
     private boolean containsReplyStage(Object node) {
@@ -14568,9 +14659,15 @@ public final class TypeChecker {
         // The parser adds the prelude Error class only to programs that
         // construct one. Naming it in a signature must not change its traits:
         // it holds one owned string, so it moves between task domains.
-        // RequestError carries the owned failure of a request, just as on direct Java.
+        // The error of a request holds only what went wrong.
         if (klass == null && Set.of("Error", "RequestError").contains(named.name()) && named.arguments().isEmpty()) {
             return new AutoTraitRules.Capabilities(true, false, false);
+        }
+        // Every class of such an interface was proven to keep nothing that a wait could break.
+        if (klass == null && staysWithCaller && declaresWaiting(findInterface(named.name()), new LinkedHashSet<>())) {
+            return new AutoTraitRules.Capabilities(named.arguments().stream()
+                    .allMatch(argument -> inferBoundaryAutoTraits(argument, seen, genericBindings).send()),
+                    false, false);
         }
         if (klass == null || klass.actorKind() != Ast.ActorKind.NONE) {
             return new AutoTraitRules.Capabilities(false, false, false);
@@ -17612,6 +17709,19 @@ public final class TypeChecker {
             return strictNumericSource(unary.operand(), env);
         }
         if (expr instanceof Ast.AwaitExpr awaited && !awaited.coreAdapter()) {
+            // A direct closed call preserves its declared Future payload width.
+            if (closedAotNominals && awaited.expression() instanceof Ast.CallExpr call
+                    && call.origin() == Ast.CallOrigin.DIRECT && !call.typeArgumentsPresent()
+                    && call.callee() instanceof Ast.NameExpr name && env.lookup(name.name()) == null
+                    && !lexicalMethodOwnsCallName(call, env, name.name())) {
+                Ast.FunctionDecl target = findFunction(name.name(), call.arguments().size());
+                if (target != null && target.genericParameters().isEmpty() && !target.async()
+                        && !target.generator() && !target.trapped() && target.returnType() != null
+                        && target.returnType().name().equals("Future")
+                        && target.returnType().arguments().size() == 1) {
+                    return strictNumericName(target.returnType().arguments().getFirst());
+                }
+            }
             // Immediate int await is identity, but erased INT alone is not
             // an exact width witness. Do not claim Future or projection width.
             return "int".equals(strictNumericSource(awaited.expression(), env)) ? "int" : null;
@@ -21631,6 +21741,16 @@ public final class TypeChecker {
         return java.util.Collections.unmodifiableMap(fields);
     }
 
+    /** `rebind int n` lets a body assign its own copy of n. No caller sees that, so it is not part of a contract. */
+    private static Type withoutOwnCopies(Type member) {
+        if (!(member instanceof Function fn) || !fn.mutableParameters().contains(true)) return member;
+        List<Boolean> mutable = new ArrayList<>(fn.mutableParameters());
+        for (int i = 0; i < mutable.size(); i++) {
+            if (fn.parameters().get(i) instanceof Primitive) mutable.set(i, false);
+        }
+        return new Function(fn.parameters(), mutable, fn.async(), fn.result(), fn.effects());
+    }
+
     private boolean structuralRecordAssignable(Record actual, Record expected) {
         if (!aggregateKindsCompatible(actual.kind(), expected.kind())) return false;
         if (expected.kind() == AggregateKind.STRUCT
@@ -21646,9 +21766,10 @@ public final class TypeChecker {
                 if (!candidate.equals(required.getValue())
                         && (Types.containsUncertainType(candidate)
                                 || !assignable(candidate, required.getValue()))) return false;
-            } else if (!candidate.equals(required.getValue())
-                    && !strengthensReceiverResult(required.getValue(), candidate)) {
-                return false;
+            } else {
+                Type offered = withoutOwnCopies(candidate);
+                Type wanted = withoutOwnCopies(required.getValue());
+                if (!offered.equals(wanted) && !strengthensReceiverResult(wanted, offered)) return false;
             }
         }
         return true;
