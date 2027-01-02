@@ -561,9 +561,13 @@ public final class OwnershipChecker {
      * result cannot carry a loan back to the caller. Parking is not described.
      */
     private boolean hasLinkedOwnershipSignature(Ast.FunctionDecl fn) {
+        return !fn.suspends() && fn.genericParameters().isEmpty() && describesReads(fn);
+    }
+
+    /** The same for a function that may wait or be generic: an importer learns which arguments it only reads. */
+    private boolean describesReads(Ast.FunctionDecl fn) {
         return fn.kind() == Ast.CallableKind.FNC && fn.actorKind() == Ast.ActorKind.NONE
-                && !fn.async() && !fn.suspends() && !fn.generator() && !fn.structural()
-                && !fn.nonLexical() && fn.genericParameters().isEmpty()
+                && !fn.async() && !fn.generator() && !fn.structural() && !fn.nonLexical()
                 && fn.returnType() != null && !fn.returnType().inferArguments()
                 && !containsBorrowType(fn.returnType()) && !containsMutexGuardType(fn.returnType())
                 && fn.parameters().stream().allMatch(param -> param.type() != null
@@ -1148,7 +1152,7 @@ public final class OwnershipChecker {
         for (var module : checkedProgram.modules()) {
             for (var decl : module.declarations()) {
                 if (decl instanceof Ast.FunctionDecl fn && fn.visibility() == Ast.Visibility.PUBLIC
-                        && hasLinkedOwnershipSignature(fn)) {
+                        && describesReads(fn)) {
                     if (implicitBorrowParams == null) computeImplicitBorrowParams();
                     for (var param : fn.parameters()) {
                         Ast.Param loan = implicitBorrowParams.get(param);
@@ -1159,7 +1163,7 @@ public final class OwnershipChecker {
                         || klass.actorKind() != Ast.ActorKind.NONE || !klass.genericParameters().isEmpty()) continue;
                 for (var method : klass.methods()) {
                     if (method.visibility() != Ast.Visibility.PUBLIC || method.isAbstract()
-                            || method.async() || method.suspends() || !method.genericParameters().isEmpty()) continue;
+                            || method.async() || !method.genericParameters().isEmpty()) continue;
                     for (var param : method.parameters()) {
                         if (implicitBorrowParams == null) computeImplicitBorrowParams();
                         Ast.Param loan = implicitBorrowParams.get(param);
@@ -1225,12 +1229,15 @@ public final class OwnershipChecker {
         implicitBorrowParams = new IdentityHashMap<>();
         implicitBorrowDeclared = new IdentityHashMap<>();
         readForwards.clear();
+        waitingFormals.clear();
+        Map<Ast.Param, Ast.ClassDecl> waitingClasses = new IdentityHashMap<>();
         List<Map.Entry<Ast.Param, List<Ast.Stmt>>> candidates = new ArrayList<>();
         Map<Ast.Param, Set<String>> functionFormals = new IdentityHashMap<>();
         for (Ast.ModuleDecl module : checkedProgram.modules()) {
             for (Ast.Decl declaration : module.declarations()) {
                 if (declaration instanceof Ast.FunctionDecl fn) {
-                    if (fn.async() || fn.suspends() || fn.generator()) continue;
+                    if (fn.async() || fn.generator()) continue;
+                    if (fn.suspends()) waitingFormals.addAll(fn.parameters());
                     Set<String> functionNames = functionFormals(fn.parameters());
                     for (Ast.Param param : fn.parameters()) {
                         candidates.add(Map.entry(param, fn.body()));
@@ -1244,8 +1251,10 @@ public final class OwnershipChecker {
                         }
                     }
                     for (Ast.MethodDecl method : klass.methods()) {
-                        if (method.async() || method.suspends()) continue;
+                        if (method.async()) continue;
+                        if (method.suspends()) waitingFormals.addAll(method.parameters());
                         for (Ast.Param param : method.parameters()) {
+                            if (method.suspends()) waitingClasses.put(param, klass);
                             candidates.add(Map.entry(param, method.body()));
                         }
                     }
@@ -1255,8 +1264,10 @@ public final class OwnershipChecker {
         for (Map.Entry<Ast.Param, List<Ast.Stmt>> candidate : candidates) {
             implicitBorrowDeclared.put(candidate.getKey(), candidate.getKey());
             lendingFunctions = functionFormals.getOrDefault(candidate.getKey(), Set.of());
+            waitingClass = waitingClasses.get(candidate.getKey());
             implicitBorrow(candidate.getKey(), candidate.getValue());
         }
+        waitingClass = null;
         lendingFunctions = Set.of();
         // Install only exact formal identities mapped by the linker. Do not
         // let unrelated equal-looking local signatures opt into this proof.
@@ -1285,6 +1296,8 @@ public final class OwnershipChecker {
         implicitBorrowByValue = new HashMap<>();
         implicitBorrowAmbiguous = new HashSet<>();
         implicitBorrowEffective = new HashSet<>(implicitBorrowParams.values());
+        lentAcrossWaits.clear();
+        implicitBorrowParams.forEach((declared, loan) -> { if (waitingFormals.contains(declared)) lentAcrossWaits.add(loan); });
         for (Ast.Param declared : implicitBorrowDeclared.keySet()) {
             Ast.Param decision = implicitBorrowParams.getOrDefault(declared, declared);
             Ast.Param prior = implicitBorrowByValue.putIfAbsent(declared, decision);
@@ -1481,6 +1494,10 @@ public final class OwnershipChecker {
         Ast.TypeRef type = param.type();
         if (param.consuming() || type == null || type.isBorrow() || param.structural()
                 || param.mutable()) return;
+        if (waitingFormals.contains(param)) {
+            if (lendsAcrossWaits(param, body)) implicitBorrowParams.put(param, readLoan(param));
+            return;
+        }
         // A plain function parameter is lent, like an object
         // (atto-spec decisions/2027-01-01-stored-function-values.md).
         if (param.receives() == null && isFunctionValueType(type)) {
@@ -1538,6 +1555,34 @@ public final class OwnershipChecker {
         }
         // Keyed by declaration identity; see effectiveParam for re-created Params.
         implicitBorrowParams.put(param, readLoan(param));
+    }
+
+    /** The parameters of suspending functions and methods, by identity. */
+    private final Set<Ast.Param> waitingFormals = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+    /** The class of the suspending method being looked at, or null. */
+    private Ast.ClassDecl waitingClass;
+    /** The read loans that such a callable holds while it waits. */
+    private final Set<Ast.Param> lentAcrossWaits = new HashSet<>();
+
+    /**
+     * Whether a suspending callable borrows this object. Its caller waits in the same
+     * task and keeps the object, and a loan that only reads may cross a wait
+     * (atto-spec decisions/2026-12-22-suspension.md). The body may only read it. With
+     * any other use the parameter keeps the object, as before.
+     */
+    private boolean lendsAcrossWaits(Ast.Param param, List<Ast.Stmt> body) {
+        Ast.TypeRef type = param.type();
+        if (param.receives() != null || type.isRecordType() || type.isUnion() || type.isTupleType()
+                || type.inferArguments() || isCopyType(type)) return false;
+        Ast.ClassDecl klass = findClass(type.name());
+        Ast.InterfaceDecl iface = klass == null ? findInterface(type.name()) : null;
+        if (klass == null ? iface == null || iface.moduleContract() : klass.actorKind() != Ast.ActorKind.NONE) return false;
+        if (mutatesThrough(body, param.name(), klass, new HashSet<>())) return false;
+        Set<Ast.Param> forwards = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        if (!onlyReads(body, param.name(), (member, called) -> called || isCopyField(klass, member),
+                false, forwards)) return false;
+        if (!forwards.isEmpty()) readForwards.put(param, forwards);
+        return true;
     }
 
     /** The parameters, by name, of the callable being looked at that hold functions. */
@@ -1799,8 +1844,10 @@ public final class OwnershipChecker {
      * {@code borrow! name} (implicit-argument-borrow-v1, forwarding).
      */
     private static boolean lendsTo(Ast.FunctionDecl fn, int index, Set<Ast.Param> forwards) {
-        if (fn == null) return false;
-        Ast.Param formal = fn.parameters().get(index);
+        return fn != null && lendsTo(fn.parameters().get(index), forwards);
+    }
+
+    private static boolean lendsTo(Ast.Param formal, Set<Ast.Param> forwards) {
         if (formal.consuming() || formal.mutable() || formal.structural() || formal.type() == null) return false;
         if (formal.type().isBorrow()) return !formal.type().mutableBorrow();
         forwards.add(formal); // withdrawn by the fixed point unless this is a loan too
@@ -1856,9 +1903,14 @@ public final class OwnershipChecker {
                 callee = null;
                 arguments = DirectNamedCallV1.sourceArguments(call);
             }
+            // self.method(name) in a suspending method, whose class is known.
+            Ast.MethodDecl own = callee == null && waitingClass != null && !DirectNamedCallV1.hasNamed(call.arguments())
+                    && call.callee() instanceof Ast.MemberExpr method && isName(method.receiver(), "self")
+                    ? findInstanceMethod(waitingClass, method.member(), arguments.size(), new LinkedHashSet<>()) : null;
             for (int i = 0; i < arguments.size(); i++) {
                 Ast.Expr argument = arguments.get(i);
-                if (isName(argument, name) && lendsTo(callee, i, forwards)) continue;
+                if (isName(argument, name) && (lendsTo(callee, i, forwards)
+                        || own != null && own.parameters().get(i).receives() == null && lendsTo(own.parameters().get(i), forwards))) continue;
                 if (argument instanceof Ast.RuntimeCallExpr loan && loan.operation().equals("borrow")
                         && loan.arguments().size() == 1 && isName(loan.arguments().getFirst(), name)) continue;
                 if (!onlyReads(argument, name, reads, false, forwards)) return false;
@@ -2283,6 +2335,7 @@ public final class OwnershipChecker {
         state.readOnlyParameter = !mutableOwner && !(param.type().isBorrow() && param.type().mutableBorrow());
         state.lentFunction = param.type().isBorrow() && isImplicitBorrowParam(param)
                 && isFunctionValueType(param.type().borrowedTarget());
+        state.lentAcrossWaits = param.type().isBorrow() && lentAcrossWaits.contains(param);
         return state;
     }
 
@@ -3554,8 +3607,10 @@ public final class OwnershipChecker {
                 && !("self".equals(state.debugName) && (isActorConfinedBorrow(state)
                         || isSnapshotDispatcherSelf(state) || isReadOnlySuspendingSelf(state)) && state.immutableBorrows == 0 && !state.mutableBorrowed)
                 && !(state.lentFunction && state.immutableBorrows == 0 && !state.mutableBorrowed)
+                && !(state.lentAcrossWaits && lambdaBodyDepth == 0 && !state.mutableBorrowed
+                        && state.immutableBorrows == state.waitingBorrows)
                 && (state.kind == ValueKind.IMM_BORROW || state.kind == ValueKind.MUT_BORROW
-                    || state.immutableBorrows > 0 || state.mutableBorrowed
+                    || state.immutableBorrows > state.waitingBorrows || state.mutableBorrowed
                     || (!state.captureFreeCallbackSignature && containsBorrowType(state.type))))) {
             return "cannot " + operation + " while an ordinary borrow is live; end the lexical borrow before suspension";
         }
@@ -8519,7 +8574,7 @@ public final class OwnershipChecker {
     // A borrow argument becomes live as soon as its expression is evaluated
     // and remains live until the complete invocation has been validated.
     // Argument-root comparison alone does not protect f(&mut q, q.method()).
-    private record CallArgumentLoan(VarState root, boolean mutable) { }
+    private record CallArgumentLoan(VarState root, boolean mutable, boolean crossesWait) { }
 
     /**
      * Destructure one fixed product as the entire argument list of an
@@ -8602,6 +8657,7 @@ public final class OwnershipChecker {
         Map<VarState, Boolean> invocationLoans = new IdentityHashMap<>();
         List<CallArgumentLoan> activeLoans = new ArrayList<>();
         int temporaryReadLoans = 0;
+        boolean onlyWaitingLoans = true;
         try {
             for (Ast.Expr written : arguments) {
                 Ast.Expr argument = receiverPlace(written, scope);
@@ -8660,7 +8716,10 @@ public final class OwnershipChecker {
                     }
                 }
                 checkArgument(argument, param, scope, callable, parameterIndex + 1);
-                if (loanOwner == null && isFreshReadTemporary(argument, param)) {
+                // Of a suspending callable, only the loans of lendsAcrossWaits are implicit.
+                boolean crossesWait = suspends && !mutable && isImplicitBorrowParam(param);
+                if (!crossesWait) onlyWaitingLoans &= !param.type().isBorrow() && !param.structural();
+                if (!crossesWait && loanOwner == null && isFreshReadTemporary(argument, param)) {
                     // There is no lexical owner to reserve. The temporary
                     // still holds a read-only loan until invocation completes.
                     scope.temporaryReadLoans++;
@@ -8693,7 +8752,8 @@ public final class OwnershipChecker {
                     boolean projected = isImplicitProjectedLoan(argument, param, scope);
                     if (structuralRead || explicit || forwarded || implicitOwner || projected) {
                         beginPersistentBorrow(loanOwner, mutable);
-                        activeLoans.add(new CallArgumentLoan(ownershipRoot(loanOwner), mutable));
+                        if (crossesWait) ownershipRoot(loanOwner).waitingBorrows++;
+                        activeLoans.add(new CallArgumentLoan(ownershipRoot(loanOwner), mutable, crossesWait));
                     }
                     invocationLoans.put(loanOwner, mutable);
                 }
@@ -8703,8 +8763,7 @@ public final class OwnershipChecker {
             // Explicit argument loans must not survive entry into a suspending
             // callable, including local retained and forwarded loans. Leave
             // the separate implicit receiver/actor continuation policy intact.
-            if (suspends && (!invocationLoans.isEmpty()
-                    || params.stream().anyMatch(p -> p.type().isBorrow() || p.structural()))) {
+            if (suspends && !onlyWaitingLoans) {
                 throw error(E_LOAN_SUSPEND, callable
                         + " cannot suspend while an invocation argument borrow is live");
             }
@@ -8722,6 +8781,7 @@ public final class OwnershipChecker {
                     if (loan.root().immutableBorrows <= 0)
                         throw new IllegalStateException("missing shared call argument loan");
                     loan.root().immutableBorrows--;
+                    if (loan.crossesWait()) loan.root().waitingBorrows--;
                 }
             }
         }
@@ -11822,6 +11882,7 @@ public final class OwnershipChecker {
         if (declared == param || !isImplicitBorrowParam(declared) || isCopyType(type)) return param.withType(type);
         Ast.Param loan = declared.withType(substituteType(declared.type(), bindings));
         implicitBorrowEffective.add(loan);
+        if (lentAcrossWaits.contains(declared)) lentAcrossWaits.add(loan);
         if (implicitBorrowOwnedByOverride.contains(declared)) implicitBorrowOwnedByOverride.add(loan);
         return loan;
     }
@@ -14156,6 +14217,10 @@ public final class OwnershipChecker {
         private boolean directScalarWriteCallback;
         /** A plain function parameter: the caller waits with this callable and keeps the function. */
         private boolean lentFunction;
+        /** A plain parameter of a suspending callable; its loan may cross a wait. */
+        private boolean lentAcrossWaits;
+        /** How many of {@code immutableBorrows} are such loans, for calls that are being made. */
+        private int waitingBorrows;
         /** Narrowing/pattern alias: ownership operations are forwarded to this root place. */
         private VarState aliasSource;
         /** A field that a match reads out of an enum which keeps it. */
