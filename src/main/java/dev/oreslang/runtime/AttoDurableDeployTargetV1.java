@@ -165,6 +165,7 @@ public final class AttoDurableDeployTargetV1 implements AttoRestartDeployTargetV
     }
 
     @Override public Outcome run(Change change, long expectedEpoch) {
+        if (change instanceof Change.Restore) return Outcome.refused(AttoDeployRouteV1.INVALID_ARGUMENT, "saved actors keep no state from before an upgrade");
         if (change instanceof Change.CancelCanary) {
             if (!canaryRuns()) return Outcome.of(AttoDeployRouteV1.NO_CANDIDATE);
             follow(canary.cancel());

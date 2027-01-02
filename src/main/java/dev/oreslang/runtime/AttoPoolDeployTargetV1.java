@@ -138,6 +138,7 @@ public final class AttoPoolDeployTargetV1 implements AttoRestartDeployTargetV1 {
     public String problem() { return problem; }
 
     @Override public Outcome run(Change change, long expectedEpoch) {
+        if (change instanceof Change.Restore) return Outcome.refused(AttoDeployRouteV1.INVALID_ARGUMENT, Change.Restore.UNKNOWN);
         if (change instanceof Change.CancelCanary) {
             if (!canaryRuns()) return Outcome.of(AttoDeployRouteV1.NO_CANDIDATE);
             goBack();

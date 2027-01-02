@@ -63,7 +63,8 @@ begins.
   that only the new code can read, and they are counted.
 - **Going back on request:** while nothing has changed, the kept state is installed. No way
   back has to be declared. Later, `ActorUpgrade.orKeptState(n)` takes the kept state if the
-  present one cannot be carried back and at most `n` changes are lost.
+  present one cannot be carried back and at most `n` changes are lost. `toKeptState(n)` takes
+  it in any case, unless more than `n` changes would be lost.
 - **Another upgrade during a trial:** the actor still keeps its oldest state.
 - **A third version that waits while the new code fails for good:** it comes before the old
   code. The actor starts again on it, with its last committed state, and the trial goes on.
@@ -302,7 +303,13 @@ atto-deploy release --service shop --from old/shop.atto --source shop.atto --com
   version again only when the traffic changes, and counts as `candidate_unhealthy` until
   then. `--actor-trial-receives=100` and `--actor-trial-ms=60000` say when a version has
   proven itself. With both 0 there is no trial, and such an actor ends.
-- **Actors that started on the new version:** they have no earlier code to go back to.
+- **Back to the state from before the upgrade:** `atto-deploy rollback --lose-changes N` gives
+  every actor exactly that state, also if the version declares no way back. If one of them has
+  changed its state more than `N` times since, or is switching at that moment, nothing
+  changes. It also works after a plain `rollback`, until the old version has proven itself.
+  Ordinary actors of compiled programs only; saved actors and HTTP workers refuse it.
+- **Actors that started on the new version:** they have no earlier code to go back to, unless
+  the operator moves them. Then they keep their present state.
 - **Refused by `stage`:** an actor with other start values, a state that cannot be carried
   over, and a version that uses an actor which the program does not have or has with other
   messages or start values.
