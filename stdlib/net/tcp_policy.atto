@@ -37,17 +37,6 @@ define module tcp_policy as
     return active >= 0 && active < max_active && pending >= 0 && pending < max_pending;
   }
 
-<<<<<<< HEAD
-pub fnc tcp_next_chunk(int remaining, int available_credit, int operation_limit): int {
-  if remaining <= 0 then return 0; fi
-  if available_credit <= 0 then return 0; fi
-  if tcp_io_request_valid(operation_limit) == false then return 0; fi
-  let candidate: int = remaining;
-  if candidate > operation_limit then set candidate <- operation_limit; fi
-  if candidate > available_credit then set candidate <- available_credit; fi
-  return candidate;
-}
-=======
   // -1 invalid, 0 nothing to read yet, 1 data, 2 end of the stream, 3 cancelled
   // before anything was read. After the end of the stream, writing may still work.
   pub fnc tcp_read_state(int bytes_read, bool eof, bool cancelled): int {
@@ -61,7 +50,6 @@ pub fnc tcp_next_chunk(int remaining, int available_credit, int operation_limit)
     if cancelled do return 3; fi
     return 0;
   }
->>>>>>> origin/main
 
   // A write may commit fewer bytes than requested. Cancelling does not undo them.
   pub fnc tcp_write_progress_valid(int requested, int committed): bool {
