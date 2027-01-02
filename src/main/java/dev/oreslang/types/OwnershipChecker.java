@@ -2233,7 +2233,10 @@ public final class OwnershipChecker {
         }
     }
 
-    /** A literal, None, or a variant built from these: making it runs no code that could stop or look. */
+    /**
+     * A literal, None, a new empty array, a local that is given away, or a variant built from
+     * these: making it runs no code that could stop or look.
+     */
     private boolean cannotFail(Ast.Expr written) {
         Ast.Expr source = arrowOperand(written);
         Ast.Expr value = source == null ? written : source;
@@ -2242,6 +2245,13 @@ public final class OwnershipChecker {
                 || value instanceof Ast.MemberExpr && nominalEnums.caseOrNull(value) != null
                 || value instanceof Ast.CallExpr call && nominalEnums.caseOrNull(call.callee()) != null
                         && call.arguments().stream().allMatch(this::cannotFail)
+                || value instanceof Ast.CallExpr sum && sum.callee() instanceof Ast.NameExpr variant
+                        && Set.of("Some", "Ok", "Err").contains(variant.name()) && sum.arguments().size() == 1
+                        && cannotFail(sum.arguments().getFirst())
+                || value instanceof Ast.RuntimeCallExpr given && given.operation().equals("take")
+                        && given.arguments().size() == 1 && given.arguments().getFirst() instanceof Ast.NameExpr
+                || value instanceof Ast.NewExpr made && made.type().name().equals("Array")
+                        && made.arguments().isEmpty() && classes.get("Array") == null
                 || value instanceof Ast.ObjectExpr fields && fields.fields().stream()
                         .allMatch(field -> !field.spread() && cannotFail(field.value()));
     }
