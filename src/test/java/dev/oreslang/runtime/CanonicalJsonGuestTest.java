@@ -70,7 +70,7 @@ final class CanonicalJsonGuestTest {
     }
 
     @Test
-    void actorCannotTreatLocalJsonLookalikeAsLinkedClass() throws Exception {
+    void anActorUsesItsOwnJsonClassAndNotTheLinkedOne() throws Exception {
         Path entry = root.resolve("ambient.atto");
         Files.writeString(entry, """
                 define class Json as
@@ -82,11 +82,15 @@ final class CanonicalJsonGuestTest {
                     return;
                   }
                 end
-                pub fnc main(): void { return; }
+                pub susp fnc main(): void {
+                  val w = spawn Worker();
+                  w.send("{not json");
+                  stop! w;
+                  await w.get_done();
+                  return;
+                }
                 """);
-        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
-                () -> LinkedProgramRunner.validate(entry));
-        assertTrue(failure.getMessage().contains("actor 'Worker'"), failure.getMessage());
+        assertEquals("{not json", run(entry).strip());
     }
 
     @Test
