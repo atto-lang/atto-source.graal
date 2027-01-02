@@ -453,6 +453,8 @@ public final class Parser {
      * clause a guard is lowered in place by SealedActorState.
      */
     private boolean declaresStateAuthority;
+    private boolean serialScalarActor;
+    private SerialValueGuard serialGuard;
 
     /** Plain fields of the actor being parsed. With them, {@code using} only limits the guards of its hook. */
     private List<Ast.FieldDecl> plainActorFields = List.of();
@@ -495,11 +497,11 @@ public final class Parser {
         dev.oreslang.ast.SealedActorState.Guard guard = new dev.oreslang.ast.SealedActorState.Guard(binder, writes);
         try {
             if (!statementPosition) {
-                if (writes || check(LBRACE)) {
+                if (writes && !check(LBRACE)) {
                     throw error(open, "ACTOR_STATE_GUARD: only critical-read |" + binder
-                            + "| -> expression yields a value");
+                            + "| -> expression, or a block that ends with return, yields a value");
                 }
-                Ast.Expr value = guard.value(parseExpression());
+                Ast.Expr value = check(LBRACE) ? guard.valueBlock(parseBlock()) : guard.value(parseExpression());
                 consume(RPAREN, "expected ')' after handle_state callback");
                 return value;
             }
@@ -4659,7 +4661,11 @@ public final class Parser {
                         + "compiler-enforced exhaustiveness and CONTROL dispatch; "
                         + "source handlers are not yet enabled");
             }
-            methods.add(parseMethod(annotations, mods, isAbstract, false));
+            serialScalarActor = prefix.serial() && prefix.transport() == Ast.ActorTransport.GENERIC
+                    && actorKind != Ast.ActorKind.UNTRUSTED && !sealedStateFields.isEmpty()
+                    && sealedStateFields.stream().allMatch(field -> dev.oreslang.runtime.SealedOwnedState.scalar(field.type()));
+            try { methods.add(parseMethod(annotations, mods, isAbstract, false)); }
+            finally { serialScalarActor = false; serialGuard = null; }
         }
 
         consume(terminator, braceStyle
@@ -5512,6 +5518,8 @@ public final class Parser {
                 : validateReturnFirstType(prefixReturnType, annotations);
         Ast.EffectSpec effects = parseCheckedEffects();
         declaresStateAuthority = matchContextualIdentifier("using");
+        serialGuard = serialScalarActor && !declaresStateAuthority && !mods.isStatic && name.equals("receive")
+                ? SerialValueGuard.forMail(params) : null;
         declaredGuards = null;
         if (declaresStateAuthority) {
             annotations = new ArrayList<>(annotations);
@@ -5572,6 +5580,11 @@ public final class Parser {
             body = parseUntil(END);
             consume(END, "expected 'end' after v2 statement method body");
         } else body = parseBlock();
+        if (serialGuard != null && serialGuard.used()) {
+            body = serialGuard.lower(body);
+            annotations = new ArrayList<>(annotations);
+            annotations.add(new Ast.Annotation(dev.oreslang.runtime.SealedScalarState.WRITE_AUTHORITY, List.of()));
+        }
         if (inlineReceiver && !mutableReceiver) {
             // Explicit read-only `self` receiver: field-mutation inference must not upgrade it.
             annotations = new ArrayList<>(annotations);
@@ -14060,6 +14073,11 @@ public final class Parser {
     // factory denial, prelude product lowering or direct-call provenance.
     private Ast.Expr parseOrdinaryCall(Ast.Expr callee, Token.Type terminator, Token callSite) {
         rejectUnsupportedActorFactory(callee);
+        if (serialGuard != null && callee instanceof Ast.NameExpr name && name.name().equals("handle_state")
+                && actorGuardAt(current - 1) && guardWrites(current - 1)) {
+            current += 3; // critical-write
+            return serialGuard.write(parsePipeLambda(false));
+        }
         if (callee instanceof Ast.MemberExpr member && member.receiver() instanceof Ast.NameExpr owner
                 && owner.name().equals("self") && member.member().equals("handle_state")
                 && declaresStateAuthority && matchContextualIdentifier("critical")) {
