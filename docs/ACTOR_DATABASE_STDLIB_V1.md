@@ -9,7 +9,8 @@ integration remain work to be implemented and validated.
 
 ## Packaged imports
 
-- `std/db_pool`: `PoolLimits`, `AdmissionBudget`, `SessionGate` and factories.
+- `atto.alloc/db_pool`: `PoolLimits`, `AdmissionBudget`, `SessionGate` and factories.
+  It is the shared file of atto-common-source. The older name `std/db_pool` still works.
 - `std/actor_persistence`: `WritePlan`, `Cursor` and factories.
 - `std/data_pool`: driver capabilities, pool partitions, retry policy and shard affinity.
 
