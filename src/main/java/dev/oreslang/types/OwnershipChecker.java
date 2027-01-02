@@ -3380,13 +3380,13 @@ public final class OwnershipChecker {
             loopScope.define(loop.bindingName(), item);
             LoopMoves moves = new LoopMoves(before);
             openLoops.push(moves);
-            VarState walked = walkedArray(loop, concreteIterable, elementType, scope);
-            if (walked != null) walked.arrayLoops++;
+            LentPlace walked = walkedArray(loop, concreteIterable, elementType, scope);
+            if (walked != null) lentPlaces.add(walked);
             try {
                 checkLoopBody(loop.body(), loopScope, returnType);
             } finally {
                 openLoops.pop();
-                if (walked != null) walked.arrayLoops--;
+                if (walked != null) lentPlaces.removeLast();
             }
             loopScope.close();
             rejectLoopMoves(before);
@@ -9108,7 +9108,6 @@ public final class OwnershipChecker {
             if (root.immutableBorrows > 0 || root.mutableBorrowed) {
                 throw error(E_BORROW, "cannot assign '" + name.name() + "' while it is borrowed");
             }
-            requireNoArrayLoop(root, name.name());
             return;
         }
         if (target instanceof Ast.MemberExpr member) {
@@ -9250,7 +9249,6 @@ public final class OwnershipChecker {
             if (state.kind != ValueKind.MUT_BORROW && (state.immutableBorrows > 0 || state.mutableBorrowed)) {
                 throw error(E_BORROW, "cannot mutate '" + name.name() + "' while borrowed");
             }
-            requireNoArrayLoop(ownershipRoot(state), name.name());
             return;
         }
         if (receiver instanceof Ast.UnaryExpr unary && unary.operator().equals("&mut")) {
@@ -9524,7 +9522,6 @@ public final class OwnershipChecker {
                     && owner.kind == ValueKind.MUT_BORROW))
                 throw error(E_MUTABILITY, "cannot mutably borrow immutable owner '" + owner.debugName + "'");
             if (root.mutableBorrowed || root.immutableBorrows > 0) throw error(E_BORROW, "cannot mutably borrow '" + owner.debugName + "' while another borrow is active");
-            requireNoArrayLoop(root, owner.debugName);
         } else if (root.mutableBorrowed) {
             throw error(E_BORROW, "cannot immutably borrow '" + owner.debugName + "' while a mutable borrow is active");
         }
@@ -10681,8 +10678,11 @@ public final class OwnershipChecker {
                 && projectionBase(subject) instanceof Ast.NameExpr base ? scope.lookup(base.name()) : null;
     }
 
-    /** The place that an arm reads from, which nothing may replace or move until the arm ends. */
-    private record LentPlace(VarState root, String path) { }
+    /**
+     * The place that an arm reads from, which nothing may replace or move until
+     * the arm ends, or the array that a loop runs over ({@code walked} names its owner).
+     */
+    private record LentPlace(VarState root, String path, String walked) { }
     private final List<LentPlace> lentPlaces = new ArrayList<>();
     /** The fields that the guard of a taking match reads. A later arm may still need them. */
     private Set<VarState> guardedFields = Set.of();
@@ -10695,6 +10695,8 @@ public final class OwnershipChecker {
     private void requireNotLent(VarState root, String path, String action) {
         for (LentPlace lent : lentPlaces) {
             if (lent.root == root && ((lent.path + ".").startsWith(path + ".") || (path + ".").startsWith(lent.path + "."))) {
+                if (lent.walked != null) throw error(E_BORROW, "cannot " + action + " '" + lent.walked + path
+                        + "' while a loop runs over '" + lent.walked + lent.path + "'");
                 throw error(E_BORROW, "cannot " + action + " '" + root.debugName + path
                         + "' while a match reads its fields; use `match take!` to take them");
             }
@@ -10728,7 +10730,7 @@ public final class OwnershipChecker {
             field.kind = ValueKind.IMM_BORROW;
         }
         // A scalar or an ActorRef was copied out, so the arm no longer needs the value.
-        if (reads) lentPlaces.add(new LentPlace(ownershipRoot(source), placePath(subject)));
+        if (reads) lentPlaces.add(new LentPlace(ownershipRoot(source), placePath(subject), null));
         return reads;
     }
 
@@ -12154,19 +12156,14 @@ public final class OwnershipChecker {
 
     /**
      * The array that {@code loop} lends to its body, or null. Elements that are
-     * plain data are copied out, so a loop over them lends nothing. An array in
-     * a field is not covered: its root is the whole object.
+     * plain data are copied out, so a loop over them lends nothing.
      */
-    private VarState walkedArray(Ast.ForOfStmt loop, Ast.TypeRef source, Ast.TypeRef element, Scope scope) {
+    private LentPlace walkedArray(Ast.ForOfStmt loop, Ast.TypeRef source, Ast.TypeRef element, Scope scope) {
         if (loop.asyncIteration() || !Set.of("Array", "List").contains(source.name())
-                || kindOfType(element) == ValueKind.COPY || !(loop.iterable() instanceof Ast.NameExpr array)) return null;
-        VarState state = scope.lookup(array.name());
-        return state == null ? null : ownershipRoot(state);
-    }
-
-    private void requireNoArrayLoop(VarState root, String name) {
-        if (root.arrayLoops > 0)
-            throw error(E_BORROW, "cannot change '" + name + "' while a loop runs over it");
+                || kindOfType(element) == ValueKind.COPY
+                || !(projectionBase(loop.iterable()) instanceof Ast.NameExpr base)) return null;
+        VarState state = scope.lookup(base.name());
+        return state == null ? null : new LentPlace(ownershipRoot(state), placePath(loop.iterable()), base.name());
     }
 
     private void requireUsable(VarState state, String name, boolean write) {
@@ -12188,7 +12185,6 @@ public final class OwnershipChecker {
                 throw error(E_BORROW, "cannot mutate '" + name + "' while mutably borrowed");
             if (root.immutableBorrows > 0)
                 throw error(E_BORROW, "cannot mutate '" + name + "' while immutably borrowed");
-            requireNoArrayLoop(root, name);
         } else if (root.mutableBorrowed && !throughExclusiveView && !reservedReceiverRead) {
             throw error(E_BORROW, "cannot read '" + name + "' while it is mutably borrowed");
         }
@@ -14152,8 +14148,6 @@ public final class OwnershipChecker {
         private List<VarState> linePlanSources = List.of();
         private boolean sourceRequestFuture;
         private int immutableBorrows;
-        /** How many loops are running over this array of objects. Each lends it until the loop ends. */
-        private int arrayLoops;
         private boolean mutableBorrowed;
         private VarState borrowSource;
         private boolean borrowLease;
