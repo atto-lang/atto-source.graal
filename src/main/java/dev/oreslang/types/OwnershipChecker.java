@@ -2738,6 +2738,30 @@ public final class OwnershipChecker {
         checkStatement(stmt, scope, returnType, null);
     }
 
+    /** How the last statement of each body of a try value is used, and what it gave. */
+    private static final class TryValue {
+        private final boolean consuming;
+        private ValueInfo result;
+        private TryValue(boolean consuming) { this.consuming = consuming; }
+    }
+    private final IdentityHashMap<Ast.ExprStmt, TryValue> tryValues = new IdentityHashMap<>();
+
+    /** The same moves and loans as the statement; its last statements hand their values over. */
+    private ValueInfo checkTryValue(Ast.TryExpr tried, Scope scope, boolean consuming) {
+        TryValue value = new TryValue(consuming);
+        List<Ast.ExprStmt> results = tried.results();
+        results.forEach(result -> tryValues.put(result, value));
+        int previousLoopDepth = loopDepth;
+        loopDepth = 0;
+        try {
+            checkStatement(tried.attempt(), scope, Ast.TypeRef.simple("void"));
+        } finally {
+            loopDepth = previousLoopDepth;
+            results.forEach(tryValues::remove);
+        }
+        return value.result;
+    }
+
     // A static value select reuses statement registration, capture and branch
     // checks. Its arm values additionally publish an owned result.
     private void checkStatement(Ast.Stmt stmt, Scope scope, Ast.TypeRef returnType,
@@ -2753,6 +2777,12 @@ public final class OwnershipChecker {
             return;
         }
         loopInRound = null;
+        if (stmt instanceof Ast.ExprStmt last && tryValues.get(last) instanceof TryValue into) {
+            ValueInfo value = checkExpr(last.expression(), scope, into.consuming);
+            requireOwnedDispatchResult(value, "try value");
+            into.result = into.result == null ? value : joinOwnedDispatchResults(into.result, value);
+            return;
+        }
         if (stmt instanceof Ast.BindingStmt binding) {
             checkBinding(binding, scope);
             return;
@@ -3878,6 +3908,15 @@ public final class OwnershipChecker {
             VarState state = scope.lookup(name.name());
             return state != null && state.kind == ValueKind.COPY && state.operatorValue;
         }
+        // A choice between such results is one too. A name may belong to the branch, which has ended.
+        List<Ast.Expr> branches = switch (expr) {
+            case Ast.TryExpr tried -> tried.results().stream().map(Ast.ExprStmt::expression).toList();
+            case Ast.MatchExpr match -> match.arms().stream().map(Ast.MatchValueArm::value).toList();
+            case Ast.ConditionalExpr choice -> List.of(choice.whenTrue(), choice.whenFalse());
+            case null, default -> List.of();
+        };
+        if (!branches.isEmpty())
+            return branches.stream().allMatch(branch -> !(branch instanceof Ast.NameExpr) && operatorValue(branch, scope));
         if (expr instanceof Ast.UnaryExpr unary) return VALUE_OPERATORS.contains(unary.operator());
         return expr instanceof Ast.BinaryExpr binary && VALUE_OPERATORS.contains(binary.valueOperator());
     }
@@ -4842,6 +4881,7 @@ public final class OwnershipChecker {
 
     private ValueInfo checkExpr(Ast.Expr expr, Scope scope, boolean consuming) {
         requireNotWalkedForWriting(expr, scope);
+        if (expr instanceof Ast.TryExpr tried) return checkTryValue(tried, scope, consuming);
         if (expr instanceof Ast.MatchExpr match) {
             Ast.TypeRef scrutineeType = syntacticType(match.subject(), scope);
             boolean recoverableWrite = isTryWriteResult(scrutineeType);
@@ -8222,6 +8262,8 @@ public final class OwnershipChecker {
         if (value instanceof Ast.ConditionalExpr conditional) {
             collectFormattingRoots(conditional.whenTrue(), scope, roots);
             collectFormattingRoots(conditional.whenFalse(), scope, roots);
+        } else if (value instanceof Ast.TryExpr) {
+            throw error(E_UNSUPPORTED, "a try value is not yet admitted directly as a formatting argument; bind it first");
         } else if (value instanceof Ast.MatchExpr match) {
             if (!isCopyType(syntacticType(match.subject(), scope)))
                 collectFormattingRoots(match.subject(), scope, roots);
@@ -10518,6 +10560,8 @@ public final class OwnershipChecker {
         if (expr instanceof Ast.AssignExpr assignment) {
             scanExpr(assignment.target(), locals, outer, recursiveBinding, captures, true);
             scanExpr(assignment.value(), locals, outer, recursiveBinding, captures, false);
+        } else if (expr instanceof Ast.TryExpr tried) {
+            scanStatements(List.of(tried.attempt()), locals, outer, recursiveBinding, captures);
         } else if (expr instanceof Ast.MatchExpr match) {
             scanExpr(
                     match.subject(),
@@ -10901,6 +10945,7 @@ public final class OwnershipChecker {
                 markReturned(choice.whenFalse());
             }
             case Ast.MatchExpr match -> match.arms().forEach(arm -> markReturned(arm.value()));
+            case Ast.TryExpr tried -> tried.results().forEach(result -> markReturned(result.expression()));
             case Ast.CallExpr call when nominalEnums.caseOrNull(call.callee()) != null ->
                     call.arguments().forEach(this::markReturned);
             case Ast.ObjectExpr fields -> fields.fields().forEach(field -> markReturned(field.value()));
@@ -13791,6 +13836,8 @@ public final class OwnershipChecker {
         if (expression instanceof Ast.ConditionalExpr conditional)
             return hasUnprovenCollectionRead(conditional.whenTrue(), scope, depth + 1)
                     || hasUnprovenCollectionRead(conditional.whenFalse(), scope, depth + 1);
+        if (expression instanceof Ast.TryExpr tried)
+            return tried.results().stream().anyMatch(last -> hasUnprovenCollectionRead(last.expression(), scope, depth + 1));
         if (expression instanceof Ast.MatchExpr match)
             return match.arms().stream().anyMatch(arm -> hasUnprovenCollectionRead(arm.value(), scope, depth + 1));
         Ast.TypeRef element = formattingCollectionElement(expression, scope);
@@ -13810,6 +13857,12 @@ public final class OwnershipChecker {
                 return trueBranch;
             }
             return unwrappedMoveProjection(conditional.whenFalse());
+        }
+        if (expression instanceof Ast.TryExpr tried) {
+            for (Ast.ExprStmt last : tried.results()) {
+                Ast.Expr branch = unwrappedMoveProjection(last.expression());
+                if (branch instanceof Ast.MemberExpr || branch instanceof Ast.IndexExpr) return branch;
+            }
         }
         if (expression instanceof Ast.MatchExpr match) {
             for (Ast.MatchValueArm arm : match.arms()) {
@@ -13863,6 +13916,13 @@ public final class OwnershipChecker {
             return strictestCopyPolicy(
                     copyProjectionPolicy(conditional.whenTrue(), scope),
                     copyProjectionPolicy(conditional.whenFalse(), scope));
+        }
+        if (expr instanceof Ast.TryExpr tried) {
+            CopyPolicyProjection result = null;
+            for (Ast.ExprStmt last : tried.results()) {
+                result = strictestCopyPolicy(result, copyProjectionPolicy(last.expression(), scope));
+            }
+            return result;
         }
         if (expr instanceof Ast.MatchExpr match) {
             CopyPolicyProjection result = null;
