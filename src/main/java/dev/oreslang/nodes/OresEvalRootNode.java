@@ -168,9 +168,36 @@ public final class OresEvalRootNode extends RootNode {
             // SourceBoundaryTrace markers. Neither is a host fault by itself.
             // Do not traverse arbitrary cause chains or discard cleanup errors.
             SequenceIndexDenial denial = classifiedSequenceDenial(failure);
-            if (denial == null) throw failure;
-            throw sequenceIndexGuestFailure(denial);
+            if (denial != null) throw sequenceIndexGuestFailure(denial);
+            throw classifyOverflow(failure);
         }
+    }
+
+    // Classify only an escaping guest arithmetic fault, after guest catch/trap
+    // handling. A scheduler wrapper must have no competing cleanup failure.
+    @TruffleBoundary
+    private static RuntimeException classifyOverflow(RuntimeException failure) {
+        Throwable candidate = failure;
+        if (failure.getClass() == java.util.concurrent.CompletionException.class
+                && failure.getSuppressed().length == 0) {
+            candidate = failure.getCause();
+        }
+        if (!(candidate instanceof dev.oreslang.runtime.GuestOrdinaryThrow signal)
+                || signal.getCause() != null
+                || signal.error().abiCode() != dev.oreslang.runtime.GuestErrorValue.arithmeticOverflow().abiCode()) {
+            return failure;
+        }
+        var guest = new CheckedOverflowGuestException(signal.error().diagnostic());
+        for (Throwable trace : signal.getSuppressed()) {
+            if (!(trace instanceof dev.oreslang.runtime.SourceBoundaryTrace)) return failure;
+            guest.addSuppressed(trace);
+        }
+        return guest;
+    }
+
+    private static final class CheckedOverflowGuestException
+            extends com.oracle.truffle.api.exception.AbstractTruffleException {
+        private CheckedOverflowGuestException(String message) { super(message); }
     }
 
     // Throwable.addSuppressed is blocklisted for runtime compilation, so the

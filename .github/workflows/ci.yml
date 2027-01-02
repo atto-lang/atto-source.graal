@@ -67,7 +67,7 @@ jobs:
               -cp "$classpath" dev.oreslang.launcher.OresMain "$1"
           }
           for guest in tests/atto_libraries/{core_cmp,core_mem_align_edges,java_core_cmp_extensions}.atto \
-                       tests/fixtures/alloc_foundations_smoke.atto; do
+                       tests/fixtures/alloc_foundations_smoke.atto tests/fixtures/byte_region_regrowth.atto; do
             status=0
             run_guest "$guest" || status=$?
             test "$status" -eq 42

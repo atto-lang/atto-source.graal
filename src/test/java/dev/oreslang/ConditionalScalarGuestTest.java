@@ -32,8 +32,8 @@ final class ConditionalScalarGuestTest {
                     var guest = Source.newBuilder(OresLanguage.ID, source, name).build();
                     if ("checked_overflow".equals(expected)) {
                         var error = assertThrows(PolyglotException.class, () -> context.eval(guest), name);
-                        assertFalse(error.isInternalError(), name);
-                        assertTrue(error.getMessage().toLowerCase(java.util.Locale.ROOT).contains("overflow"), name);
+                        assertTrue(error.isGuestException(), name);
+                        assertTrue(error.getMessage().contains("ORES_I64_OVERFLOW"), name);
                     } else {
                         assertEquals(Integer.parseInt(expected), context.eval(guest).asInt(), name);
                     }
