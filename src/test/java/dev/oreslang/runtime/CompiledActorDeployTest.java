@@ -134,9 +134,13 @@ final class CompiledActorDeployTest {
         running.process = new ProcessBuilder(command).redirectError(root.resolve("err" + number).toFile()).start();
         processes.add(running);
         var output = new BufferedReader(new InputStreamReader(running.process.getInputStream(), StandardCharsets.UTF_8));
-        Thread.ofPlatform().daemon().start(() -> output.lines().forEach(line -> {
-            synchronized (running) { running.lines.add(line); }
-        }));
+        Thread.ofPlatform().daemon().start(() -> {
+            try {
+                for (String line; (line = output.readLine()) != null; ) synchronized (running) { running.lines.add(line); }
+            } catch (IOException killed) {
+                // The test ends such a program itself.
+            }
+        });
         await(() -> !running.lines().isEmpty());
         return running;
     }
@@ -275,6 +279,60 @@ final class CompiledActorDeployTest {
         }
         assertEquals("none", operator.own("candidate"));
         assertTrue(running.versions().values().stream().allMatch("v1"::equals));
+    }
+
+    @Test void aVersionWithMoreStateTakesAllActorsOrNone() throws Exception {
+        Running running = start(PROGRAM.replace("ROUNDS", "20000"));
+        var operator = running.operator("Cart");
+        Image next = image(PROGRAM.replace("let int total = 0;", "let int total = 0; let int bonus = 7;")
+                .replace("set s.total <- s.total + 1; return s.total;", "set s.total <- s.total + s.bonus - 6; return s.total;")
+                .replace(" v1 ", " v2 "), "Cart");
+        operator.operate(0, "stage", stage(next));
+        operator.operate(1, "canary", "--steps", "50,100", "--samples", "20", "--step-timeout", "30");
+        operator.operate(1, "traffic", "--percent", "50");
+        assertEquals("0", operator.own("on_candidate"));
+        operator.operate(0, "traffic", "--percent", "100");
+        await(() -> running.versions().values().stream().allMatch("v2"::equals));
+        operator.operate(1, "rollback");
+        operator.operate(0, "promote");
+        running.countWithoutGaps();
+    }
+
+    @Test void actorsThatComeAndGoStartOnTheRightVersion() throws Exception {
+        String program = """
+                define actor Short as
+                  state { let int seen = 0; }
+                  init(int first): void using state.write { self.handle_state(critical-write |s| -> { set s.seen <- first; }); }
+                  susp receive(ActorMail<int> mail): void using state.read {
+                    await sleep(2ms);
+                    stdio.println("s" + to_string(self.handle_state(critical-read |s| -> s.seen)) + " v1 " + to_string(mail.value));
+                    return;
+                  }
+                end
+                pub susp fnc main(): int {
+                  for (let int i = 0; i < 1500; set i <- i + 1) {
+                    val short = spawn Short(i);
+                    short.send(1); short.send(2);
+                    stop! short;
+                    await sleep(3ms);
+                  }
+                  return 0;
+                }
+                """;
+        Running running = start(program);
+        var operator = running.operator("Short");
+        Image next = image(program.replace(" v1 ", " v2 "), "Short");
+        operator.operate(0, "stage", stage(next, "--key-argument", "first"));
+        operator.operate(0, "canary", "--steps", "30,100", "--samples", "60", "--step-timeout", "30");
+        assertEquals(next.sha256(), operator.own("stable"));
+        assertTrue(Integer.parseInt(operator.own("members")) < 50, "ended actors are forgotten");
+        int then = running.lines().size();
+        await(() -> running.lines().size() > then + 50);
+        assertTrue(running.lines().getLast().contains(" v2 "));
+        assertTrue(running.process.waitFor(60, TimeUnit.SECONDS));
+        assertEquals(0, running.process.exitValue(), Files.readString(root.resolve("err0")));
+        await(() -> running.lines().size() == 3000);
+        assertEquals(3000, running.lines().stream().map(line -> line.replaceAll(" v[12] ", " ")).distinct().count());
     }
 
     @Test void aRestartedProgramRunsWhatWasPromoted() throws Exception {
