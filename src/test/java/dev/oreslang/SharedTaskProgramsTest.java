@@ -38,7 +38,8 @@ import org.junit.jupiter.params.provider.MethodSource;
  * <li>the wording of refusals, and of the report about a failed cleanup;
  * <li>which of two waiting receives cleans up first when their actor restarts;
  * <li>shorter loops in the programs that keep a thread busy, because this is an interpreter;
- * <li>no variable with the name {@code done}, which is a keyword.
+ * <li>another shared actor need not wait for a long loop, which gives way from time to time here;
+ * <li>a longer wait before {@code stopped-cleanup} is stopped, for a busy machine.
  * </ul>
  */
 // A program that never ends is given up, so that the others still run.
@@ -57,12 +58,6 @@ final class SharedTaskProgramsTest {
     }
 
     static {
-        gap("These non-serial actors still need state access: atto-source.graal#123.",
-                List.of("state authority requires an owning instance method"),
-                "actor-tasks-v1/pass/failures", "actor-tasks-v1/pass/values");
-        gap("A panic still ends the actor before it restarts: atto-source.graal#123.",
-                List.of("terminated: FAILURE [dev.oreslang.nodes.OresEvalRootNode$OresPanic]"),
-                "task-scope-v1/pass/actor-panicked");
         gap("The task cleans up, but SIGTERM still cuts off the receive cleanup: atto-source.java#4371.",
                 List.of("no line 'receive heard' in its place\nexit 143\ntask heard\ntask cleaned\ngone\nwaiting"),
                 "task-scope-v1/pass/cleanup-scopes");
@@ -82,7 +77,7 @@ final class SharedTaskProgramsTest {
                 List.of("no line 'child'", "no line 'cleanup one'", "no line 'waiting'",
                         "no line 'cleaning'"),
                 "task-scope-v1/pass/actor-stopped");
-        gap("handle_state cannot use an ActorRef that is in the state yet.",
+        gap("handle_state cannot read mail.value inside its block yet.",
                 List.of("critical-state body admits only bounded scalar expressions", "state authority requires an owning instance method"),
                 "actor-tasks-v1/pass/sends", "task-scope-v1/pass/actors", "task-scope-v1/pass/isolated",
                 "actor-pools-v1/pass/many");
@@ -101,9 +96,6 @@ final class SharedTaskProgramsTest {
         gap("Accepted here. atto-spec does not say whether a task of an actor can make a channel.",
                 List.of("nothing was thrown"),
                 "actor-tasks-v1/reject/channel");
-        gap("Accepted here: fields outside of state { } are refused in a later step.",
-                List.of("nothing was thrown"),
-                "actor-tasks-v1/reject/plain-field");
         gap("Accepted here: the task takes n. atto-spec wants that refused, or written with take!.",
                 List.of("nothing was thrown"),
                 "task-scope-v1/reject/capture-local");
@@ -113,21 +105,6 @@ final class SharedTaskProgramsTest {
         gap("Accepted here: an untrusted actor gets its own limits without a tenant VM.",
                 List.of("nothing was thrown"),
                 "actor-pools-v1/reject/untrusted");
-        gap("state { } works only in serial actors yet: atto-source.graal#123.",
-                List.of("state authority requires an owning instance method", "'cleanup'"),
-                "actor-tasks-v1/pass/failed", "actor-pools-v1/pass/restarts");
-        gap("A failed actor does not restart yet: atto-source.graal#123.",
-                List.of("ActorFailureSnapshotException", "ActorTerminatedException", "linked mailbox drain incomplete", "no line 'closed'", "no line 'next'"),
-                "actor-tasks-v1/pass/restart-cleanup-panics", "actor-tasks-v1/pass/restart-during-cleanup",
-                "actor-tasks-v1/pass/restart-during-last-cleanup", "actor-tasks-v1/pass/restart-in-finally",
-                "actor-tasks-v1/pass/restart-last", "actor-tasks-v1/pass/restart-panic",
-                "actor-tasks-v1/pass/restart-tasks");
-        gap("A failed actor does not restart yet, and this program then never ends: atto-source.graal#123.",
-                List.of(),
-                "actor-tasks-v1/pass/restart-cleanup-slow");
-        gap("A cancelled task drops a cleanup that already runs: atto-source.graal#123.",
-                List.of("no line 'inner'"),
-                "tasks-v1/pass/cancel-during-cleanup");
     }
 
     static Stream<String> accepted() { return runs(false); }
@@ -254,11 +231,12 @@ final class SharedTaskProgramsTest {
         String name = wanted.getFirst().substring(0, wanted.getFirst().indexOf('='));
         long count = Long.parseLong(wanted.getFirst().substring(name.length() + 1));
         var named = Pattern.compile(Pattern.quote(name) + "(-\\d+)*");
+        var before = Thread.getAllStackTraces().keySet(); // a program that was given up may still have some
         var seen = new java.util.concurrent.atomic.AtomicLong();
         var watcher = Thread.ofPlatform().daemon().start(() -> {
             while (seen.get() < count && !Thread.currentThread().isInterrupted()) {
                 seen.accumulateAndGet(Thread.getAllStackTraces().keySet().stream()
-                        .filter(thread -> named.matcher(thread.getName()).matches()).count(), Math::max);
+                        .filter(thread -> named.matcher(thread.getName()).matches() && !before.contains(thread)).count(), Math::max);
                 java.util.concurrent.locks.LockSupport.parkNanos(10_000_000);
             }
         });
