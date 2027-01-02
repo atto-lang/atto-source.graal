@@ -46,7 +46,7 @@ final class ActorStepMailGuestTest {
                   receive(ActorMail<int> mail): void { stdio.println("sink " + to_string(mail.value)); }
                 end
                 define actor Relay as
-                  let ActorRef<Sink> sink = spawn Sink();
+                  state { let ActorRef<Sink> sink = spawn Sink(); }
                   receive(ActorMail<int> mail): void using state.read {
                     val int n = mail.value;
                     val sink = self.handle_state(critical-read |s| -> s.sink);
@@ -70,7 +70,7 @@ final class ActorStepMailGuestTest {
                   receive(ActorMail<int> mail): void { stdio.println("sink " + to_string(mail.value)); }
                 end
                 define actor Relay as
-                  let ActorRef<Sink> sink = spawn Sink();
+                  state { let ActorRef<Sink> sink = spawn Sink(); }
                   susp receive(ActorMail<int> mail): void using state.read {
                     val int n = mail.value;
                     val sink = self.handle_state(critical-read |s| -> s.sink);
@@ -124,7 +124,7 @@ final class ActorStepMailGuestTest {
                   }
                 end
                 define actor Relay as
-                  let ActorRef<Sink> sink = spawn Sink();
+                  state { let ActorRef<Sink> sink = spawn Sink(); }
                   susp receive(ActorMail<int> mail): void using state.read {
                     val int n = mail.value;
                     val sink = self.handle_state(critical-read |s| -> s.sink);
@@ -156,7 +156,7 @@ final class ActorStepMailGuestTest {
                   }
                 end
                 define actor Relay as
-                  let ActorRef<Sink> sink = spawn Sink();
+                  state { let ActorRef<Sink> sink = spawn Sink(); }
                   susp receive(ActorMail<int> mail): void using state.read {
                     val int n = mail.value;
                     val sink = self.handle_state(critical-read |s| -> s.sink);
@@ -188,7 +188,7 @@ final class ActorStepMailGuestTest {
                   }
                 end
                 define actor Relay as
-                  let ActorRef<Sink> sink = spawn Sink();
+                  state { let ActorRef<Sink> sink = spawn Sink(); }
                   susp receive(ActorMail<int> mail): void using state.read {
                     val int k = mail.value;
                     val sink = self.handle_state(critical-read |s| -> s.sink);
