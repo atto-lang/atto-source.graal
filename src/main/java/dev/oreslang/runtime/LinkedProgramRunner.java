@@ -1012,6 +1012,14 @@ public final class LinkedProgramRunner {
                         "ores.std cannot import Java host classes: "
                                 + importPath + " -> " + imported.path());
             }
+            if (CoreLibrarySources.isLayeredLibraryImport(imported.path())) {
+                CoreLibrarySources.Layer layer = CoreLibrarySources.libraryUnit(imported.path()).layer();
+                if (!CoreLibrarySources.layerMayDependOn(CoreLibrarySources.Layer.STD, layer)) {
+                    throw new IllegalArgumentException("compiler-owned atto.std modules may not depend on atto."
+                            + layer.label() + "/*: " + id + " -> " + imported.path());
+                }
+                continue;
+            }
             if (CoreLibrarySources.isStdImport(imported.path())) {
                 CoreLibrarySources.unitId(imported.path());
                 continue;
@@ -1027,7 +1035,11 @@ public final class LinkedProgramRunner {
 
         units.put(id, mixed);
         for (Ast.ImportDecl imported : program.imports()) {
-            if (CoreLibrarySources.isStdImport(imported.path())) {
+            if (CoreLibrarySources.isLayeredLibraryImport(imported.path())) {
+                CoreLibrarySources.LibraryUnit library = CoreLibrarySources.libraryUnit(imported.path());
+                recordImportResolution(importResolutions, id, imported.path(), library.unitId());
+                collectLayeredLibraryClosure(library, units, importResolutions, budget, depth + 1);
+            } else if (CoreLibrarySources.isStdImport(imported.path())) {
                 String targetId = CoreLibrarySources.unitId(imported.path());
                 recordImportResolution(importResolutions, id, imported.path(), targetId);
                 collectStdImportClosure(imported.path(), units, importResolutions,
