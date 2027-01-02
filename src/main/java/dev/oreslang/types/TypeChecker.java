@@ -252,9 +252,11 @@ public final class TypeChecker {
             java.util.Collections.newSetFromMap(new IdentityHashMap<>());
 
     private boolean supportsLexicalPun(Ast.NamedArgExpr named, Env env) {
-        // String literals have a checked type even without a numeric width witness.
+        // Inferred literals and concrete non-Pair locals have a checked lexical type.
         Env.Binding local = env.lookup(named.name());
-        return (local != null && isStringLike(local.type))
+        return (local != null && (isStringLike(local.type) || local.type == Primitive.BOOL
+                || local.type instanceof Types.BoolLiteral
+                || (local.type instanceof Types.Named type && !type.name().equals("Pair"))))
                 || DirectNamedCallV1.supportsLexicalPunType(strictSourceRef(named.value(), env));
     }
 
