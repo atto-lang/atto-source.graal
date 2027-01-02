@@ -4954,8 +4954,8 @@ public final class ActorRuntime implements AutoCloseable {
         }
     }
 
-    /** Runtime bound on one source actor checkpoint. */
-    static final int MAX_SOURCE_CHECKPOINT_BYTES = 1 << 20;
+    /** Runtime bound on the state that one live upgrade moves. A stored checkpoint has at most 1 MiB. */
+    static final int MAX_SOURCE_CHECKPOINT_BYTES = 1 << 26;
 
     public interface ActorContext<M> {
         ActorRef<M> self();
@@ -11473,6 +11473,14 @@ public final class ActorRuntime implements AutoCloseable {
         if (cell != null && (cell.ref == ref || cell.ref.generation() == ref.generation())) cell.endTrial(cell.trial);
     }
 
+    /** How many steps have changed the actor's state since its upgrade went on trial, or -1 if it keeps no earlier state. */
+    long changesOnTrial(ActorRef<?> ref) {
+        ActorCell<?> cell = actors.get(ref.id());
+        if (cell == null || cell.ref != ref && cell.ref.generation() != ref.generation()) return -1;
+        var onTrial = cell.trial;
+        return onTrial == null ? -1 : onTrial.changes;
+    }
+
     /**
      * Hot-upgrade one actor incarnation (spec chapter 27, section 3): keep its
      * identity and refs, drain generation N, then switch code, and optionally
@@ -14358,8 +14366,8 @@ public final class ActorRuntime implements AutoCloseable {
         private final ActorCodeExecutor code;
         private final CarriedState state;
         private final Predicate<Object> reads;
-        /** Steps that have changed the state since. Own turn only. */
-        private long changes;
+        /** Steps that have changed the state since. Written in the actor's own turn only. */
+        private volatile long changes;
         // Since the present code was installed or last failed. Guarded by lifecycleLock.
         private int receives;
         private long since = System.nanoTime();
@@ -15294,7 +15302,8 @@ public final class ActorRuntime implements AutoCloseable {
                 requireCompatibleSourceCandidate(previous, candidate);
                 Objects.requireNonNull(previousState, "source actor state");
                 boolean returns = onTrial != null && returnsToKept(candidate);
-                exact = returns && !changedOnTrial(onTrial);
+                exact = returns && (!changedOnTrial(onTrial) || pending.plan.wantsKept && onTrial.changes <= pending.plan.mayLose);
+                if (exact) pending.lostChanges = onTrial.changes;
                 if (!exact) {
                     try {
                         before = checkpointOf(previous, previousState, sourceContext);
