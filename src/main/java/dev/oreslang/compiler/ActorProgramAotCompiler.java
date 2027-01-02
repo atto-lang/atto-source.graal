@@ -206,7 +206,7 @@ public final class ActorProgramAotCompiler {
                 || !actor.parents().isEmpty() || !actor.interfaces().isEmpty() || !actor.genericParameters().isEmpty()
                 || !actor.annotations().isEmpty())
             throw unsupported("unsupported kind of actor " + name);
-        if (!actor.fields().isEmpty()) throw unsupported("fields of " + name + " outside its state { } block");
+        if (!actor.fields().isEmpty()) throw unsupported("fields of " + name + " outside its state { } block, or in one that no handle_state uses");
         if (actor.constructor() != null) throw unsupported("constructor of actor " + name + "; use init");
         if (!actor.migrations().isEmpty()) throw unsupported("upgrade blocks of " + name);
         if (actor.actorMessageContract().declared()) throw unsupported("message contract of " + name);

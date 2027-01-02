@@ -388,6 +388,36 @@ final class CompiledActorDeployTest {
         await(() -> running.lines().getLast().startsWith("v6 "));
     }
 
+    /** About twenty are always finishing their last messages, so each change of the traffic meets some. */
+    @Test void actorsThatAreEndingSayNothingAboutTheNewVersion() throws Exception {
+        String program = """
+                define actor Ending as
+                  susp receive(ActorMail<int> mail): void {
+                    await sleep(60ms);
+                    stdio.println("v1 " + to_string(mail.value));
+                    return;
+                  }
+                end
+                pub susp fnc main(): int {
+                  for (let int i = 0; i < 20000; set i <- i + 1) {
+                    val ending = spawn Ending();
+                    ending.send(i);
+                    stop! ending;
+                    await sleep(3ms);
+                  }
+                  return 0;
+                }
+                """;
+        Running running = start(program);
+        var operator = running.operator("Ending");
+        await(() -> running.lines().size() > 10);
+        for (int round = 0; round < 3; round++) {
+            operator.operate(0, "stage", stage(image(program.replace("v1 ", "v" + (round + 2) + " "), "Ending")));
+            operator.operate(0, "canary", "--steps", "50,100", "--samples", "20", "--step-timeout", "20");
+        }
+        await(() -> running.lines().getLast().startsWith("v4 "));
+    }
+
     @Test void aRestartedProgramRunsWhatWasPromoted() throws Exception {
         Path store = Files.createDirectory(root.resolve("store"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
         Image next = image(PROGRAM.replace(" v1 ", " v2 "), "Cart");
