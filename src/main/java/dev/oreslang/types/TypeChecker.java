@@ -217,6 +217,8 @@ public final class TypeChecker {
     // An exact fresh receiver or a compiler-owned closed nominal graph
     // proves a method slot's source return width.
     private boolean closedAotNominals;
+    /** The source being checked, or null. Only a library file may use a name of HostOperations. */
+    private String unitId;
     private final IdentityHashMap<Ast.CallExpr, String> checkedFreshMethodWidths =
             new IdentityHashMap<>();
     private final IdentityHashMap<Ast.Expr, Env> checkedAotBuiltinIntScopes = new IdentityHashMap<>();
@@ -1199,6 +1201,19 @@ public final class TypeChecker {
             Map<String, Ast.FunctionDecl> linkedImportFunctions,
             boolean strictAttoEquality, boolean checkedI64Arithmetic,
             boolean linkedSuspendingStdio, boolean linkedRequestEffects, boolean closedAotNominals) {
+        return checkTypesWithLinkedMetadataWithDiagnostics(program, linkedClasses, linkedAliases,
+                linkedContracts, linkedModules, linkedImportFunctions, strictAttoEquality, checkedI64Arithmetic,
+                linkedSuspendingStdio, linkedRequestEffects, closedAotNominals, null);
+    }
+
+    public static TypeCheckResult checkTypesWithLinkedMetadataWithDiagnostics(
+            Ast.Program program, Map<String, Ast.ClassDecl> linkedClasses,
+            Map<String, Map<String, Ast.TypeAliasDecl>> linkedAliases,
+            Map<String, Ast.InterfaceDecl> linkedContracts,
+            Map<String, Ast.ModuleDecl> linkedModules,
+            Map<String, Ast.FunctionDecl> linkedImportFunctions,
+            boolean strictAttoEquality, boolean checkedI64Arithmetic,
+            boolean linkedSuspendingStdio, boolean linkedRequestEffects, boolean closedAotNominals, String unitId) {
         if (closedAotNominals && (!strictAttoEquality || linkedSuspendingStdio)) {
             throw new IllegalArgumentException("closed nominal provenance requires a strict offline AOT graph");
         }
@@ -1244,7 +1259,7 @@ public final class TypeChecker {
         ThreadUseChecker.check(program);
         return withExtensionCalls(program, lowered -> checkLinkedOnce(lowered, linkedClasses, linkedAliases,
                 linkedContracts, linkedModules, linkedImportFunctions, strictAttoEquality, checkedI64Arithmetic,
-                linkedSuspendingStdio, linkedRequestEffects, closedAotNominals));
+                linkedSuspendingStdio, linkedRequestEffects, closedAotNominals, unitId));
     }
 
     private static Attempt checkLinkedOnce(
@@ -1254,8 +1269,9 @@ public final class TypeChecker {
             Map<String, Ast.ModuleDecl> linkedModules,
             Map<String, Ast.FunctionDecl> linkedImportFunctions,
             boolean strictAttoEquality, boolean checkedI64Arithmetic,
-            boolean linkedSuspendingStdio, boolean linkedRequestEffects, boolean closedAotNominals) {
+            boolean linkedSuspendingStdio, boolean linkedRequestEffects, boolean closedAotNominals, String unitId) {
         TypeChecker checker = new TypeChecker();
+        checker.unitId = unitId;
         checker.strictAttoEquality = strictAttoEquality;
         checker.nominalEnums = NominalEnumRegistry.forProgram(program);
         checker.checkedI64Arithmetic = checkedI64Arithmetic || strictAttoEquality;
@@ -1770,7 +1786,10 @@ public final class TypeChecker {
             for (String name : ImportRules.exposedBindings(imported)) {
                 // An explicit import alias may not redirect a compiler-owned
                 // ADT constructor/type to a user package or host interop symbol.
-                if (CoreTypeRegistry.protectedIdentity(name)) {
+                // A module called decimal leaves the type decimal alone.
+                boolean moduleBesideScalar = imported.kind() == Ast.ImportKind.MODULE
+                        && CoreTypeRegistry.scalarType(name);
+                if (CoreTypeRegistry.protectedIdentity(name) && !moduleBesideScalar) {
                     throw new IllegalArgumentException("E_PRELUDE_SPOOF: explicit import cannot "
                             + "rebind compiler-owned prelude identity '" + name + "'");
                 }
@@ -1786,6 +1805,7 @@ public final class TypeChecker {
                         && dev.oreslang.stdlib.CoreLibrarySources.isStdImport(imported.path())
                         && imported.names().contains(name);
                 if (localNames.contains(name) && !stdModuleShadowsBuiltin
+                        && !(moduleBesideScalar && !userDeclaredNames.contains(name))
                         && !(imported.kind() == Ast.ImportKind.FUNCTION
                                 && !imported.wildcard()
                                 // An explicit alias is a declaration of that name.
@@ -1938,6 +1958,7 @@ public final class TypeChecker {
             currentLexicalModule = module.name();
             try {
                 validateModuleValueNamespace(module);
+                requirePublicEnums(program, module);
                 checkModuleAdherence(module);
                 for (Ast.Decl decl : module.declarations()) {
                     if (decl instanceof Ast.FunctionDecl fn) checkFunction(module.name(), fn);
@@ -2011,6 +2032,20 @@ public final class TypeChecker {
                         if (visited.add(callee)) pending.addLast(callee);
                     }
                 }
+            }
+        }
+    }
+
+    /** Inside the module the name is one token, so only the other modules can write `paint.Color` this way. */
+    private static void requirePublicEnums(Ast.Program program, Ast.ModuleDecl module) {
+        if (module.name().equals(Parser.ROOT_MODULE)) return;
+        Set<String> hidden = dev.oreslang.compiler.ImportedMemberScan.privateEnums(module);
+        for (Ast.ModuleDecl other : hidden.isEmpty() ? List.<Ast.ModuleDecl>of() : program.modules()) {
+            if (other == module) continue;
+            String used = dev.oreslang.compiler.ImportedMemberScan.firstReference(other, module.name(), hidden);
+            if (used != null) {
+                throw new IllegalArgumentException("module '" + module.name() + "' does not export '" + used
+                        + "'; it is private to that module");
             }
         }
     }
@@ -3321,6 +3356,11 @@ public final class TypeChecker {
                 return call.arguments().stream()
                         .anyMatch(value -> fieldInitializerMaySuspend(value, scalarInitializerArgs));
             }
+            if (call.callee() instanceof Ast.NameExpr variant && Set.of("Some", "Ok", "Err").contains(variant.name())
+                    && isCoreSumName(variant, scalarInitializerArgs)) {
+                return call.arguments().stream()
+                        .anyMatch(value -> fieldInitializerMaySuspend(value, scalarInitializerArgs));
+            }
             return !isConstructorSafeScalarCall(call, scalarInitializerArgs);
         }
         if (expr instanceof Ast.NewExpr created) {
@@ -3409,9 +3449,16 @@ public final class TypeChecker {
             // value leaves in this lexical frame. Otherwise runtime name
             // resolution can bind a global, imported, host or module value,
             // which has no transitive eager-initializer effect proof.
+            if (name.name().equals("None") && isCoreSumName(name, scalarInitializerArgs)) return false;
             return scalarInitializerArgs.lookup(name.name()) == null;
         }
         return !(expr instanceof Ast.LiteralExpr || expr instanceof Ast.LambdaExpr);
+    }
+
+    /** Some, None, Ok or Err as the language means it, not a name that the program declares or imports. */
+    private boolean isCoreSumName(Ast.NameExpr name, Env env) {
+        return env.lookup(name.name()) == null && !importedValues.contains(name.name())
+                && functions.get(name.name()) == null;
     }
 
     /** Only direct primitive runtime tag checks are bounded during initialization. */
@@ -4268,6 +4315,10 @@ public final class TypeChecker {
     /** Compiler-injected prelude products (Error, Pair, Entry) are not user siblings. */
     public static boolean isPreludeClass(Ast.ClassDecl klass) {
         return hasClassMarker(klass, "$Prelude");
+    }
+
+    private static boolean isBuiltInPair(Ast.ClassDecl klass) {
+        return isPreludeClass(klass) && klass.fields().size() == 2 && klass.genericParameters().size() == 1;
     }
 
     private void rejectUnimportedClassNamespace(Ast.ClassDecl target) {
@@ -5185,6 +5236,11 @@ public final class TypeChecker {
                     sourceType = strictNominalResult(call, env);
                 if (sourceType == null) sourceType = inferredBorrowSource;
                 if (sourceType == null && closedAotNominals) sourceType = closedAotNominalSource(actual);
+                if (sourceType == null && binding.initializer() instanceof Ast.NewExpr made
+                        && findClass(made.type().name()) instanceof Ast.ClassDecl pair && isBuiltInPair(pair)) {
+                    Ast.TypeRef source = strictSourceRef(made, env);
+                    if (!source.inferArguments()) sourceType = source;
+                }
                 if (sourceType == null) {
                     String inferred = strictNumericSource(binding.initializer(), env);
                     if (inferred != null) sourceType = Ast.TypeRef.simple(inferred);
@@ -6065,6 +6121,7 @@ public final class TypeChecker {
                 throw new IllegalArgumentException("E_UNBOUND: '" + name.name()
                         + "' is an extension method, not a function; call it on a value");
             }
+            if (dev.oreslang.runtime.HostOperations.isName(name.name())) return new Named("$" + name.name(), List.of());
             throw new UnresolvedValueDiagnostic(name.name());
         }
         if (expr instanceof Ast.AssignExpr assignment) {
@@ -6258,6 +6315,11 @@ public final class TypeChecker {
             }
             requireReadonlyCapabilityPreserved(value, targetType, "assignment to " + where);
             requireAssignable(value, targetType, "assignment to " + where);
+            if (assignment.value() instanceof Ast.RuntimeCallExpr arrow
+                    && arrow.operation().equals("$binding_transfer") && arrow.arguments().size() == 1) {
+                Ast.CheckedArrowValue.record(arrow.arguments().getFirst(),
+                        targetType instanceof Primitive plain && plain != Primitive.VOID && plain != Primitive.NULL);
+            }
             for (Type slot : dynamicFixedSlots) {
                 requireReadonlyCapabilityPreserved(value, slot, "dynamic indexed target assignment");
                 requireAssignable(value, slot, "dynamic indexed target assignment");
@@ -9447,6 +9509,9 @@ public final class TypeChecker {
                     default -> throw new IllegalArgumentException(
                             "unknown QueuePop member '" + member.member() + "'");
                 };
+            }
+            if (sumReceiver instanceof Named host && host.name().startsWith("$host_")) {
+                return hostOperation(host.name().substring(1), member.member());
             }
             Type ioMember = builtinIoMember(sumReceiver, member.member());
             if (ioMember != null) return ioMember;
@@ -13288,6 +13353,19 @@ public final class TypeChecker {
         return actorClass;
     }
 
+    private Type hostOperation(String host, String operation) {
+        if (!dev.oreslang.runtime.HostOperations.mayUse(host, unitId)) {
+            throw dev.oreslang.runtime.HostOperations.refused(host, operation);
+        }
+        return switch (host + "." + operation) {
+            case "host_fs.read_text" -> new Function(List.of(Primitive.STRING),
+                    new Named("Future", List.of(Primitive.STRING)));
+            case "host_fs.write_text" -> new Function(List.of(Primitive.STRING, Primitive.STRING),
+                    new Named("Future", List.of(Primitive.VOID)));
+            default -> throw new IllegalArgumentException("unknown host operation " + host + "." + operation);
+        };
+    }
+
     private static Type builtinIoMember(Type receiver, String name) {
         if (!(receiver instanceof Named named)) return null;
         if (named.name().equals("ByteBuffer")) {
@@ -14894,6 +14972,8 @@ public final class TypeChecker {
             if (args == null) {
                 throw new IllegalArgumentException("constructor " + constructor.constructor() + " is not valid for " + subject);
             }
+            // `Ok(_)` also names the success of a Result without a value; there is nothing to bind.
+            if (isVoidOk(constructor, named)) return;
             if (args.size() != constructor.arguments().size()) {
                 throw new IllegalArgumentException("constructor pattern " + constructor.constructor()
                         + " expects " + args.size() + " argument(s), got " + constructor.arguments().size());
@@ -14904,6 +14984,14 @@ public final class TypeChecker {
             return;
         }
         throw new IllegalArgumentException("unsupported pattern " + pattern);
+    }
+
+    /** `Ok()` or `Ok(_)` for a `Result<void, E>`. */
+    private static boolean isVoidOk(Ast.ConstructorPattern pattern, Named subject) {
+        return pattern.constructor().equals("Ok") && subject.name().equals("Result")
+                && subject.arguments().size() == 2 && subject.arguments().getFirst() == Primitive.VOID
+                && (pattern.arguments().isEmpty() || pattern.arguments().size() == 1
+                        && pattern.arguments().getFirst() instanceof Ast.WildcardPattern);
     }
 
     private Record structuralPatternShape(
@@ -15312,8 +15400,7 @@ public final class TypeChecker {
             boolean unitOk = false;
             for (Ast.Pattern pattern : patterns) {
                 if (!(pattern instanceof Ast.ConstructorPattern ctor)) continue;
-                if (ctor.constructor().equals("Ok") && ctor.arguments().isEmpty()
-                        && named.arguments().get(0) == Primitive.VOID) unitOk = true;
+                if (isVoidOk(ctor, named)) unitOk = true;
                 if (ctor.arguments().size() != 1) continue;
                 if (ctor.constructor().equals("Ok")) okPayloads.add(ctor.arguments().getFirst());
                 if (ctor.constructor().equals("Err")) errPayloads.add(ctor.arguments().getFirst());
@@ -17204,7 +17291,14 @@ public final class TypeChecker {
             return declared;
         }
         if (expr instanceof Ast.CallExpr call) return strictNominalResult(call, env);
-        if (expr instanceof Ast.NewExpr object) return object.type();
+        if (expr instanceof Ast.NewExpr object) {
+            Ast.ClassDecl made = object.type().inferArguments() ? findClass(object.type().name()) : null;
+            if (made == null || !isBuiltInPair(made) || object.arguments().size() != 2) return object.type();
+            // `x := 42` has the width of its value.
+            String width = strictNumericSource(object.arguments().get(1), env);
+            return width == null ? object.type()
+                    : new Ast.TypeRef(object.type().name(), List.of(Ast.TypeRef.simple(width)), false);
+        }
         if (expr instanceof Ast.CastExpr cast) return cast.targetType();
         if (expr instanceof Ast.MemberExpr member) {
             String recordWidth = strictRecordFieldWidths(member.receiver(), env).get(member.member());
@@ -17250,6 +17344,8 @@ public final class TypeChecker {
             // Resolve only its declared field, with no method-return inference.
             Ast.ClassDecl klass = receiver == null ? exactNewClass(member.receiver(), env)
                     : findClass(receiver.name());
+            if (klass != null && isBuiltInPair(klass) && member.member().equals("value")
+                    && receiver != null && receiver.arguments().size() == 1) return receiver.arguments().getFirst();
             if (klass == null || !klass.genericParameters().isEmpty()) return null;
             for (Ast.FieldDecl field : klass.fields()) {
                 if (field.name().equals(member.member())) return field.type();
@@ -21727,13 +21823,16 @@ public final class TypeChecker {
      * same spelling. Ordinary user Error classes remain legal as values.
      * The internal $Prelude marker is compiler-owned in parsed source; this
      * check is not authentication for an arbitrary host-constructed AST.
-     * Imported/qualified/generic ancestry requires separate linker evidence.
+     * Imported and generic ancestry requires separate linker evidence.
      */
     private boolean isErrorType(Type type) {
         if (!(type instanceof Named named) || !named.arguments().isEmpty()) return false;
         Ast.ClassDecl root = classes.get("__root__.Error");
         if (root == null || !isPreludeClass(root)
                 || !"__root__".equals(classOwners.get(root))) return false;
+        Ast.ClassDecl declared = findClass(named.name());
+        if (declared != null && !"__root__".equals(classOwners.get(declared)))
+            return descendsFromError(declared, root, java.util.Collections.newSetFromMap(new IdentityHashMap<>()));
         try {
             NominalErrorProof.requireNominalError(Ast.TypeRef.simple(named.name()), root, ref -> {
                 Ast.ClassDecl resolved = findClass(ref.name());
@@ -21746,6 +21845,23 @@ public final class TypeChecker {
         } catch (IllegalArgumentException invalidOrUnresolved) {
             return false;
         }
+    }
+
+    /** A class that a module of this source declares, with parents found from that module. */
+    private boolean descendsFromError(Ast.ClassDecl klass, Ast.ClassDecl root, Set<Ast.ClassDecl> path) {
+        if (klass == root) return true;
+        if (classOwners.get(klass) == null || linkedClassNames.containsKey(klass)
+                || klass.actorKind() != Ast.ActorKind.NONE || !klass.genericParameters().isEmpty()
+                || !path.add(klass)) return false;
+        boolean found = false;
+        for (Ast.TypeRef parentRef : klass.parents()) {
+            if (parentRef.name().equals("Object")) continue;
+            Ast.ClassDecl parent = resolveClassParent(parentRef, klass);
+            if (parent == null) return false;
+            found |= descendsFromError(parent, root, path);
+        }
+        path.remove(klass);
+        return found;
     }
 
     private boolean definitelyReturns(List<Ast.Stmt> body) {
