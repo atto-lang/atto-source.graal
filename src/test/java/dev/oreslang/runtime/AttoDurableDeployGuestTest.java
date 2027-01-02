@@ -239,8 +239,9 @@ final class AttoDurableDeployGuestTest {
         } else {
             Map<String, String> option = IntStream.range(0, options.length / 2).boxed().collect(Collectors.toMap(i -> options[2 * i], i -> options[2 * i + 1]));
             String epoch = field(ask("inspect"), "epoch");
+            String changes = option.get("--lose-changes");
             List<String> request = new ArrayList<>(List.of(switch (verb) {
-                case "rollback" -> "traffic";
+                case "rollback" -> changes == null ? "traffic" : "restore";
                 case "canary" -> "canary-start";
                 default -> verb;
             }, "counters"));
@@ -249,7 +250,7 @@ final class AttoDurableDeployGuestTest {
             switch (verb) {
                 case "stage" -> request.addAll(List.of(option.get("--sha256"), option.get("--image")));
                 case "traffic" -> request.add(option.get("--percent") + "00");
-                case "rollback" -> request.add("0");
+                case "rollback" -> request.add(changes == null ? "0" : changes);
                 case "canary" -> request.addAll(List.of(Arrays.stream(option.get("--steps").split(",")).map(step -> step + "00").collect(Collectors.joining(",")),
                         option.get("--samples") + "," + option.get("--step-timeout") + "000,0"));
                 default -> { }
@@ -790,6 +791,10 @@ final class AttoDurableDeployGuestTest {
         }
         assertEquals("host", field(ask("inspect"), "stable"));
         assertEquals("none", field(ask("inspect"), "candidate"));
+        // What no saved actor keeps cannot come back. Nothing changes, and the operator learns why.
+        String epoch = field(ask("inspect"), "epoch"), refusal = operate(1, "rollback", "--lose-changes", "5");
+        assertTrue(refusal.contains("saved actors keep no state from before an upgrade"), refusal);
+        assertEquals(epoch, field(ask("inspect"), "epoch"));
     }
 
     @Test void onlyAnUnusedPathInAPrivateFolderIsTaken() throws Exception {
