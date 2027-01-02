@@ -86,6 +86,37 @@ and an owner that was replaced would take the key back.
 drops the message it stopped on. After a host restarts, call `RETRY` for the keys
 that may have unfinished messages; any other key starts with its next message.
 
+## Watching it
+
+`table.report(20)` says how the table is doing: how many keys are in memory, which keys
+stopped and why (here the first 20), how many messages wait to run and how many outputs to be
+delivered, what each node did, how long the saves take, and why old IDs could not be removed,
+if so. It counts in the store, so ask every few seconds and not for every message.
+
+`openMetrics()` gives the numbers as text that Prometheus and others read. Serve it from the
+host's own HTTP server:
+
+```java
+server.createContext("/metrics", exchange -> {
+    byte[] text = table.report(0).join().openMetrics().getBytes(UTF_8);
+    exchange.getResponseHeaders().set("Content-Type", "application/openmetrics-text; version=1.0.0; charset=utf-8");
+    exchange.sendResponseHeaders(200, text.length);
+    try (var out = exchange.getResponseBody()) { out.write(text); }
+});
+```
+
+| Watch | It means |
+|---|---|
+| `atto_durable_keys_stopped` above 0 | Keys wait for `resume`. `report` has their names and reasons |
+| `atto_durable_messages_waiting` keeps growing | Messages arrive faster than they run, or their keys stopped, or no process has the shard |
+| `atto_durable_outputs_waiting` above 0 for long | The sink fails |
+| `atto_durable_save_seconds` gets slower | The drive or the database is the limit |
+| `atto_durable_removal_failing` is 1 | The store keeps growing |
+
+Names and reasons of keys are not in the text, as they can be private. What waits is counted for
+all processes that share the store, so do not add up these two numbers. The others are for the
+process that is asked.
+
 ## A new version of the code
 
 State that another version saved is converted by the rules of a
