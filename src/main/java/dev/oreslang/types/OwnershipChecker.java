@@ -1442,8 +1442,9 @@ public final class OwnershipChecker {
             if (param.receives() == null) implicitBorrowParams.put(param, readLoan(param));
             return;
         }
-        // Moving a field out needs the whole value.
-        if (param.receives() != null && (takesPartOf(body, param.name()) || takesMatchedPartOf(body, param.name()))) return;
+        // Moving a field out needs the whole value, and throwing an Error gives it away.
+        if (param.receives() != null && (takesPartOf(body, param.name()) || takesMatchedPartOf(body, param.name())
+                || throwsName(body, param.name()))) return;
         // An Array formal whose body only reads Copy elements is a shared loan.
         // Every other Array formal keeps its declared ownership.
         if (isReadOnlyArrayFormal(param, body) || isLentInvertedFormal(param, body)) {
