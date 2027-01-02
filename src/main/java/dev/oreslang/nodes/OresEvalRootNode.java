@@ -15084,6 +15084,10 @@ public final class OresEvalRootNode extends RootNode {
                     for (Ast.Expr operand : selection.operands()) values.add(eval(operand, env));
                     return spawnActorEvaluated(selection, values);
                 }
+                if (runtime.operation().equals(dev.oreslang.compiler.FileConstants.ENVIRONMENT)) {
+                    return NativeIo.environmentConstant(context,
+                            (String) ((Ast.LiteralExpr) runtime.arguments().getFirst()).value());
+                }
                 if (runtime.operation().equals("cooperate")) {
                     if (!runtime.arguments().isEmpty()) {
                         throw new IllegalArgumentException("rt cooperate takes no arguments");
@@ -18702,7 +18706,7 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     yield new ClassFacade(this, klass);
                 }
-                case ACTOR, INTERFACE, CONTRACT, TRAIT, TYPE, TYPES ->
+                case ACTOR, INTERFACE, CONTRACT, TRAIT, TYPE, TYPES, CONST ->
                         throw new IllegalArgumentException(
                                 "import " + kind.name().toLowerCase()
                                         + " is a type-only selector and cannot be evaluated as a runtime value");
@@ -21978,7 +21982,7 @@ public final class OresEvalRootNode extends RootNode {
         @Override public String toString(){return "OptionUnwrapError(" + reason + ")";}
     }
     private static final class OresPanic extends RuntimeException
-            implements dev.oreslang.runtime.UntrappableTaskFailure {
+            implements dev.oreslang.runtime.UntrappableTaskFailure, dev.oreslang.runtime.GuestErrorCause {
         private OresPanic(String message) { super(message, null, true, false); }
     }
 
@@ -21994,7 +21998,8 @@ public final class OresEvalRootNode extends RootNode {
     }
 
     /** Ordinary source `throw`: visits catch and trap boundaries; carries its Error. */
-    private static final class GuestThrow extends RuntimeException {
+    private static final class GuestThrow extends RuntimeException
+            implements dev.oreslang.runtime.GuestErrorCause {
         private final Object payload;
         private GuestThrow(Object payload) {
             super(guestErrorMessage(payload), null, true, false);
@@ -22004,7 +22009,7 @@ public final class OresEvalRootNode extends RootNode {
 
     /** Source `raise`: bypasses catch and trap; only a registered `recover` handles it. */
     private static final class GuestRaise extends RuntimeException
-            implements dev.oreslang.runtime.UntrappableTaskFailure {
+            implements dev.oreslang.runtime.UntrappableTaskFailure, dev.oreslang.runtime.GuestErrorCause {
         private final Object payload;
         private GuestRaise(Object payload) {
             super(guestErrorMessage(payload), null, true, false);

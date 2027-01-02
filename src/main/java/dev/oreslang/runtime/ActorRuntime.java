@@ -781,13 +781,14 @@ public final class ActorRuntime implements AutoCloseable {
 
     /**
      * Cause-free lifecycle failure exposed by ready/done/output observation.
-     * Raw host exceptions remain available only through ActorRef.failure().
+     * Raw host exceptions remain available only through ActorRef.failure(). For an
+     * actor of a program the message names the actor and quotes the program's own error.
      */
     public static final class ActorFailureSnapshotException extends RuntimeException {
         private final ActorFailureNotice notice;
 
-        private ActorFailureSnapshotException(ActorFailureNotice notice) {
-            super("actor " + notice.actor() + "#" + notice.generation()
+        private ActorFailureSnapshotException(ActorFailureNotice notice, String message) {
+            super(message != null ? message : "actor " + notice.actor() + "#" + notice.generation()
                     + " terminated: " + notice.failureKind()
                     + " [" + notice.diagnosticType() + "]",
                     // No stack or cause, but suppression stays on so an awaiting
@@ -11368,6 +11369,14 @@ public final class ActorRuntime implements AutoCloseable {
         if (cell != null && (cell.ref == ref || cell.ref.generation() == ref.generation())) cell.endTrial(cell.trial);
     }
 
+    /** How many steps have changed the actor's state since its upgrade went on trial, or -1 if it keeps no earlier state. */
+    long changesOnTrial(ActorRef<?> ref) {
+        ActorCell<?> cell = actors.get(ref.id());
+        if (cell == null || cell.ref != ref && cell.ref.generation() != ref.generation()) return -1;
+        var onTrial = cell.trial;
+        return onTrial == null ? -1 : onTrial.changes;
+    }
+
     /**
      * Hot-upgrade one actor incarnation (spec chapter 27, section 3): keep its
      * identity and refs, drain generation N, then switch code, and optionally
@@ -14211,8 +14220,8 @@ public final class ActorRuntime implements AutoCloseable {
         private final ActorCodeExecutor code;
         private final CarriedState state;
         private final Predicate<Object> reads;
-        /** Steps that have changed the state since. Own turn only. */
-        private long changes;
+        /** Steps that have changed the state since. Written in the actor's own turn only. */
+        private volatile long changes;
         // Since the present code was installed or last failed. Guarded by lifecycleLock.
         private int receives;
         private long since = System.nanoTime();
@@ -15103,7 +15112,8 @@ public final class ActorRuntime implements AutoCloseable {
                 requireCompatibleSourceCandidate(previous, candidate);
                 Objects.requireNonNull(previousState, "source actor state");
                 boolean returns = onTrial != null && returnsToKept(candidate);
-                exact = returns && !changedOnTrial(onTrial);
+                exact = returns && (!changedOnTrial(onTrial) || pending.plan.wantsKept && onTrial.changes <= pending.plan.mayLose);
+                if (exact) pending.lostChanges = onTrial.changes;
                 if (!exact) {
                     try {
                         before = checkpointOf(previous, previousState, sourceContext);
@@ -16325,9 +16335,18 @@ public final class ActorRuntime implements AutoCloseable {
             if (notice == null) return new ActorTerminatedException(ref.id(), kind, null);
             // One snapshot per incarnation: every observer sees the same object.
             if (observerSnapshot == null || observerSnapshot.notice() != notice) {
-                observerSnapshot = new ActorFailureSnapshotException(notice);
+                observerSnapshot = new ActorFailureSnapshotException(notice, sourceFailureText(terminal, notice));
             }
             return observerSnapshot;
+        }
+
+        /** What a program reads about the failure of one of its actors; null for an actor of the host. */
+        private String sourceFailureText(Throwable terminal, ActorFailureNotice notice) {
+            if (codeActorType == null) return null;
+            String why = terminal instanceof GuestErrorCause ? terminal.getMessage()
+                    : notice.failureKind() == ActorFailureKind.QUOTA_EXCEEDED ? "over its quota" : null;
+            return "actor " + codeActorType + (ref.readyFuture.isDone() ? " failed" : " failed to start")
+                    + (why == null || why.isEmpty() ? "" : ": " + why);
         }
 
         private ActorFailureSnapshotException observerSnapshot;
