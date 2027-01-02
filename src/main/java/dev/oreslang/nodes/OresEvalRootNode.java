@@ -168,9 +168,38 @@ public final class OresEvalRootNode extends RootNode {
             // SourceBoundaryTrace markers. Neither is a host fault by itself.
             // Do not traverse arbitrary cause chains or discard cleanup errors.
             SequenceIndexDenial denial = classifiedSequenceDenial(failure);
-            if (denial == null) throw failure;
-            throw sequenceIndexGuestFailure(denial);
+            if (denial != null) throw sequenceIndexGuestFailure(denial);
+            throw classifyOverflow(failure);
         }
+    }
+
+    private static final int OVERFLOW_CODE = dev.oreslang.runtime.GuestErrorValue.arithmeticOverflow().abiCode();
+
+    // Classify only an escaping guest arithmetic fault, after guest catch/trap
+    // handling. A scheduler wrapper must have no competing cleanup failure.
+    @TruffleBoundary
+    static RuntimeException classifyOverflow(RuntimeException failure) {
+        Throwable candidate = failure;
+        if (failure.getClass() == java.util.concurrent.CompletionException.class
+                && failure.getSuppressed().length == 0) {
+            candidate = failure.getCause();
+        }
+        if (!(candidate instanceof dev.oreslang.runtime.GuestOrdinaryThrow signal)
+                || signal.getCause() != null
+                || signal.error().abiCode() != OVERFLOW_CODE) {
+            return failure;
+        }
+        var guest = new CheckedOverflowGuestException(signal.error().diagnostic());
+        for (Throwable trace : signal.getSuppressed()) {
+            if (!(trace instanceof dev.oreslang.runtime.SourceBoundaryTrace)) return failure;
+            guest.addSuppressed(trace);
+        }
+        return guest;
+    }
+
+    private static final class CheckedOverflowGuestException
+            extends com.oracle.truffle.api.exception.AbstractTruffleException {
+        private CheckedOverflowGuestException(String message) { super(message); }
     }
 
     // Throwable.addSuppressed is blocklisted for runtime compilation, so the
@@ -1202,8 +1231,7 @@ public final class OresEvalRootNode extends RootNode {
                             : "|java.initInts=" + klass.actorMessageContract().initInts())
                     + (klass.actorConcurrency().serialReceive() ? "|java.serial" : "")
                     + (klass.actorConcurrency().unaryHttp() ? "|java.unaryHttp" : "")
-                    + (klass.fields().isEmpty() && klass.parents().isEmpty()
-                            && !klass.actorConcurrency().serialReceive() ? "|java.reentrant" : "")
+                    + (dev.oreslang.ast.SealedActorState.overlapsReceives(klass) ? "|java.reentrant" : "")
                     + (teardown != null ? "|java.tear_down" : "");
             String descriptor = canonicalStateDescriptor(actorTypeName, klass);
             return new ActorRuntime.SourceUpgradeIdentity(
@@ -1259,6 +1287,7 @@ public final class OresEvalRootNode extends RootNode {
             if (type == null || value == null) return value;
             Ast.TypeAliasDecl alias = findTypeAlias(type.name());
             if (alias != null) return alias.genericParameters().isEmpty() ? readMessage(value, alias.target(), caseOnly) : value;
+            if (isPackedMail(value)) return readPackedMail((List<?>) value, type);
             if (nominalEnums.enums().containsKey(type.name())) {
                 NominalEnumRegistry.EnumType wanted = nominalEnums.requireEnum(type.name());
                 if (!(value instanceof NominalEnumValue made) || !made.enumName().equals(wanted.declaredName())) return null;
@@ -1298,6 +1327,67 @@ public final class OresEvalRootNode extends RootNode {
                 case "int", "bool", "string", "String" -> oresTypeMatches(value, type) ? value : null;
                 default -> value instanceof Long number && !fits(type.name(), number) ? null : value;
             };
+        }
+
+        /**
+         * {@link #readMessage} for a message that holds an object. Two versions share a
+         * class if its name, its module and the definition of its fields are equal.
+         */
+        private Object readPackedMail(List<?> parts, Ast.TypeRef type) {
+            if (type.isUnion()) {
+                for (Ast.TypeRef option : type.arguments())
+                    if (readPackedMail(parts, option) instanceof Object read) return read;
+                return null;
+            }
+            List<Object> read = new ArrayList<>(parts);
+            java.util.function.IntFunction<Ast.TypeRef> typeOfPart = switch ((MailPart) parts.getFirst()) {
+                case NULL, NONE -> at -> null;
+                case SOME, OK -> at -> argument(type, 0);
+                case ERR -> at -> argument(type, 1);
+                case TUPLE -> at -> argument(type, at - 1);
+                case SEQUENCE -> at -> at == 1 ? null : argument(type, 0);
+                case RECORD, STRUCT -> at -> at % 2 == 1 || !type.isRecordType() ? null
+                        : type.recordMembers().get((String) parts.get(at - 1));
+                case OBJECT -> {
+                    String name = (String) parts.get(3);
+                    Ast.ClassDecl local = findClass(type.name());
+                    ClassFacade wanted = local != null ? new ClassFacade(this, local) : importedConstructibleClass(type.name());
+                    // The type of a field can be an interface or a parent class. Then the object keeps its own class.
+                    if (wanted == null || !wanted.klass().name().equals(name)) yield at -> null;
+                    Evaluator owner = wanted.owner();
+                    if (owner.codeUnitId.equals(parts.get(1))) yield at -> null;
+                    if (!parts.get(2).equals(owner.classModules.get(wanted.klass()))
+                            || !(context.linkedCodeUnit((String) parts.get(1)) instanceof Evaluator maker)
+                            || maker.findClass(name) == null
+                            || !maker.requestDefinition(name).equals(owner.requestDefinition(name))) yield null;
+                    read.set(1, owner.codeUnitId);
+                    Map<String, Ast.TypeRef> bound = new HashMap<>();
+                    for (String parameter : wanted.klass().genericParameters())
+                        if (argument(type, bound.size()) instanceof Ast.TypeRef argument) bound.put(parameter, argument);
+                    yield at -> {
+                        if (at < 4 || at % 2 == 0) return null;
+                        OwnedField slot = owner.findField(wanted.klass(), (String) parts.get(at - 1), classVisitSet());
+                        return slot == null ? null : NominalEnumRegistry.substitute(slot.field().type(), bound);
+                    };
+                }
+            };
+            if (typeOfPart == null) return null;
+            Evaluator reader = this;
+            if (parts.getFirst() == MailPart.OBJECT && context.linkedCodeUnit((String) read.get(1)) instanceof Evaluator owner)
+                reader = owner;
+            for (int at = 1; at < parts.size(); at++) {
+                Ast.TypeRef expected = typeOfPart.apply(at);
+                if (expected == null || parts.get(at) == null) continue;
+                Object part = reader.readMessage(parts.get(at), expected, false);
+                if (part == null) return null;
+                read.set(at, part);
+            }
+            return java.util.Collections.unmodifiableList(read);
+        }
+
+        private static Ast.TypeRef argument(Ast.TypeRef type, int at) {
+            List<Ast.TypeRef> arguments = type.arguments();
+            return at < arguments.size() ? arguments.get(at) : null;
         }
 
         private static boolean fits(String integerType, long value) {
@@ -1824,6 +1914,77 @@ public final class OresEvalRootNode extends RootNode {
             return startActor(actorTypeName, actorContext, List.of(), inputs);
         }
 
+        /** The state of one incarnation between two: every value is immutable, so nothing of the old one stays reachable. */
+        private record CommittedState(Map<String, Object> fields, Map<String, Object> sealed, Map<String, Object> owned) { }
+
+        @Override
+        public Object committedState(String actorTypeName, ActorRuntime.ActorOwnedGuestState rawState) {
+            OresObject object = ((SourceActorState) rawState).object();
+            CommittedState committed = new CommittedState(new LinkedHashMap<>(object.fields),
+                    object.sealed == null ? Map.of() : object.sealed.values(),
+                    object.ownedState == null ? Map.of() : object.ownedState.values());
+            for (Map<String, Object> part : List.of(committed.fields(), committed.owned())) {
+                // A step can change the inside of any other value, and that is not undone.
+                if (!part.values().stream().allMatch(value -> immutableStateValue(value, 0))) return null;
+            }
+            return committed;
+        }
+
+        private static boolean immutableStateValue(Object value, int depth) {
+            if (value instanceof ActorRuntime.ActorRef<?>) return true;
+            if (depth < 16 && value instanceof OptionValue option)
+                return !option.present() || immutableStateValue(option.value(), depth + 1);
+            return new ActorStateValueCodec().encode(value) != null;
+        }
+
+        @Override
+        public ActorRuntime.ActorOwnedGuestState restartActor(
+                String actorTypeName, Object committed, ActorRuntime.ActorContext<Object> actorContext) {
+            CommittedState saved = (CommittedState) committed;
+            Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
+            Map<String, Object> fields = newActorStateFields(klass, actorContext);
+            saved.fields().forEach(fields::put);
+            OresObject object = new OresObject(this, klass, fields);
+            if (!saved.owned().isEmpty()) {
+                object.ownedState = dev.oreslang.runtime.SealedOwnedState.restore(
+                        klass, new OptionValue(false, null), saved.owned());
+            } else if (!klass.sealedStateFields().isEmpty()) {
+                object.sealed = dev.oreslang.runtime.SealedScalarState.restore(klass, actorContext, saved.sealed());
+            }
+            SourceActorState state = new SourceActorState(actorContext.self().id(), actorTypeName, object);
+            // init runs once per actor. on_start runs for every incarnation.
+            Ast.MethodDecl startup = dev.oreslang.runtime.ActorStartupProfile.init(klass, this::isNominalEnum) != null ? null
+                    : findMethod(klass, CallableSelector.instance("on_start", 0));
+            if (startup == null) return state;
+            try {
+                executeActorLifecycleMethod(object, startup, startup.name(), List.of(), Map.of());
+                // on_start gives these fields their first value, so a restart keeps the stored one.
+                for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
+                    if (field.initializer() == null) fields.put(field.name(), saved.fields().get(field.name()));
+                }
+                return state;
+            } catch (RuntimeException | Error failure) {
+                state.releaseState();
+                throw failure;
+            }
+        }
+
+        @Override
+        public void reportFailure(String actorTypeName, Throwable failure, boolean restarts) {
+            context.reportActorFailure("actor " + actorTypeName
+                    + (restarts ? " restarted after a failure: " : " ended after a failure: ") + failure.getMessage());
+        }
+
+        @Override
+        public void reportCleanupFailure(String actorTypeName, Throwable failure) {
+            context.reportActorFailure("actor " + actorTypeName + " failed in a cleanup: " + failure.getMessage());
+        }
+
+        @Override
+        public boolean isPanic(Throwable failure) {
+            return dev.oreslang.runtime.TrapFailurePolicy.isPanic(failure, OresPanic.class);
+        }
+
         private ActorRuntime.ActorOwnedGuestState startActor(
                 String actorTypeName, ActorRuntime.ActorContext<Object> actorContext,
                 List<Object> startupArguments, Map<String, Long> inputs) {
@@ -1963,6 +2124,10 @@ public final class OresEvalRootNode extends RootNode {
             if (context.actors().hasSourceVersions() && mail.sourceReply() == null
                     && messageFor(actorTypeName, mail.value()) instanceof Object read && read != mail.value()) {
                 mail = new ActorRuntime.ActorInboxMail<>(mail.recipient(), mail.sender(), mail.sequence(), read, null);
+            }
+            if (isPackedMail(mail.value())) {
+                mail = new ActorRuntime.ActorInboxMail<>(mail.recipient(), mail.sender(), mail.sequence(),
+                        unpackMail(mail.value()), null);
             }
             if (mail.sourceReply() != null) {
                 if (!state.object().klass.actorConcurrency().serialReceive() || receive.suspends() || receive.async())
@@ -2175,6 +2340,134 @@ public final class OresEvalRootNode extends RootNode {
             return option ? new OptionValue(true, item) : new ResultValue(tag, item);
         }
 
+        /**
+         * What stands first in each part of a packed message. Guest code cannot
+         * make such a value, so no list that it sends looks like a packed one.
+         */
+        private enum MailPart { OBJECT, SEQUENCE, TUPLE, RECORD, STRUCT, SOME, NONE, OK, ERR, NULL }
+
+        private static boolean isPackedMail(Object message) {
+            return message instanceof List<?> parts && !parts.isEmpty() && parts.getFirst() instanceof MailPart;
+        }
+
+        /**
+         * A message that holds an object, an Option or a Result travels as plain
+         * lists, which the actor runtime checks, counts and detaches like any other
+         * data. The sender has given the object away, and the receiver builds it
+         * again in its own domain. Any other message is returned as it is.
+         */
+        private Object packMail(Object message) {
+            return mustPack(message, 0) ? packMailPart(message, new IdentityHashMap<>(), 0) : message;
+        }
+
+        private static boolean mustPack(Object value, int depth) {
+            if (value instanceof OresObject || value instanceof OptionValue || value instanceof ResultValue) return true;
+            if (depth > 64) return false; // the runtime refuses it
+            if (value instanceof NativeAttoSequence sequence && sequence.inverted()) return true;
+            Iterable<?> parts = value instanceof List<?> list ? list
+                    : value instanceof ReadonlyRecordValue || value instanceof MutableStructValue
+                            ? ((Map<?, ?>) value).values() : List.of();
+            for (Object part : parts) if (mustPack(part, depth + 1)) return true;
+            return false;
+        }
+
+        private Object packMailPart(Object value, IdentityHashMap<Object, Boolean> open, int depth) {
+            if (value == null) return List.of(MailPart.NULL);
+            boolean nested = value instanceof OresObject || value instanceof List<?> || value instanceof Map<?, ?>
+                    || value instanceof OptionValue || value instanceof ResultValue;
+            if (!nested) return value; // plain data, or something that the runtime refuses
+            if (depth > 64) throw new IllegalArgumentException("actor message exceeds the nesting limit");
+            if (open.put(value, Boolean.TRUE) != null)
+                throw new IllegalArgumentException("cyclic values cannot cross actor boundaries");
+            List<Object> packed = new ArrayList<>();
+            switch (value) {
+                case OresObject object -> {
+                    String module = object.owner.classModules.get(object.klass);
+                    if (module == null || object.klass.actorKind() != Ast.ActorKind.NONE || object.sealed != null
+                            || object.ownedState != null || object.httpDispatchSnapshot
+                            || !object.inAllocationDomain(context))
+                        throw new IllegalArgumentException("an object of class '" + object.klass.name()
+                                + "' cannot be sent to an actor");
+                    java.util.Collections.addAll(packed, MailPart.OBJECT, object.owner.codeUnitId, module, object.klass.name());
+                    packMailFields(object.fields, packed, open, depth);
+                }
+                case NativeAttoSequence sequence -> {
+                    java.util.Collections.addAll(packed, MailPart.SEQUENCE, sequence.kind());
+                    sequence.acquireRead();
+                    try {
+                        for (Object item : sequence) packed.add(packMailPart(item, open, depth + 1));
+                    } finally {
+                        sequence.releaseRead();
+                    }
+                }
+                case ReadonlyRecordValue record -> {
+                    packed.add(MailPart.RECORD);
+                    packMailFields(record, packed, open, depth);
+                }
+                case MutableStructValue struct -> {
+                    packed.add(MailPart.STRUCT);
+                    packMailFields(struct, packed, open, depth);
+                }
+                case OptionValue option -> {
+                    packed.add(option.present() ? MailPart.SOME : MailPart.NONE);
+                    if (option.present()) packed.add(packMailPart(option.value(), open, depth + 1));
+                }
+                case ResultValue result -> {
+                    packed.add(result.ok() ? MailPart.OK : MailPart.ERR);
+                    packed.add(packMailPart(result.value(), open, depth + 1));
+                }
+                case List<?> list -> {
+                    packed.add(MailPart.TUPLE);
+                    for (Object item : list) packed.add(packMailPart(item, open, depth + 1));
+                }
+                default -> throw new IllegalArgumentException("a map cannot be sent to an actor");
+            }
+            open.remove(value);
+            return java.util.Collections.unmodifiableList(packed);
+        }
+
+        private void packMailFields(Map<String, Object> fields, List<Object> packed,
+                                    IdentityHashMap<Object, Boolean> open, int depth) {
+            for (Map.Entry<String, Object> field : fields.entrySet()) {
+                packed.add(field.getKey());
+                packed.add(packMailPart(field.getValue(), open, depth + 1));
+            }
+        }
+
+        /** Called in the turn of the receiver, so that each object belongs to it. */
+        private Object unpackMail(Object value) {
+            if (!(value instanceof List<?> parts)) return value;
+            return switch ((MailPart) parts.getFirst()) {
+                case NULL -> null;
+                case NONE -> new OptionValue(false, null);
+                case SOME -> new OptionValue(true, unpackMail(parts.get(1)));
+                case OK -> new ResultValue(true, unpackMail(parts.get(1)));
+                case ERR -> new ResultValue(false, unpackMail(parts.get(1)));
+                case RECORD -> new ReadonlyRecordValue(unpackMailFields(parts, 1));
+                case STRUCT -> new MutableStructValue(unpackMailFields(parts, 1));
+                case TUPLE -> new TupleList(parts.subList(1, parts.size()).stream().map(this::unpackMail).toList());
+                case SEQUENCE -> {
+                    NativeAttoSequence sequence = new NativeAttoSequence((String) parts.get(1));
+                    sequence.reserve(parts.size() - 2);
+                    for (Object item : parts.subList(2, parts.size())) sequence.add(unpackMail(item));
+                    yield sequence;
+                }
+                case OBJECT -> {
+                    Evaluator owner = context.linkedCodeUnit((String) parts.get(1)) instanceof Evaluator unit ? unit : null;
+                    Ast.ClassDecl klass = owner == null ? null : owner.findClass((String) parts.get(3));
+                    if (klass == null || !parts.get(2).equals(owner.classModules.get(klass)))
+                        throw new IllegalStateException("the class '" + parts.get(3) + "' of a message is not loaded");
+                    yield new OresObject(owner, klass, unpackMailFields(parts, 4));
+                }
+            };
+        }
+
+        private Map<String, Object> unpackMailFields(List<?> parts, int from) {
+            Map<String, Object> fields = new LinkedHashMap<>();
+            for (int i = from; i < parts.size(); i += 2) fields.put((String) parts.get(i), unpackMail(parts.get(i + 1)));
+            return fields;
+        }
+
         private Object packSourceRequest(OresObject request) {
             if (!request.inAllocationDomain(context))
                 throw new IllegalArgumentException("E_TYPED_REQUEST: request must be a local nominal owner");
@@ -2251,6 +2544,8 @@ public final class OresEvalRootNode extends RootNode {
             OresFuture<Object> completion = context.actors().startActorReceiveTask(
                     new OresScheduler.CleanupAwareTask<>() {
                         private boolean responding;
+
+                        @Override public boolean cleanupRunning() { return source.cleanupRunning(); }
 
                         @Override public OresScheduler.Step<Object> resume(OresScheduler.Resume resume)
                                 throws Exception {
@@ -2347,13 +2642,17 @@ public final class OresEvalRootNode extends RootNode {
                 case SHARED -> ActorRuntime.ActorKind.SHARED;
                 case UNTRUSTED -> ActorRuntime.ActorKind.UNTRUSTED;
             };
+            Integer capacity = target.actor().actorConcurrency().mailboxCapacity();
+            if (selection.mailboxCapacity() != null) {
+                if (capacity != null && selection.mailboxCapacity() > capacity)
+                    throw new IllegalArgumentException("E_MAILBOX: spawn cannot widen declared mailbox capacity");
+                capacity = selection.mailboxCapacity();
+            }
             if (selection.workers()) {
                 return context.actors().spawnWorkersCodeActor(kind, target.owner(), target.runtimeName(),
-                        arguments, inputs, selection.mailboxCapacity());
+                        arguments, inputs, capacity);
             }
-            if (!inputs.isEmpty())
-                return context.actors().spawnInitializedActor(kind, target.owner(), target.runtimeName(), inputs);
-            return context.actors().spawnCodeActor(kind, target.owner(), target.runtimeName(), arguments);
+            return context.actors().spawnProgramActor(kind, target.owner(), target.runtimeName(), arguments, inputs, capacity);
         }
 
         private static Map<String, Long> namedStartup(dev.oreslang.runtime.ActorStartupProfile.Selection selection,
@@ -3523,6 +3822,8 @@ public final class OresEvalRootNode extends RootNode {
             private int inlineSuspendsDepth;
 
             private SourceValueCont awaitingContinuation;
+            /** Cleanups that this task runs now because its own code came to them, one inside the other. */
+            private volatile int runningCleanups;
             // Heap-owned cancellation unwind state survives suspension and
             // never exposes the internal cancellation marker to catch/trap.
             private final ArrayDeque<SourceCleanupFrame> activeCleanup =
@@ -3842,6 +4143,9 @@ public final class OresEvalRootNode extends RootNode {
 
                 OresScheduler.Step<Object> result = nextStep;
                 nextStep = null;
+                // S-67: every await commits. Handing off the carrier or waiting for output does not.
+                if (result instanceof OresScheduler.Await<?> || result instanceof OresScheduler.Sleep<?>)
+                    context.actors().commitCurrentActorStep();
                 return result;
             }
 
@@ -3851,6 +4155,11 @@ public final class OresEvalRootNode extends RootNode {
                     body.implicitTaskScope = null;
                 }
                 return body;
+            }
+
+            @Override
+            public boolean cleanupRunning() {
+                return runningCleanups > 0;
             }
 
             private SourceCleanupFrame registerSourceCleanup(SourceCleanupAction action) {
@@ -3874,6 +4183,8 @@ public final class OresEvalRootNode extends RootNode {
 
             private void noteCancelledCleanupFailure(Throwable failed) {
                 if (failed == cancellationCause) return;
+                context.actors().noteCurrentActorCleanupFailure(failed,
+                        dev.oreslang.runtime.TrapFailurePolicy.isPanic(failed, OresPanic.class));
                 if (fatalCleanupFailure == null && (failed instanceof Error
                         || failed instanceof dev.oreslang.runtime.UntrappableTaskFailure
                         || failed instanceof java.util.concurrent.RejectedExecutionException)) {
@@ -4682,15 +4993,20 @@ public final class OresEvalRootNode extends RootNode {
                     : context.vm().rootScheduler()).start(task);
         }
 
-        /** Ends an await: a plain value is the result, anything else may suspend. */
+        /**
+         * Ends an await: a plain value is the result, anything else may suspend.
+         * Commits first, also when the result is there already (atto-spec S-67).
+         */
         private void completeAwait(
                 SourceTask task,
                 Object value,
                 boolean ready,
                 Env env,
                 SourceValueCont continuation) {
-            if (ready) continuation.accept(task, value, null);
-            else suspendOnAwaitable(task, value, env, (t, result, failure) -> continuation.accept(t, result,
+            context.actors().commitCurrentActorStep();
+            if (ready) {
+                continuation.accept(task, value, null);
+            } else suspendOnAwaitable(task, value, env, (t, result, failure) -> continuation.accept(t, result,
                     // The cancellation of this task itself never arrives here, but in a cleanup turn.
                     failure != null && OresFuture.unwrap(failure).getClass()
                             == java.util.concurrent.CancellationException.class
@@ -6220,10 +6536,11 @@ public final class OresEvalRootNode extends RootNode {
          */
         private SourceFlowCont shieldCleanup(SourceTask task, SourceFlowCont continuation) {
             final int floor = task.openScopeFloor;
-            if (task.openScopes.size() == floor) return continuation;
             task.openScopeFloor = task.openScopes.size();
+            task.runningCleanups++;
             return (t, flow) -> {
                 t.openScopeFloor = floor;
+                t.runningCleanups--;
                 continuation.accept(t, flow);
             };
         }
@@ -6687,8 +7004,10 @@ public final class OresEvalRootNode extends RootNode {
 
                 if (stmt instanceof Ast.TryStmt attempted) {
                     SourceCleanupFrame pendingFinally = task.registerSourceCleanup(
-                            (owner, finished) ->
-                                    runBlock(owner, attempted.finallyBody(), env, finished));
+                            (owner, finished) -> {
+                                if (skipsGuestCleanup(owner.cancellationCause)) finished.accept(owner, SourceFlow.normal());
+                                else runBlock(owner, attempted.finallyBody(), env, finished);
+                            });
                     runBlock(
                             task,
                             attempted.body(),
@@ -7185,6 +7504,7 @@ public final class OresEvalRootNode extends RootNode {
                 runSelectedArmSuspendable(t, select, chosen, env, continuation);
             };
             if (drained.isDone()) {
+                context.actors().commitCurrentActorStep();
                 Throwable failure = null;
                 try { drained.join(); }
                 catch (RuntimeException | Error failed) { failure = failed; }
@@ -8199,6 +8519,7 @@ public final class OresEvalRootNode extends RootNode {
                         return;
                     }
                     if (future.isDone()) {
+                        context.actors().commitCurrentActorStep();
                         Object chosen;
                         try {
                             chosen = finished(future);
@@ -8270,6 +8591,7 @@ public final class OresEvalRootNode extends RootNode {
                                         return;
                                     }
                                     if (future.isDone()) {
+                                        context.actors().commitCurrentActorStep();
                                         continuation.accept(
                                                 t,
                                                 new OptionValue(
@@ -9394,6 +9716,7 @@ public final class OresEvalRootNode extends RootNode {
                             }
 
                             if (future.isDone()) {
+                                context.actors().commitCurrentActorStep();
                                 try {
                                     continuation.accept(
                                             t,
@@ -9508,6 +9831,7 @@ public final class OresEvalRootNode extends RootNode {
                                     }
 
                                     if (future.isDone()) {
+                                        context.actors().commitCurrentActorStep();
                                         try {
                                             finished(future);
                                             continuation.accept(
@@ -10136,7 +10460,7 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private static boolean sourceRequestCall(Ast.CallExpr call) {
-            return call.callee() instanceof Ast.MemberExpr member && member.member().equals("request")
+            return call.callee() instanceof Ast.MemberExpr member && (member.member().equals("request") || member.member().equals("ask"))
                     && member.receiver() instanceof Ast.NameExpr;
         }
 
@@ -10151,13 +10475,13 @@ public final class OresEvalRootNode extends RootNode {
             private final SourceCleanupFrame cleanup;
             private boolean retired;
 
-            PendingSourceRequest(SourceTask task, Env scope, ActorRuntime.ActorRef<Object> actor, OresObject request) {
+            PendingSourceRequest(SourceTask task, Env scope, ActorRuntime.ActorRef<Object> actor, OresObject request, Long timeoutMs) {
                 this.task = task;
                 this.scope = scope;
                 domain = Objects.requireNonNull(OresScheduler.currentTaskDomain(), "request requires source task domain");
                 resultLayout = request.owner.requestLayout(sourceRequestReplyType(request.klass), new LinkedHashSet<>());
                 OresFuture<ActorRuntime.SourceRequestOutcome> admitted;
-                try { admitted = context.actors().sourceRequest(actor, packSourceRequest(request)); }
+                try { admitted = context.actors().sourceRequest(actor, packSourceRequest(request), timeoutMs); }
                 catch (RequestWireQuotaException quota) {
                     admitted = OresFuture.completed(new ActorRuntime.SourceRequestOutcome(false, null,
                             new ActorRuntime.SourceRequestError(true, quota.getMessage())));
@@ -10276,10 +10600,10 @@ public final class OresEvalRootNode extends RootNode {
                         if (failure != null) { continuation.accept(owner, null, failure); return; }
                         OresFuture<?> pending;
                         try {
-                            requireOne(args, "ActorRef.request");
+                            Long timeoutMs = args.size() == 2 ? ((Number) args.getLast()).longValue() : null;
                             if (!(args.getFirst() instanceof OresObject request))
                                 throw new IllegalArgumentException("E_TYPED_REQUEST: owned nominal request required");
-                            pending = new PendingSourceRequest(owner, env, ref, request).future;
+                            pending = new PendingSourceRequest(owner, env, ref, request, timeoutMs).future;
                         } catch (RuntimeException | Error error) { continuation.accept(owner, null, error); return; }
                         continuation.accept(owner, pending, null);
                     });
@@ -11936,13 +12260,15 @@ public final class OresEvalRootNode extends RootNode {
         /**
          * A panic inside an actor skips guest {@code defer} and {@code finally}:
          * the actor is torn down and its supervisor takes over. This holds in
-         * ordinary functions the actor calls. Outside an actor both still run.
+         * ordinary functions the actor calls, and for the other receives and tasks
+         * that the panic cancels. Outside an actor both still run.
          * Runtime-owned releases, such as mutex guards, happen either way.
          */
         private boolean skipsGuestCleanup(Throwable failure) {
-            return failure != null
-                    && ActorRuntime.currentActorId().isPresent()
-                    && dev.oreslang.runtime.TrapFailurePolicy.isPanic(failure, OresPanic.class);
+            if (failure == null || ActorRuntime.currentActorId().isEmpty()) return false;
+            Throwable cause = failure instanceof java.util.concurrent.CancellationException
+                    ? context.actors().currentActorFailure() : failure;
+            return cause != null && dev.oreslang.runtime.TrapFailurePolicy.isPanic(cause, OresPanic.class);
         }
 
         private boolean skipsGuestCleanup(SourceFlow flow) {
@@ -13041,6 +13367,7 @@ public final class OresEvalRootNode extends RootNode {
                     finish(task, winner, null, error);
                     return;
                 }
+                context.actors().commitCurrentActorStep();
                 finish(task, winner, chosen, null);
             }
 
@@ -15641,7 +15968,7 @@ public final class OresEvalRootNode extends RootNode {
             if (receiver instanceof ActorRuntime.ActorInboxMail<?> mail) {
                 return switch (name) {
                     case "value" -> mail.value();
-                    case "respond_with" -> (Invokable) args -> {
+                    case "respond_with", "reply" -> (Invokable) args -> {
                         requireOne(args, "ActorMail.respond_with");
                         if (mail.sourceReply() == null || !(mail.value() instanceof OresObject request))
                             throw new IllegalArgumentException("E_TYPED_REQUEST: reply layout mismatch");
@@ -17286,6 +17613,11 @@ public final class OresEvalRootNode extends RootNode {
                 if (!name.equals("new")) throw new IllegalArgumentException("unknown mutex factory member " + name);
                 return (Invokable) factory::create;
             }
+            if (receiver instanceof ActorRuntime.SendAck ack && name.equals("sequence")) return ack.sequence();
+            if (receiver instanceof ActorRuntime.SendFailure refused) {
+                if (name.equals("code")) return refused.code();
+                if (name.equals("message")) return refused.message();
+            }
             if (receiver instanceof ActorRuntime.ActorRef<?> actorRef) {
                 @SuppressWarnings("unchecked")
                 ActorRuntime.ActorRef<Object> typedRef =
@@ -17304,19 +17636,25 @@ public final class OresEvalRootNode extends RootNode {
                     case "kind" -> actorRef.kind();
                     case "send" -> (Invokable) args -> {
                         requireOne(args, "ActorRef.send");
-                        typedRef.send(args.getFirst());
+                        typedRef.send(packMail(args.getFirst()));
                         return null;
+                    };
+                    case "try_send_result" -> (Invokable) args -> {
+                        requireOne(args, "ActorRef.try_send_result");
+                        var admission = context.actors().trySendResult(typedRef, packMail(args.getFirst()));
+                        return admission.error() == null ? new ResultValue(true, admission.ack())
+                                : new ResultValue(false, admission.error());
                     };
                     case "try_send" -> (Invokable) args -> {
                         requireOne(args, "ActorRef.try_send");
-                        return typedRef.trySend(args.getFirst());
+                        return typedRef.trySend(packMail(args.getFirst()));
                     };
                     case "send_async" -> (Invokable) args -> {
                         requireOne(args, "ActorRef.send_async");
                         return context.actors().ownCurrentActorFuture(
-                                typedRef.sendAsync(args.getFirst()));
+                                typedRef.sendAsync(packMail(args.getFirst())));
                     };
-                    case "request" -> throw new IllegalStateException("E_TYPED_REQUEST: request requires checked source continuation");
+                    case "request", "ask" -> throw new IllegalStateException("E_TYPED_REQUEST: request requires checked source continuation");
                     case "stop" -> (Invokable) args -> {
                         requireZero(args, "ActorRef.stop");
                         actorRef.stop();
@@ -20989,12 +21327,27 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         @Override public boolean reentrantSourceReceive() {
-            return !serialReceive() && object.klass.fields().isEmpty()
-                    && object.klass.parents().isEmpty();
+            return dev.oreslang.ast.SealedActorState.overlapsReceives(object.klass);
         }
 
         @Override public dev.oreslang.runtime.SealedScalarState sealedScalarState() { return object.sealed; }
         @Override public dev.oreslang.runtime.SealedOwnedState sealedOwnedState() { return object.ownedState; }
+        @Override public boolean trackSteps() {
+            if (object.sealed != null) object.sealed.trackSteps();
+            if (object.ownedState != null) object.ownedState.trackSteps();
+            if (object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps fields) fields.trackSteps();
+            return object.fields.isEmpty() || object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps;
+        }
+        @Override public void commitStep() {
+            if (object.sealed != null) object.sealed.commitStep();
+            if (object.ownedState != null) object.ownedState.commitStep();
+            if (object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps fields) fields.commitStep();
+        }
+        @Override public void rollbackStep() {
+            if (object.sealed != null) object.sealed.rollbackStep();
+            if (object.ownedState != null) object.ownedState.rollbackStep();
+            if (object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps fields) fields.rollbackStep();
+        }
         @Override public void releaseState() {
             if (object.sealed != null) object.sealed.close();
             if (object.ownedState != null) object.ownedState.close();
@@ -21936,8 +22289,13 @@ public final class OresEvalRootNode extends RootNode {
         if (text.isEmpty()) return null;
         long started = dev.oreslang.runtime.CorePerf.start();
         try {
-            context.output().print(text);
-            context.output().flush();
+            // One step, so that a record never leaves on the thread of another
+            // task that happened to flush in between.
+            var output = context.output();
+            synchronized (output) {
+                output.print(text);
+                output.flush();
+            }
         } finally {
             dev.oreslang.runtime.CorePerf.end(dev.oreslang.runtime.CorePerf.STDIO_WRITE, started);
         }

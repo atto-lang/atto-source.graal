@@ -252,6 +252,33 @@ final class SourceActorHotUpgradeGuestTest {
         }
     }
 
+    /** Atto-spec chapter 18: what the failed receive wrote is undone, on the new code too. */
+    @Test
+    void anActorThatFailsAfterItsUpgradeRestartsFromItsLastCommittedState() throws Exception {
+        String fails = "if mail.value == 3 do throw! new Error(\"three\"); fi\n    self.send(";
+        for (String v1 : new String[] {V1, SEALED}) {
+            String v2 = v1.replace("self.send(", fails);
+            assertNotEquals(v1, v2);
+            Context context = Context.newBuilder(OresLanguage.ID).allowAllAccess(true).build();
+            ActorRuntime.ActorRef<Object> ref = null;
+            try {
+                Linked linked = link(context, v1, v2);
+                ref = linked.runtime().actors().spawnProgramActor(ActorRuntime.ActorKind.SHARED, linked.v1(), "Counter",
+                        java.util.List.of(), java.util.Map.of());
+                ref.send(1L);
+                long first = nextOutput(ref);
+                ActorUpgrade.Result result = ref.upgrade(ActorUpgrade.source_checkpoint(linked.v2()))
+                        .get(10, TimeUnit.SECONDS);
+                assertEquals(ActorUpgrade.Outcome.COMMITTED, result.outcome(), result::toString);
+                ref.send(3L);
+                ref.send(1L);
+                assertEquals(v1.equals(V1) ? first + 1 : first + 101, nextOutput(ref), "the 3 is undone");
+            } finally {
+                shutDown(context, ref);
+            }
+        }
+    }
+
     @Test
     void aConstantInitializedNewFieldMigratesAndCarriesTheOldState() throws Exception {
         Context context = Context.newBuilder(OresLanguage.ID).allowAllAccess(true).build();

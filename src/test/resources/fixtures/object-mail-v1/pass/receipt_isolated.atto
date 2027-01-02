@@ -1,0 +1,19 @@
+// say: 2
+import class Node from "../types.atto";
+
+define isolated actor Receiver as
+  mailbox{capacity: 2, overflow: #reject}
+  receive(ActorMail<Node> mail): void {
+    let mut node = take! mail.value;
+    node.add(4);
+    stdio.println(to_string(node.n));
+  }
+end
+
+pub susp fnc main(): int {
+  val receiver = await spawn Receiver();
+  val payload = new Node(1, [1], None);
+  val receipt = receiver.try_send_result(take! payload);
+  if receipt.unwrap().sequence != 0 do return 1; fi
+  return 0;
+}
