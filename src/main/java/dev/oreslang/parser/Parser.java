@@ -3875,7 +3875,8 @@ public final class Parser {
         rejectDiscardedDeclarationAnnotations(annotations, "isolated actor declarations");
         Ast.Decl declaration = parseActorClass(
                 Ast.ActorKind.PRIVATE, modifiers.visibility, ActorPrefix.DEFAULT, false);
-        if (declaration instanceof Ast.ClassDecl withFields && !withFields.fields().isEmpty()) {
+        if (declaration instanceof Ast.ClassDecl withFields && !withFields.fields().isEmpty()
+                && !dev.oreslang.ast.SealedActorState.holdsBlock(withFields)) {
             throw error(head, "E_ACTOR_FIELD: isolated actor '" + withFields.name()
                     + "' has the plain field '" + withFields.fields().getFirst().name()
                     + "'; declare its state in state { }");
@@ -4272,6 +4273,7 @@ public final class Parser {
         // state-loan capability. SealedActorState lowers it at admission.
         List<Ast.ProtectedStateField> sealedStateFields = new ArrayList<>();
         boolean declaredSealedState = false;
+        int blockFields = 0; // those of a state block that became private fields
         List<PendingMigration> pendingMigrations = new ArrayList<>();
         List<String> initInts = new ArrayList<>();
         Token machineStart = null;
@@ -4280,8 +4282,33 @@ public final class Parser {
         int messageConcurrency = 1;
         boolean declaredRequestConcurrency = false;
         boolean declaredMessageConcurrency = false;
+        Integer mailboxCapacity = null;
 
         while (!check(terminator) && !check(EOF)) {
+            if (isContextualIdentifier("mailbox") && tokens.get(current + 1).type() == LBRACE) {
+                Token start = advance();
+                if (mailboxCapacity != null || isAbstract || prefix.transport() != Ast.ActorTransport.GENERIC)
+                    throw error(start, "E_MAILBOX: expected one mailbox on a concrete local actor");
+                advance();
+                boolean overflow = false;
+                do {
+                    Token field = consume(IDENT, "E_MAILBOX: expected capacity or overflow");
+                    consume(COLON, "E_MAILBOX: expected ':'");
+                    if (field.lexeme().equals("capacity") && mailboxCapacity == null) {
+                        Token count = consume(INT, "E_MAILBOX: expected positive integer capacity");
+                        try { mailboxCapacity = Integer.valueOf(count.lexeme()); }
+                        catch (NumberFormatException invalid) { throw error(count, "E_MAILBOX: invalid capacity"); }
+                        if (mailboxCapacity < 1 || mailboxCapacity > 1024) throw error(count, "E_MAILBOX: capacity must be 1..1024");
+                    } else if (field.lexeme().equals("overflow") && !overflow) {
+                        Token mode = consume(SYMBOL_LITERAL, "E_MAILBOX: expected #reject");
+                        if (!mode.lexeme().equals("reject")) throw error(mode, "E_MAILBOX: expected #reject");
+                        overflow = true;
+                    } else throw error(field, "E_MAILBOX: duplicate or unknown mailbox option");
+                } while (match(COMMA) && !check(RBRACE));
+                consume(RBRACE, "E_MAILBOX: expected '}'");
+                if (!overflow || mailboxCapacity == null) throw error(start, "E_MAILBOX: capacity and overflow required");
+                continue;
+            }
             List<Ast.Annotation> annotations = parseAnnotations();
             Modifiers mods = parseModifiers(true);
             if (match(DEFINE)) {
@@ -4344,6 +4371,7 @@ public final class Parser {
                 declaredSealedState = true;
                 advance(); // contextual 'state', not an actor field
                 consume(LBRACE, "expected '{' after actor state");
+                boolean wide = false;
                 while (!check(RBRACE) && !check(EOF)) {
                     if (sealedStateFields.size() >= 64)
                         throw error(peek(), "sealed actor state exceeds 64-field bound");
@@ -4355,8 +4383,8 @@ public final class Parser {
                     boolean scalar = dev.oreslang.runtime.SealedOwnedState.scalar(type);
                     if (!scalar && prefix.durable())
                         throw error(previous(), "E_NON_PERSISTABLE_STATE: the state of a durable actor holds int, bool and String fields");
-                    if (!scalar && !dev.oreslang.runtime.SealedOwnedState.slotShape(type))
-                        throw error(previous(), "sealed actor state requires scalar int/bool/String fields or checked owned nominal slots");
+                    // Owned slots exist only in a serial actor.
+                    wide |= !scalar && (!prefix.serial() || !dev.oreslang.runtime.SealedOwnedState.slotShape(type));
                     String fieldName = consume(IDENT, "expected sealed actor state field name").lexeme();
                     if (sealedStateFields.stream().anyMatch(x -> x.name().equals(fieldName)))
                         throw error(previous(), "duplicate sealed actor state field '" + fieldName + "'");
@@ -4372,7 +4400,7 @@ public final class Parser {
                                     || ((type.name().equals("String") || type.name().equals("string")) && !(initialValue instanceof String)))
                                 throw error(previous(), "sealed actor state initializer type must match " + type.name());
                         } else if (!dev.oreslang.runtime.SealedOwnedState.noneInitializer(type, initializer)) {
-                            throw error(previous(), "owned sealed slot requires a checked startup transfer or Option None initializer");
+                            wide = true;
                         }
                     } else {
                         if (scalar && !prefix.serial())
@@ -4386,6 +4414,21 @@ public final class Parser {
                     sealedStateFields.add(new Ast.ProtectedStateField(fieldName, type, initializer, binding));
                 }
                 consume(RBRACE, "unterminated sealed actor state container");
+                if (wide) {
+                    // The sealed region holds numbers, text and owned slots that start empty.
+                    // Every other block becomes private fields, which only a guard can reach.
+                    if (!methods.isEmpty())
+                        throw error(previous(), "a state block with these types must come before the actor's methods");
+                    for (Ast.ProtectedStateField field : sealedStateFields) {
+                        boolean started = !(field.initializer() instanceof Ast.LiteralExpr literal) || literal.value() != null;
+                        fields.add(new Ast.FieldDecl(field.name(), Ast.Visibility.PRIVATE, field.bindingKind(), field.type(),
+                                List.of(), started ? field.initializer() : null,
+                                field.rebindable() && !dev.oreslang.runtime.SealedOwnedState.scalar(field.type())));
+                    }
+                    blockFields = fields.size();
+                    sealedStateFields.clear();
+                    continue;
+                }
                 // Serial slots can instead be initialized by a checked,
                 // unconditional startup transfer before the actor publishes READY.
                 if (sealedStateFields.isEmpty() && !inspectMachines && !prefix.durable())
@@ -4619,7 +4662,7 @@ public final class Parser {
         if (prefix.serial() && (requestConcurrency != 1 || messageConcurrency != 1)) {
             throw error(previous(), "serial actors require requestConcurrency = 1 and messageConcurrency = 1");
         }
-        if (declaredSealedState && !fields.isEmpty())
+        if (declaredSealedState && fields.size() != blockFields)
             throw error(previous(), "sealed actor state cannot mix ordinary actor fields");
         if (prefix.durable() && !declaredSealedState)
             throw error(previous(), "a durable actor needs a state block: 'state { let int count = 0; }'");
@@ -4643,9 +4686,10 @@ public final class Parser {
         return new Ast.ClassDecl(
                 name, visibility, isAbstract, actorKind, generics, parents, interfaces, fields, null, methods,
                 new Ast.ActorConcurrency(prefix.transport(), requestConcurrency, messageConcurrency,
-                        prefix.serial(), prefix.unary()),
+                        prefix.serial(), prefix.unary(), mailboxCapacity),
                 sealedStateFields, prefix.durable()
-                        ? List.of(new Ast.Annotation(dev.oreslang.types.TypeChecker.DURABLE, List.of())) : List.of(),
+                        ? List.of(new Ast.Annotation(dev.oreslang.types.TypeChecker.DURABLE, List.of()))
+                        : blockFields > 0 ? List.of(new Ast.Annotation(dev.oreslang.ast.SealedActorState.BLOCK, List.of())) : List.of(),
                 new Ast.ActorMessageContract(receives, emits, sends, initInts), migrations);
     }
 
