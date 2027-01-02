@@ -665,7 +665,7 @@ public final class StaticNominalAotCompiler {
         }
         layout.resolvingParents = false;
         for (Ast.InterfaceMember member : iface.members()) {
-            if (!(member instanceof Ast.InterfaceFunctionDecl method) || method.structural()
+            if (!(member instanceof Ast.InterfaceFunctionDecl method) || method.structural() || method.suspends()
                     || !method.genericParameters().isEmpty() || !method.effects().isEmpty())
                 throw unsupported("unsupported interface member");
             List<Type> params = method.parameters().stream().map(param -> parameterType(id.module, param)).toList();
