@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static dev.oreslang.parser.Token.Type.*;
 
@@ -95,7 +96,27 @@ public final class Lexer {
             }
         }
         tokens.add(new Token(EOF, "", line, column));
+        for (int i = 1; i + 1 < tokens.size(); i++) {
+            Token token = tokens.get(i);
+            if (token.type() == DONE && doneIsName(tokens.get(i - 1).type(), tokens.get(i + 1).type())
+                    || token.type() == FROM && tokens.get(i - 1).type() != DOT && ENDS_A_NAME.contains(tokens.get(i + 1).type()))
+                tokens.set(i, new Token(IDENT, token.lexeme(), token.line(), token.column()));
+        }
         return List.copyOf(tokens);
+    }
+
+    /** What can follow a name, but neither `from` in an import nor `done` after a loop. */
+    private static final Set<Token.Type> ENDS_A_NAME = Set.of(SEMICOLON, COMMA, DOT, RPAREN, RBRACKET, RBRACE, COLON, EQUAL,
+            COLON_ASSIGN, QUESTION, PLUS, MINUS, STAR, SLASH, PERCENT, LT, LTE, GT, GTE, EQUAL_EQUAL, BANG_EQUAL, EQ, NEQ, IS,
+            THEN, DO, OVER);
+    /** What stands before a name inside a statement. A loop body never ends here. */
+    private static final Set<Token.Type> BEFORE_A_NAME = Set.of(VAL, LET, CONST, MUT, COMMA, LPAREN, LBRACKET, RETURN, AWAIT, BANG,
+            EQUAL, COLON_ASSIGN, COLON, PLUS, MINUS, STAR, SLASH, PERCENT, LT, LTE, GT, GTE, EQUAL_EQUAL, BANG_EQUAL, EQ, NEQ,
+            IF, IFNOT, UNLESS, WHILE, THEN, ELSE, OF, MATCH, SWITCH, THROW, RAISE, PANIC, QUESTION, ARROW);
+
+    private static boolean doneIsName(Token.Type before, Token.Type after) {
+        return after == DOT || after == EQUAL || after == COLON_ASSIGN || BEFORE_A_NAME.contains(before)
+                || before == IDENT && ENDS_A_NAME.contains(after);
     }
 
     private void scanToken() {
