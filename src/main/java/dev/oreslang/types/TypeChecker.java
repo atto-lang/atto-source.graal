@@ -3340,6 +3340,11 @@ public final class TypeChecker {
                 return call.arguments().stream()
                         .anyMatch(value -> fieldInitializerMaySuspend(value, scalarInitializerArgs));
             }
+            if (call.callee() instanceof Ast.NameExpr variant && Set.of("Some", "Ok", "Err").contains(variant.name())
+                    && isCoreSumName(variant, scalarInitializerArgs)) {
+                return call.arguments().stream()
+                        .anyMatch(value -> fieldInitializerMaySuspend(value, scalarInitializerArgs));
+            }
             return !isConstructorSafeScalarCall(call, scalarInitializerArgs);
         }
         if (expr instanceof Ast.NewExpr created) {
@@ -3428,9 +3433,16 @@ public final class TypeChecker {
             // value leaves in this lexical frame. Otherwise runtime name
             // resolution can bind a global, imported, host or module value,
             // which has no transitive eager-initializer effect proof.
+            if (name.name().equals("None") && isCoreSumName(name, scalarInitializerArgs)) return false;
             return scalarInitializerArgs.lookup(name.name()) == null;
         }
         return !(expr instanceof Ast.LiteralExpr || expr instanceof Ast.LambdaExpr);
+    }
+
+    /** Some, None, Ok or Err as the language means it, not a name that the program declares or imports. */
+    private boolean isCoreSumName(Ast.NameExpr name, Env env) {
+        return env.lookup(name.name()) == null && !importedValues.contains(name.name())
+                && functions.get(name.name()) == null;
     }
 
     /** Only direct primitive runtime tag checks are bounded during initialization. */
@@ -4287,6 +4299,10 @@ public final class TypeChecker {
     /** Compiler-injected prelude products (Error, Pair, Entry) are not user siblings. */
     public static boolean isPreludeClass(Ast.ClassDecl klass) {
         return hasClassMarker(klass, "$Prelude");
+    }
+
+    private static boolean isBuiltInPair(Ast.ClassDecl klass) {
+        return isPreludeClass(klass) && klass.fields().size() == 2 && klass.genericParameters().size() == 1;
     }
 
     private void rejectUnimportedClassNamespace(Ast.ClassDecl target) {
@@ -5204,6 +5220,11 @@ public final class TypeChecker {
                     sourceType = strictNominalResult(call, env);
                 if (sourceType == null) sourceType = inferredBorrowSource;
                 if (sourceType == null && closedAotNominals) sourceType = closedAotNominalSource(actual);
+                if (sourceType == null && binding.initializer() instanceof Ast.NewExpr made
+                        && findClass(made.type().name()) instanceof Ast.ClassDecl pair && isBuiltInPair(pair)) {
+                    Ast.TypeRef source = strictSourceRef(made, env);
+                    if (!source.inferArguments()) sourceType = source;
+                }
                 if (sourceType == null) {
                     String inferred = strictNumericSource(binding.initializer(), env);
                     if (inferred != null) sourceType = Ast.TypeRef.simple(inferred);
@@ -6277,6 +6298,11 @@ public final class TypeChecker {
             }
             requireReadonlyCapabilityPreserved(value, targetType, "assignment to " + where);
             requireAssignable(value, targetType, "assignment to " + where);
+            if (assignment.value() instanceof Ast.RuntimeCallExpr arrow
+                    && arrow.operation().equals("$binding_transfer") && arrow.arguments().size() == 1) {
+                Ast.CheckedArrowValue.record(arrow.arguments().getFirst(),
+                        targetType instanceof Primitive plain && plain != Primitive.VOID && plain != Primitive.NULL);
+            }
             for (Type slot : dynamicFixedSlots) {
                 requireReadonlyCapabilityPreserved(value, slot, "dynamic indexed target assignment");
                 requireAssignable(value, slot, "dynamic indexed target assignment");
@@ -17223,7 +17249,14 @@ public final class TypeChecker {
             return declared;
         }
         if (expr instanceof Ast.CallExpr call) return strictNominalResult(call, env);
-        if (expr instanceof Ast.NewExpr object) return object.type();
+        if (expr instanceof Ast.NewExpr object) {
+            Ast.ClassDecl made = object.type().inferArguments() ? findClass(object.type().name()) : null;
+            if (made == null || !isBuiltInPair(made) || object.arguments().size() != 2) return object.type();
+            // `x := 42` has the width of its value.
+            String width = strictNumericSource(object.arguments().get(1), env);
+            return width == null ? object.type()
+                    : new Ast.TypeRef(object.type().name(), List.of(Ast.TypeRef.simple(width)), false);
+        }
         if (expr instanceof Ast.CastExpr cast) return cast.targetType();
         if (expr instanceof Ast.MemberExpr member) {
             String recordWidth = strictRecordFieldWidths(member.receiver(), env).get(member.member());
@@ -17269,6 +17302,8 @@ public final class TypeChecker {
             // Resolve only its declared field, with no method-return inference.
             Ast.ClassDecl klass = receiver == null ? exactNewClass(member.receiver(), env)
                     : findClass(receiver.name());
+            if (klass != null && isBuiltInPair(klass) && member.member().equals("value")
+                    && receiver != null && receiver.arguments().size() == 1) return receiver.arguments().getFirst();
             if (klass == null || !klass.genericParameters().isEmpty()) return null;
             for (Ast.FieldDecl field : klass.fields()) {
                 if (field.name().equals(member.member())) return field.type();
@@ -21746,13 +21781,16 @@ public final class TypeChecker {
      * same spelling. Ordinary user Error classes remain legal as values.
      * The internal $Prelude marker is compiler-owned in parsed source; this
      * check is not authentication for an arbitrary host-constructed AST.
-     * Imported/qualified/generic ancestry requires separate linker evidence.
+     * Imported and generic ancestry requires separate linker evidence.
      */
     private boolean isErrorType(Type type) {
         if (!(type instanceof Named named) || !named.arguments().isEmpty()) return false;
         Ast.ClassDecl root = classes.get("__root__.Error");
         if (root == null || !isPreludeClass(root)
                 || !"__root__".equals(classOwners.get(root))) return false;
+        Ast.ClassDecl declared = findClass(named.name());
+        if (declared != null && !"__root__".equals(classOwners.get(declared)))
+            return descendsFromError(declared, root, java.util.Collections.newSetFromMap(new IdentityHashMap<>()));
         try {
             NominalErrorProof.requireNominalError(Ast.TypeRef.simple(named.name()), root, ref -> {
                 Ast.ClassDecl resolved = findClass(ref.name());
@@ -21765,6 +21803,23 @@ public final class TypeChecker {
         } catch (IllegalArgumentException invalidOrUnresolved) {
             return false;
         }
+    }
+
+    /** A class that a module of this source declares, with parents found from that module. */
+    private boolean descendsFromError(Ast.ClassDecl klass, Ast.ClassDecl root, Set<Ast.ClassDecl> path) {
+        if (klass == root) return true;
+        if (classOwners.get(klass) == null || linkedClassNames.containsKey(klass)
+                || klass.actorKind() != Ast.ActorKind.NONE || !klass.genericParameters().isEmpty()
+                || !path.add(klass)) return false;
+        boolean found = false;
+        for (Ast.TypeRef parentRef : klass.parents()) {
+            if (parentRef.name().equals("Object")) continue;
+            Ast.ClassDecl parent = resolveClassParent(parentRef, klass);
+            if (parent == null) return false;
+            found |= descendsFromError(parent, root, path);
+        }
+        path.remove(klass);
+        return found;
     }
 
     private boolean definitelyReturns(List<Ast.Stmt> body) {
