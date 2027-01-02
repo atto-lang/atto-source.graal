@@ -598,7 +598,9 @@ public final class OwnershipChecker {
             if (imported.wildcard()) continue;
             for (String source : imported.names()) {
                 String local = dev.oreslang.imports.ImportRules.localName(imported, source);
-                if (AutomaticPrelude.protectedIdentity(local)) {
+                boolean moduleBesideScalar = imported.kind() == Ast.ImportKind.MODULE
+                        && CoreTypeRegistry.scalarType(local);
+                if (AutomaticPrelude.protectedIdentity(local) && !moduleBesideScalar) {
                     deferPreludeSpoof(error(E_PRELUDE_SPOOF, "imported "
                             + imported.kind().name().toLowerCase(java.util.Locale.ROOT)
                             + " cannot replace core identity " + local));
@@ -3290,10 +3292,9 @@ public final class OwnershipChecker {
             return;
         }
         if (stmt instanceof Ast.ForOfDestructureStmt loop) {
-            if (loop.asyncIteration()
-                    && (mutexCriticalSectionDepth > 0 || scope.hasLiveMutexGuard() || scope.hasLiveBorrow())) {
-                throw error(E_LOAN_SUSPEND, "cannot suspend for async iteration while a borrow or MutexGuard is live");
-            }
+            // Each step waits like an await, under the same rule: an actor keeps
+            // its own self across the wait, and no other loan may be live.
+            if (loop.asyncIteration()) checkExplicitSuspension(scope, "suspend for async iteration");
             ValueInfo iterable = checkExpr(loop.iterable(), scope, false);
             Ast.TypeRef concreteIterable = iterable.type.isBorrow()
                     ? iterable.type.borrowedTarget() : iterable.type;
@@ -3332,10 +3333,9 @@ public final class OwnershipChecker {
             return;
         }
         if (stmt instanceof Ast.ForOfStmt loop) {
-            if (loop.asyncIteration()
-                    && (mutexCriticalSectionDepth > 0 || scope.hasLiveMutexGuard() || scope.hasLiveBorrow())) {
-                throw error(E_LOAN_SUSPEND, "cannot suspend for async iteration while a borrow or MutexGuard is live");
-            }
+            // Each step waits like an await, under the same rule: an actor keeps
+            // its own self across the wait, and no other loan may be live.
+            if (loop.asyncIteration()) checkExplicitSuspension(scope, "suspend for async iteration");
             ValueInfo iterable = checkExpr(loop.iterable(), scope, false);
             Ast.TypeRef concreteIterable = iterable.type.isBorrow()
                     ? iterable.type.borrowedTarget() : iterable.type;
@@ -6401,6 +6401,19 @@ public final class OwnershipChecker {
         for (Set<VarState> observer : tryTaskResultObservers) observer.add(root);
     }
 
+    /**
+     * {@code t.map(f)} and its relatives observe the one result of {@code t},
+     * exactly as {@code await t} does. Control of the task stays with {@code t}.
+     */
+    private void takeTaskResultForCombinator(Ast.MemberExpr member, Scope scope) {
+        if (!(member.receiver() instanceof Ast.NameExpr name)
+                || !Set.of("map", "compose", "flat_map", "flatten", "on_success").contains(member.member())) return;
+        VarState state = scope.lookup(name.name());
+        if (state != null && (isTaskFuture(state.type)
+                || state.type.name().equals("Future") && ownershipRoot(state).taskResultReceipt))
+            consumeTaskResult(state);
+    }
+
     private Ast.TypeRef requestReply(Ast.TypeRef type) {
         if (type == null || type.isBorrow() || type.isUnion() || !type.arguments().isEmpty()) return null;
         Ast.ClassDecl klass = findClass(type.name());
@@ -7490,8 +7503,11 @@ public final class OwnershipChecker {
                 concreteReceiver = receiverValue.type.isBorrow()
                         ? receiverValue.type.borrowedTarget() : receiverValue.type;
             }
+            // Checking the callee again would evaluate a call receiver twice, so
+            // `t.get_ready().map(f)` would take the one result of `t` two times.
             opaqueCallReceiver = member.receiver() instanceof Ast.CallExpr
-                    && concreteReceiver.name().equals(Ast.TypeRef.inferred().name());
+                    && (concreteReceiver.name().equals(Ast.TypeRef.inferred().name())
+                            || concreteReceiver.name().equals("Future") || isTaskFuture(concreteReceiver));
             if (borrowedHttpResponseReceiver(member, receiverValue, concreteReceiver, scope)) {
                 // Staging the response is synchronous. Its affine receipt can
                 // be retired by discarding this direct middleware operation,
@@ -7832,6 +7848,7 @@ public final class OwnershipChecker {
         ValueInfo callee = opaqueCallReceiver
                 ? new ValueInfo(Ast.TypeRef.inferred(), ValueKind.MOVE_ONLY, null)
                 : checkExpr(call.callee(), scope, false);
+        if (call.callee() instanceof Ast.MemberExpr combinator) takeTaskResultForCombinator(combinator, scope);
         // A call only needs a loan of the function.
         Ast.TypeRef calleeType = callee.type != null && callee.type.isBorrow()
                 && isFunctionValueType(callee.type.borrowedTarget()) ? callee.type.borrowedTarget() : callee.type;
