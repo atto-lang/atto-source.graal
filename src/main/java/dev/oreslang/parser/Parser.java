@@ -987,6 +987,13 @@ public final class Parser {
         if (ActorProtocolTypestateV1.containsProtocol(tokens)) {
             ActorProtocolTypestateV1.Catalog protocol =
                     UnarySessionPreflight.declarations(tokens);
+            if (ProtocolSessions.admits(protocol)) {
+                Parser clients = new Parser(ProtocolSessions.expand(protocol, tokens),
+                        attoCallableVersion, canonicalAttoSource, false);
+                Ast.Program parsed = clients.parseProgram();
+                warnings.addAll(clients.warnings);
+                return ProtocolSessions.lower(protocol, parsed);
+            }
             List<Token> withoutProtocol =
                     ActorProtocolTypestateV1.withoutProtocolPrelude(tokens);
             UnarySessionPreflight.check(protocol, withoutProtocol);
@@ -2008,8 +2015,7 @@ public final class Parser {
             String unit = path.substring(path.lastIndexOf('/') + 1);
             String alias = match(AS) ? consumeImportAlias("expected namespace alias") : unit;
             consume(SEMICOLON, "expected ';' after library import");
-            return new Ast.ImportDecl(Ast.ImportKind.MODULE, List.of(unit), false,
-                    alias.equals(unit) ? null : alias, path);
+            return libraryNamespace(unit, alias, path);
         }
 
         // Canonical compact static namespace import:
@@ -2156,6 +2162,17 @@ public final class Parser {
         if (!selected.equals(unit))
             throw error(previous(), "library '" + name + "' has no namespace '" + selected + "'");
         consume(SEMICOLON, "expected ';' after library import");
+        return libraryNamespace(unit, alias, path);
+    }
+
+    /**
+     * A bare name binds the unit as a namespace. Most units have one module of
+     * their own name, and the import selects it. std.task and a few others call
+     * their module something else; those bind like {@code import * as task}.
+     */
+    private static Ast.ImportDecl libraryNamespace(String unit, String alias, String path) {
+        if (dev.oreslang.stdlib.CoreLibrarySources.namesItsModuleDifferently(path))
+            return new Ast.ImportDecl(Ast.ImportKind.ALL, List.of(), true, alias, path);
         return new Ast.ImportDecl(Ast.ImportKind.MODULE, List.of(unit), false,
                 alias.equals(unit) ? null : alias, path);
     }
@@ -3882,8 +3899,8 @@ public final class Parser {
         return isContextualIdentifier("isolated") && checkNext(ACTOR);
     }
 
-    /** Admit private source actors with stateless or compiler-sealed state.
-     * Ordinary/inherited fields remain gated in the canonical isolated profile. */
+    /** An isolated actor keeps its state in `state { }`. Plain fields are refused, also
+     * those that a parent or a type parameter could bring in. */
     private Ast.Decl parseCanonicalIsolatedActor(
             Modifiers modifiers, List<Ast.Annotation> annotations) {
         Token head = advance();
@@ -3894,11 +3911,14 @@ public final class Parser {
         rejectDiscardedDeclarationAnnotations(annotations, "isolated actor declarations");
         Ast.Decl declaration = parseActorClass(
                 Ast.ActorKind.PRIVATE, modifiers.visibility, ActorPrefix.DEFAULT, false);
+        if (declaration instanceof Ast.ClassDecl withFields && !withFields.fields().isEmpty()
+                && !dev.oreslang.ast.SealedActorState.holdsBlock(withFields)) {
+            throw error(head, "E_ACTOR_FIELD: isolated actor '" + withFields.name()
+                    + "' has the plain field '" + withFields.fields().getFirst().name()
+                    + "'; declare its state in state { }");
+        }
         if (!(declaration instanceof Ast.ClassDecl actor)
                 || !actor.genericParameters().isEmpty() || !actor.parents().isEmpty()
-                || !actor.interfaces().isEmpty()
-                || !actor.fields().isEmpty() && !dev.oreslang.ast.SealedActorState.holdsBlock(actor)
-                || actor.constructor() != null
                 || actor.methods().stream().noneMatch(method -> method.name().equals("receive"))) {
             throw error(head, "define isolated actor requires compiler-owned arena isolation and sealed "
                     + "state-loan lowering; only stateless or sealed-state receive profiles are enabled");
