@@ -23,7 +23,7 @@ final class ShardClaimFenceTest {
         return new Snapshot(0, 0, "counter", n, new byte[] {(byte)n});
     }
 
-    private static void transfer(SharedDurableActorStore writer, SharedDurableActorStore mover) {
+    private static void transfer(SharedDurableActorStore writer, SharedDurableActorStore mover) throws Exception {
         var key = new Address("tenant", "domain", "counter", "k");
         var lease = Duration.ofMinutes(1);
         var first = writer.share("tenant", "domain", "counter", "A", 1, lease, List.of()).claims().getFirst();
@@ -62,5 +62,24 @@ final class ShardClaimFenceTest {
         assertTrue(local.inbox().isEmpty() && local.pendingOutbox().isEmpty());
         assertArrayEquals(new byte[] {2}, local.snapshot().encodedState());
         writer.hibernate(key, local.epoch());
+
+        var high = new Address("tenant", "domain", "shrink", "high");
+        var orphan = writer.share("tenant", "domain", "shrink", "C", 2, Duration.ofMillis(1), List.of())
+                .claims().stream().filter(c -> c.shard() == 1).findFirst().orElseThrow();
+        assertTrue(writer.bootstrap(high, snapshot(0)));
+        var before = writer.activate(high, orphan);
+        assertTrue(writer.enqueue(high, new Inbound("late", new byte[] {1})));
+        // Lease expiry is considered only by the next share transaction.
+        Thread.sleep(20);
+        var sole = mover.share("tenant", "domain", "shrink", "D", 1, lease, List.of()).claims().getFirst();
+        assertFalse(writer.holds("tenant", "domain", "shrink", orphan));
+        assertThrows(IllegalStateException.class, () -> writer.commitTurn(
+                new Turn(high, before.epoch(), 0, "late", snapshot(1), List.of())));
+        var recovered = mover.activate(high, sole);
+        assertEquals(0, recovered.snapshot().stateVersion());
+        assertEquals("late", recovered.inbox().getFirst().deliveryId());
+        mover.leave("tenant", "domain", "shrink", "D");
+        var grown = writer.share("tenant", "domain", "shrink", "C", 2, lease, List.of()).claims();
+        assertTrue(grown.stream().anyMatch(c -> c.shard() == 1 && c.epoch() > orphan.epoch()));
     }
 }

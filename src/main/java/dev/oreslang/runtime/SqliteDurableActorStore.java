@@ -409,6 +409,11 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
             // A lease that ends later than it can was made before the clock was set back.
             change("DELETE FROM durable_processes WHERE " + TYPE + " AND (until_ms<=? OR until_ms>?+lease_ms)",
                     tenantId, workflowId, runId, now, now);
+            // Revoke every expired process, including shards outside a smaller
+            // replacement layout. Keep epoch rows so later growth cannot replay a claim.
+            change("UPDATE durable_shards SET owner='' WHERE " + TYPE
+                    + " AND owner<>'' AND owner NOT IN (SELECT process FROM durable_processes WHERE " + TYPE + ")",
+                    tenantId, workflowId, runId, tenantId, workflowId, runId);
             change("""
                     INSERT OR REPLACE INTO durable_processes (tenant,workflow,run,process,shards,until_ms,lease_ms)
                     VALUES (?,?,?,?,?,?,?)""", tenantId, workflowId, runId, process, (long) shards, now + time, time);
