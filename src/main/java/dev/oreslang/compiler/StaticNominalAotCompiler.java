@@ -1,6 +1,7 @@
 package dev.oreslang.compiler;
 
 import dev.oreslang.ast.Ast;
+import dev.oreslang.ast.CallableSelector;
 import dev.oreslang.runtime.LinkedProgramRunner;
 import dev.oreslang.runtime.SealedScalarState;
 
@@ -2132,6 +2133,13 @@ public final class StaticNominalAotCompiler {
         private Value call(Ast.CallExpr call, boolean tail, int depth) {
             if (call.callee() instanceof Ast.NameExpr name) {
                 if (locals.containsKey(name.name())) throw unsupported("dynamic callable");
+                // Match the checker's lexical family selection before arity.
+                // Reuse explicit self lowering, including its writable-place checks.
+                if (callable.instance() && !CallableSelector.reservedImplicitReceiverCallName(name.name())
+                        && callable.owner.ast.methods().stream().anyMatch(m -> !m.isStatic() && m.name().equals(name.name()))) {
+                    return call(call.rewrite(new Ast.MemberExpr(new Ast.NameExpr("self"), name.name()),
+                            call.typeArguments(), call.typeArgumentsPresent(), call.arguments()), tail, depth);
+                }
                 if (spawns != null && name.name().equals("sleep") && call.arguments().size() == 1 && !declares("sleep")) return sleep(call, depth);
                 if (spawns != null && name.name().equals("to_string") && call.arguments().size() == 1 && !declares("to_string")) {
                     Value value = expression(call.arguments().getFirst(), false, depth + 1);
