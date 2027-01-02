@@ -886,7 +886,7 @@ public final class Parser {
 
 
     static Ast.Expr parseInterpolatedExpression(String source) {
-        return parseInterpolatedExpression(source, null, java.util.Set.of());
+        return parseInterpolatedExpression(source, null, java.util.Set.of(), java.util.Map.of());
     }
 
     /**
@@ -895,9 +895,12 @@ public final class Parser {
      * {@code receiver} is the enclosing method's name for its receiver, or null for {@code self}.
      */
     private static Ast.Expr parseInterpolatedExpression(
-            String source, String receiver, java.util.Set<String> modulePaths) {
+            String source, String receiver, java.util.Set<String> modulePaths,
+            java.util.Map<String, String> moduleEnums) {
         Parser parser = new Parser(DottedModuleNames.joinInterpolation(new Lexer(source).scan(), modulePaths));
         parser.modulePaths = modulePaths; // for a template inside this interpolation
+        parser.moduleEnums = moduleEnums;
+        nameModuleEnums(parser.tokens, moduleEnums);
         if (receiver != null) parser.renameReceiver(receiver);
         for (Token token : parser.tokens) {
             if (token.type() == UNSAFE) {
@@ -2209,7 +2212,63 @@ public final class Parser {
                 || d instanceof Ast.TypeAliasDecl a && a.name().equals(name));
     }
 
+    /** The enums of the module that is being parsed: {@code Color} to {@code paint.Color}. */
+    private java.util.Map<String, String> moduleEnums = java.util.Map.of();
+
+    /**
+     * An enum of a module has one name everywhere, such as {@code paint.Color}. Inside the
+     * module the source may say {@code Color}, also before the declaration. So a module with
+     * enums is parsed once to find them and its end, and once more with the full names. One
+     * token holds the full name, so a local called {@code paint} cannot be taken for the module.
+     */
     private Ast.ModuleDecl parseModule(List<Ast.Annotation> annotations, Ast.Visibility visibility) {
+        int start = current;
+        List<Token> written = new ArrayList<>(tokens);
+        Ast.ModuleDecl module = parseModuleOnce(annotations, visibility);
+        java.util.Map<String, String> names = new java.util.HashMap<>();
+        for (Ast.Decl declaration : module.declarations()) {
+            if (declaration instanceof Ast.EnumDecl enumeration) {
+                names.put(enumeration.name(), module.name() + "." + enumeration.name());
+            }
+        }
+        if (names.isEmpty()) return module;
+        int end = written.size() - (tokens.size() - current);
+        tokens.clear();
+        tokens.addAll(written);
+        nameModuleEnums(tokens.subList(start, end), names);
+        current = start;
+        moduleEnums = names;
+        try {
+            return parseModuleOnce(annotations, visibility);
+        } finally {
+            moduleEnums = java.util.Map.of();
+        }
+    }
+
+    /** Leaves members such as {@code other.Color} and the keys of records alone. */
+    private static void nameModuleEnums(List<Token> tokens, java.util.Map<String, String> names) {
+        for (int i = 0; i < tokens.size(); i++) {
+            Token token = tokens.get(i);
+            String full = token.type() == IDENT ? names.get(token.lexeme()) : null;
+            if (full == null || i > 0 && tokens.get(i - 1).type() == DOT) continue;
+            if (i > 0 && (tokens.get(i - 1).type() == LBRACE || tokens.get(i - 1).type() == COMMA)
+                    && i + 1 < tokens.size() && tokens.get(i + 1).type() == COLON) continue;
+            tokens.set(i, new Token(IDENT, full, token.line(), token.column()));
+        }
+    }
+
+    /** {@code Color}, also with its module as in {@code paint.Color}. */
+    private static boolean isCapitalized(String name) {
+        int simple = name.lastIndexOf('.') + 1;
+        return simple < name.length() && Character.isUpperCase(name.codePointAt(simple));
+    }
+
+    /** The name of a variant, which may be spelled like an enum of the same module. */
+    private static String variantName(Token name) {
+        return name.lexeme().substring(name.lexeme().lastIndexOf('.') + 1);
+    }
+
+    private Ast.ModuleDecl parseModuleOnce(List<Ast.Annotation> annotations, Ast.Visibility visibility) {
         rejectModuleCompilerAnnotations(annotations);
         // DottedModuleNames has already joined `foo.bar.baz` into one IDENT.
         String name = consume(IDENT, "expected module name").lexeme();
@@ -5725,7 +5784,7 @@ public final class Parser {
         java.util.Set<String> names = new java.util.HashSet<>();
         while (!check(RBRACE) && !check(EOF)) {
             Token start = consume(IDENT, "expected enum case name");
-            if (!names.add(start.lexeme())) {
+            if (!names.add(variantName(start))) {
                 throw error(start, "duplicate enum case " + start.lexeme());
             }
             if (cases.size() >= 4096) {
@@ -5735,7 +5794,7 @@ public final class Parser {
             if (payload != null && !payload.isRecordType()) {
                 throw error(start, "canonical enum payload must be a closed record type");
             }
-            cases.add(new Ast.EnumCase(start.lexeme(), payload, cases.size() + 1));
+            cases.add(new Ast.EnumCase(variantName(start), payload, cases.size() + 1));
             if (!match(COMMA) && !check(RBRACE)) {
                 throw error(peek(), "canonical enum cases require commas");
             }
@@ -5763,7 +5822,7 @@ public final class Parser {
                 continue;
             }
             Token start = consume(IDENT, "expected enum case name");
-            if (!names.add(start.lexeme())) {
+            if (!names.add(variantName(start))) {
                 throw error(start, "duplicate enum case " + start.lexeme());
             }
             Ast.TypeRef payload = match(COLON) || check(LBRACE) ? parseTypeRef() : null;
@@ -5787,7 +5846,7 @@ public final class Parser {
             if (!tags.add(tag)) {
                 throw error(start, "duplicate enum tag " + tag);
             }
-            cases.add(new Ast.EnumCase(start.lexeme(), payload, tag));
+            cases.add(new Ast.EnumCase(variantName(start), payload, tag));
             if (tag == Integer.MAX_VALUE) {
                 nextTag = Integer.MAX_VALUE;
             } else {
@@ -9139,6 +9198,11 @@ public final class Parser {
             case Ast.ChannelOpExpr received -> true;
             case Ast.NameExpr name -> name.name().equals("None");
             case Ast.RuntimeCallExpr moved -> moved.operation().equals("take");
+            // A value with branches is new when every branch gives a new value.
+            case Ast.ConditionalExpr chosen -> isFreshUpdateValue(chosen.whenTrue())
+                    && isFreshUpdateValue(chosen.whenFalse());
+            case Ast.MatchExpr matched -> matched.arms().stream().allMatch(arm -> isFreshUpdateValue(arm.value()));
+            case Ast.SelectExpr selected -> selected.armValues().stream().allMatch(Parser::isFreshUpdateValue);
             default -> false;
         };
     }
@@ -11797,13 +11861,14 @@ public final class Parser {
         if (check(IDENT)) {
             String name = advance().lexeme();
             boolean qualifiedConstructor = false;
+            boolean capital = isCapitalized(name);
             if (match(DOT)) {
                 qualifiedConstructor = true;
                 name += "." + consume(
                         IDENT,
                         "expected enum case after '.' in match pattern").lexeme();
             }
-            if (Character.isUpperCase(name.charAt(0)) && startsQualifiedEnumFieldList()) {
+            if (capital && startsQualifiedEnumFieldList()) {
                 return parseQualifiedEnumFields(name);
             }
             if (!startsGroupedValueArmResult() && match(LPAREN)) {
@@ -11821,9 +11886,7 @@ public final class Parser {
             }
             // A qualified Enum.Case spelling is always a constructor.
             // For legacy unqualified patterns, retain the upper-case convention.
-            if (qualifiedConstructor
-                    || (!name.isEmpty()
-                            && Character.isUpperCase(name.charAt(0)))) {
+            if (qualifiedConstructor || capital) {
                 return new Ast.ConstructorPattern(name, List.of());
             }
             return new Ast.BindingPattern(name);
@@ -11977,6 +12040,8 @@ public final class Parser {
      * "try ... catch (...) ... finally ... end" lower to the same TryStmt.
      * The opening delimiter selects the style for every arm; a keyword try
      * owns exactly one END, and braced tries must not consume an END.
+     * {@code catch (T e)} handles only a T. Any other error goes to the next
+     * catch, or on to the caller, after `finally` in both cases.
      */
     private Ast.TryStmt parseTry() {
         boolean braced = check(LBRACE);
@@ -11987,29 +12052,32 @@ public final class Parser {
 
         String errorName = null;
         List<Ast.Stmt> catchBody = List.of();
-        if (match(CATCH)) {
-            consume(LPAREN, "expected '(' after catch");
-            if (check(RPAREN)) {
-                // An unspellable internal binder ensures catch() never makes
-                // an exception variable visible to user code.
-                errorName = "$catch_ignored";
+        if (check(CATCH)) {
+            List<CatchClause> clauses = new ArrayList<>();
+            do {
+                if (!clauses.isEmpty() && clauses.getLast().type() == null)
+                    throw error(peek(), "this catch is never reached; the one before it handles every error");
+                clauses.add(parseCatchClause(braced));
+            } while (check(CATCH) && (!braced || isBracedCatch()));
+            CatchClause last = clauses.getLast();
+            if (clauses.size() == 1 && last.type() == null) {
+                errorName = last.name();
+                catchBody = last.body();
             } else {
-                Token first = consume(IDENT, "expected catch binding or Error type");
-                if (check(IDENT)) {
-                    if (!first.lexeme().equals("Error")) {
-                        throw error(first, "typed catch currently requires Error");
+                // No name in the source can be this one, so the clauses cannot see it.
+                errorName = "$caught";
+                catchBody = List.of(new Ast.ExprStmt(new Ast.RuntimeCallExpr("throw",
+                        List.of(new Ast.NameExpr(errorName)))));
+                for (CatchClause clause : clauses.reversed()) {
+                    if (clause.name().startsWith("$")) {
+                        catchBody = clause.body();
+                        continue;
                     }
-                    errorName = consume(IDENT, "expected name after catch Error").lexeme();
-                } else {
-                    errorName = first.lexeme();
+                    Ast.TypeRef type = clause.type() == null ? Ast.TypeRef.simple("Error") : clause.type();
+                    catchBody = List.of(new Ast.IfStmt(List.of(new Ast.IfBranch(new Ast.TypeTestExpr(
+                            new Ast.NameExpr(errorName), type, clause.name()), clause.body())), catchBody));
                 }
             }
-            consume(RPAREN, "expected ')' after catch binding");
-            if (!braced && check(LBRACE)) {
-                throw error(peek(), "keyword try catch body cannot use braces; use end");
-            }
-            catchBody = braced ? parseBlock() : parseTryKeywordBody(FINALLY, END);
-            if (!braced && check(CATCH)) throw error(peek(), "at most one catch clause is allowed");
         }
 
         List<Ast.Stmt> finallyBody = List.of();
@@ -12024,6 +12092,39 @@ public final class Parser {
         }
         if (!braced) consume(END, "expected 'end' to close keyword try");
         return new Ast.TryStmt(body, errorName, catchBody, finallyBody);
+    }
+
+    /** One `catch (...) body`. The type is null when it handles every error. */
+    private record CatchClause(Ast.TypeRef type, String name, List<Ast.Stmt> body) {}
+
+    /** A catch without braces after a braced one belongs to the keyword try around both. */
+    private boolean isBracedCatch() {
+        int at = current;
+        while (at < tokens.size() && tokens.get(at).type() != RPAREN && tokens.get(at).type() != EOF) at++;
+        return at + 1 < tokens.size() && tokens.get(at + 1).type() == LBRACE;
+    }
+
+    private CatchClause parseCatchClause(boolean braced) {
+        consume(CATCH, "expected catch");
+        consume(LPAREN, "expected '(' after catch");
+        Ast.TypeRef type = null;
+        String name;
+        if (check(RPAREN)) {
+            // An unspellable internal binder ensures catch() never makes
+            // an exception variable visible to user code.
+            name = "$catch_ignored";
+        } else if (check(IDENT) && checkNext(RPAREN)) {
+            name = advance().lexeme();
+        } else {
+            type = parseTypeRef();
+            if (type.equals(Ast.TypeRef.simple("Error"))) type = null;
+            name = consume(IDENT, "expected a name after the error type of catch").lexeme();
+        }
+        consume(RPAREN, "expected ')' after catch binding");
+        if (!braced && check(LBRACE)) {
+            throw error(peek(), "keyword try catch body cannot use braces; use end");
+        }
+        return new CatchClause(type, name, braced ? parseBlock() : parseTryKeywordBody(CATCH, FINALLY, END));
     }
 
     private List<Ast.Stmt> parseTryKeywordBody(Token.Type... stops) {
@@ -12696,7 +12797,7 @@ public final class Parser {
         if (next.type() != IDENT) return false;
         String name = next.lexeme();
         if (IS_TYPE_TEST_NAMES.contains(name)) return true;
-        if (!Character.isUpperCase(name.codePointAt(0))) return false;
+        if (!isCapitalized(name)) return false;
         if (current + 2 >= tokens.size()) return true;
         Token.Type after = tokens.get(current + 2).type();
         return after != DOT && after != LPAREN;
@@ -14838,6 +14939,13 @@ public final class Parser {
         }
         return new StrictEdges(new Ast.BinaryExpr(op.equals("==")?"eq":op.equals("!=")?"neq":op,left.expression(),right.expression()),yes,no);
     }
+    /** {@code set name <-} starts at this token. */
+    private boolean strictSetAt(int at) {
+        return at>=0&&at+3<tokens.size()&&tokens.get(at).type()==IDENT&&tokens.get(at).lexeme().equals("set")
+                &&tokens.get(at+1).type()==IDENT&&tokens.get(at+2).type()==LT&&tokens.get(at+3).type()==MINUS
+                &&adjacent(tokens.get(at+2),tokens.get(at+3));
+    }
+
     private List<Ast.Stmt> strictVerifiedReturns(RefinedQuantity declared,RefinedQuantity guaranteed,Token name,
             List<Integer> upperParameters,List<Ast.Param> parameters,List<RefinedQuantity> required,int depth) {
         if(depth>16)throw error(peek(),"E_VERIFY_UNSUPPORTED: strict return depth");
@@ -14920,11 +15028,14 @@ public final class Parser {
             tail.add(0,new Ast.BindingStmt(Ast.BindingKind.LET,VERIFIED_CARRIER,key,value.expression(),false));
             return tail;
         }
-        if(check(IDENT)&&checkNext(EQUAL)) {
+        boolean arrow=strictSetAt(current);
+        if(arrow||check(IDENT)&&checkNext(EQUAL)) {
+            if(arrow)advance();
             Token local=verifiedName("expected mutable binding");String key=local.lexeme();
             var type=strictMutable.get(key);
             if(type==null)throw error(local,"E_VERIFY_UNSUPPORTED: assignment requires mutable binding");
-            consume(EQUAL,"expected '='");var value=parseVerifiedExpression(0);consume(SEMICOLON,"expected ';'");
+            if(arrow){advance();advance();}else consume(EQUAL,"expected '='");
+            var value=parseVerifiedExpression(0);consume(SEMICOLON,"expected ';'");
             type.require(value.type(),"E_REFINEMENT_BINDING","assignment "+key);
             verifiedLocals.put(key,new RefinedQuantity(type.unit(),value.type().range(),type.i32()));
             verifiedUpperBounds.put(key,value.upperBounds());
@@ -14944,7 +15055,7 @@ public final class Parser {
                 var tok=tokens.get(k);
                 if(tok.type()==LBRACE)nesting++;
                 else if(tok.type()==RBRACE)nesting--;
-                else if(tok.type()==IDENT&&k+1<tokens.size()&&tokens.get(k+1).type()==EQUAL
+                else if(tok.type()==IDENT&&k+1<tokens.size()&&(tokens.get(k+1).type()==EQUAL||strictSetAt(k-1))
                         &&savedMutable.containsKey(tok.lexeme()))writes.add(tok.lexeme());
             }
             if(nesting!=0)throw error(peek(),"E_VERIFY_UNSUPPORTED: unterminated loop");
@@ -15442,7 +15553,7 @@ public final class Parser {
                     "ATTO_STRICT_TEMPLATE_UNSUPPORTED: only static Record template labels are supported");
             String receiver = receiverName;
             return TemplateLiterals.lower(previous().lexeme(),
-                    source -> parseInterpolatedExpression(source, receiver, modulePaths));
+                    source -> parseInterpolatedExpression(source, receiver, modulePaths, moduleEnums));
         }
         if (match(SYMBOL_LITERAL)) return new Ast.LiteralExpr(dev.oreslang.runtime.OresSymbol.process(previous().lexeme()));
         if (match(TRUE)) return new Ast.LiteralExpr(Boolean.TRUE);
@@ -17166,7 +17277,7 @@ public final class Parser {
     }
 
     private static boolean namesEnum(Ast.Expr expression) {
-        return expression instanceof Ast.NameExpr owner && Character.isUpperCase(owner.name().charAt(0))
+        return expression instanceof Ast.NameExpr owner && isCapitalized(owner.name())
                 || expression instanceof Ast.MemberExpr imported && imported.receiver() instanceof Ast.NameExpr
                         && Character.isUpperCase(imported.member().charAt(0));
     }

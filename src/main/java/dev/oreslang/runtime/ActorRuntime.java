@@ -69,6 +69,12 @@ public final class ActorRuntime implements AutoCloseable {
     private static final int MAX_EVENT_TOPICS_PER_GROUP = 1_024;
     private static final int MAX_SUPPRESSED_CLEANUP_FAILURES = 64;
     private static final long CLOSE_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
+    /**
+     * How long close() waits for carrier threads once every actor has ended.
+     * No guest code can hold them any more, but on a busy machine the operating
+     * system may take longer than {@link #CLOSE_WAIT_NANOS} to run them out.
+     */
+    private static final long CARRIER_EXIT_WAIT_NANOS = TimeUnit.SECONDS.toNanos(5);
     private static final long MAILMAN_MAX_BATCH_NANOS = TimeUnit.MILLISECONDS.toNanos(2);
     private static final int INTERNAL_CONTINUATION_SLOTS = 1_024;
     private static final int REENTRANT_SOURCE_RECEIVES = 32;
@@ -13323,6 +13329,11 @@ public final class ActorRuntime implements AutoCloseable {
                 }
             }
             if (!cell.retirementFinished()) stillRunning.add(cell.ref.id());
+        }
+        // An actor that is still running may never end, so that is reported
+        // within the short limit. Carriers without actors only have to exit.
+        if (stillRunning.isEmpty() && !interrupted) {
+            deadline = System.nanoTime() + CARRIER_EXIT_WAIT_NANOS;
         }
 
         boolean dispatchersTerminated = true;

@@ -311,7 +311,7 @@ final class ValueMatchExpressionTest {
             }
             fnc both(bool loud): String {
                 let word = match loud over on true -> "loud", on false -> "quiet" end;
-                word = word + "!";
+                set word <- word + "!";
                 return word;
             }
             pub fnc main(): void {
