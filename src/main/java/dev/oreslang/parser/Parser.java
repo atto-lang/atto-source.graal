@@ -266,17 +266,18 @@ public final class Parser {
     private record RootAggregate(boolean struct, List<Ast.StructFieldSpec> fields) { }
 
     /**
-     * Prelude two-element products. Injected only when a program constructs
-     * one and does not declare a type of the same name.
+     * Prelude two-element products. Injected only when a program uses one.
+     * A file with its own type of that name keeps it; `key := value` then
+     * builds the same built-in pair under a name source text cannot spell.
      */
     static final java.util.Map<String, String> PRELUDE_PRODUCTS = java.util.Map.of(
             "Pair", """
-                    define class Pair<A, B> as
-                      pub let A first;
-                      pub let B second;
-                      constructor(A first, B second) {
-                        self.first = first;
-                        self.second = second;
+                    define class Pair<V> as
+                      pub val string key;
+                      pub val V value;
+                      constructor(string key, V value) {
+                        self.key = key;
+                        self.value = value;
                       }
                     end
                     """,
@@ -295,6 +296,8 @@ public final class Parser {
                       pub let string message;
                     end
                     """);
+    public static final String PAIR = "Pair";
+    public static final String HIDDEN_PAIR = "$Pair";
     private java.util.Set<String> usedPreludeProducts = new java.util.LinkedHashSet<>();
 
     /** Root `pure fnc` / `pure routine` declarations, verified after parsing. */
@@ -512,6 +515,8 @@ public final class Parser {
     private final java.util.LinkedHashMap<String, Token> externalFunctions = new java.util.LinkedHashMap<>();
     private final List<java.util.Map.Entry<String, Token>> directCallSites = new ArrayList<>();
 
+    private final java.util.Set<String> importedNames = new java.util.HashSet<>();
+
     /** Out-of-line `mtd (self: Owner)` methods by owner class, in source order. */
     private final java.util.LinkedHashMap<String, List<Ast.MethodDecl>> outOfLineMethods =
             new java.util.LinkedHashMap<>();
@@ -661,7 +666,9 @@ public final class Parser {
             boolean nominal = prior == CLASS || prior == STRUCT || prior == MODULE
                     || prior == TYPE || prior == TYPES || prior == ACTOR
                     || prior == ISOACTOR || prior == CONTRACT
-                    || prior == INTERFACE || prior == TRAIT;
+                    || prior == INTERFACE || prior == TRAIT || prior == ENUM
+                    || prior == IDENT && i > 1 && this.tokens.get(i - 2).type() == DEFINE
+                            && this.tokens.get(i - 1).lexeme().equals("record");
             boolean importAlias = prior == AS && next == FROM;
             boolean callableName = (prior == FNC || prior == ROUTINE)
                     && next == LPAREN;
@@ -865,7 +872,7 @@ public final class Parser {
                         + ": source trap/throw requires checked Error identity and ordinary throw lowering");
             }
         }
-        Parser parser = new Parser(LocalConstantPair.lower(scanned), null, true, false);
+        Parser parser = new Parser(scanned, null, true, false);
         parser.strictStaticTemplateKeys = true;
         parser.pureConditionals = pureConditionals;
         parser.listProfile = listProfile;
@@ -1079,7 +1086,10 @@ public final class Parser {
                     continue;
                 }
                 Ast.ImportDecl imported = parseImport();
-                if (imported != null) imports.add(imported);
+                if (imported != null) {
+                    imports.add(imported);
+                    importedNames.addAll(dev.oreslang.imports.ImportRules.exposedBindings(imported));
+                }
             }
             else if (match(EXPORT)) parseExport(exports, imports);
             else break;
@@ -1139,27 +1149,25 @@ public final class Parser {
                 parseExport(exports, imports);
                 continue;
             }
-            if (isContextualIdentifier("impl") && checkNext(IDENT)) {
+            if (check(IMPL) && checkNext(IDENT)) {
                 Token head = advance();
                 String owner = consumeTypeDeclarationName("expected impl class name");
+                implHeads.add(java.util.Map.entry(head, new Ast.TypeRef(owner,
+                        parseGenericParameters().stream().map(Ast.TypeRef::simple).toList(), false)));
+                if (check(IMPLEMENTS) || check(FOR)) {
+                    throw error(peek(), "E_IMPL: 'implements' is written on the class or struct, not on its impl block");
+                }
                 consume(AS, "expected 'as' after impl owner");
                 do {
                     if (!isContextualIdentifier("mtd") && !(check(PUB)
                             && current + 1 < tokens.size() && tokens.get(current + 1).lexeme().equals("mtd"))) {
-                        throw error(peek(), "impl requires an instance mtd");
+                        throw error(peek(), "E_IMPL: impl requires an instance mtd");
                     }
                     Modifiers member = parseModifiers();
                     if (!matchContextualIdentifier("mtd")) throw error(peek(), "expected mtd");
-                    int start = current;
-                    Ast.MethodDecl method = parseMethod(
-                            List.of(new Ast.Annotation("$ReadonlySelf", List.of())), member);
-                    for (int i = start; i + 1 < current && tokens.get(i).type() != LBRACE
-                            && tokens.get(i).type() != DOUBLE_COLON; i++) {
-                        if (tokens.get(i).type() == LPAREN && (tokens.get(i + 1).type() == SELF
-                                || tokens.get(i + 1).type() == MUT)) {
-                            throw error(tokens.get(i), "impl already supplies the receiver");
-                        }
-                    }
+                    if (check(LPAREN)) throw error(peek(), "E_IMPL: the impl block already names the receiver type");
+                    // As in the class itself, the body decides whether the method writes the object.
+                    Ast.MethodDecl method = parseMethod(List.of(), member);
                     outOfLineMethods.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(method);
                     outOfLineHeads.putIfAbsent(owner, head);
                 } while (!match(END));
@@ -1304,6 +1312,13 @@ public final class Parser {
                 // Class hierarchy markers: sealed / non-sealed / final (checked by
                 // TypeChecker.validateSealedHierarchies, ported from #1023).
                 String classMarker = null;
+                if (nominalStructAhead()) {
+                    validateOnlyVisibilityModifiers(modifiers, "structs");
+                    rejectCallableStructuralAnnotation(annotations, "struct declarations");
+                    rejectDiscardedDeclarationAnnotations(annotations, "struct declarations");
+                    rootDeclarations.add(recordVisibility(parseNominalStruct(modifiers.visibility), modifiers));
+                    continue;
+                }
                 if (isContextualIdentifier("inverted") && checkNext(CLASS)) {
                     advance();
                     classMarker = INVERTED;
@@ -1419,7 +1434,7 @@ public final class Parser {
                 if (matchContextualIdentifier("enum")) {
                     validateOnlyVisibilityModifiers(modifiers, "enums");
                     rejectCallableStructuralAnnotation(annotations, "enum declarations");
-                    rootDeclarations.add(parseTaggedEnum());
+                    rootDeclarations.add(parseTaggedEnum().withVisibility(modifiers.visibility));
                     rootDeclarations.addAll(pendingEnumMethods);
                     pendingEnumMethods.clear();
                     continue;
@@ -1504,26 +1519,11 @@ public final class Parser {
 
         for (String product : usedPreludeProducts) {
             if (!declaresProduct(rootDeclarations, product)) {
-                Ast.Program prelude = new Parser(new Lexer(PRELUDE_PRODUCTS.get(product)).scan()).parseProgram();
-                for (Ast.ModuleDecl module : prelude.modules()) {
-                    for (Ast.Decl declaration : module.declarations()) {
-                        if (declaration instanceof Ast.ClassDecl klass) {
-                            // Mark compiler-provided prelude products so actor
-                            // dependency rules treat them as builtins, not siblings.
-                            List<Ast.Annotation> marked = new ArrayList<>(klass.annotations());
-                            marked.add(new Ast.Annotation("$Prelude", List.of()));
-                            declaration = new Ast.ClassDecl(klass.name(), klass.visibility(), klass.isAbstract(),
-                                    klass.actorKind(), klass.genericParameters(), klass.parents(),
-                                    klass.interfaces(), klass.fields(), klass.constructor(), klass.methods(),
-                                    klass.actorConcurrency(), klass.sealedStateFields(), marked,
-                                    klass.actorMessageContract(), klass.migrations());
-                        }
-                        rootDeclarations.add(declaration);
-                    }
-                }
+                rootDeclarations.add(preludeClass(product));
             }
         }
         List<Ast.Annotation> rootMarkers = resolveInvertedElements(rootDeclarations, modules, imports);
+        checkImplHeads(rootDeclarations, modules);
         validateForwardTypes(rootForwards, rootDeclarations, "file root");
         resolveExtensions(rootDeclarations, imports);
         for (int i = 0; i < tokens.size(); i++) {
@@ -2185,6 +2185,24 @@ public final class Parser {
         }
     }
 
+    /** The built-in `Pair<V>`, under the name a file has for it. */
+    public static Ast.ClassDecl builtInPair(String name) { return preludeClass(name); }
+
+    private static Ast.ClassDecl preludeClass(String product) {
+        String source = PRELUDE_PRODUCTS.get(product.equals(HIDDEN_PAIR) ? PAIR : product);
+        Ast.ClassDecl klass = (Ast.ClassDecl) new Parser(new Lexer(source).scan()).parseProgram()
+                .modules().getFirst().declarations().getFirst();
+        // Mark compiler-provided prelude products so actor
+        // dependency rules treat them as builtins, not siblings.
+        List<Ast.Annotation> marked = new ArrayList<>(klass.annotations());
+        marked.add(new Ast.Annotation("$Prelude", List.of()));
+        return new Ast.ClassDecl(product, klass.visibility(), klass.isAbstract(),
+                klass.actorKind(), klass.genericParameters(), klass.parents(),
+                klass.interfaces(), klass.fields(), klass.constructor(), klass.methods(),
+                klass.actorConcurrency(), klass.sealedStateFields(), marked,
+                klass.actorMessageContract(), klass.migrations());
+    }
+
     private static boolean declaresProduct(List<Ast.Decl> declarations, String name) {
         return declarations.stream().anyMatch(d ->
                 d instanceof Ast.ClassDecl c && c.name().equals(name)
@@ -2361,7 +2379,7 @@ public final class Parser {
             if (matchContextualIdentifier("enum")) {
                 validateOnlyVisibilityModifiers(modifiers, "enums");
                 rejectCallableStructuralAnnotation(annotations, "enum declarations");
-                Ast.EnumDecl enumeration = parseTaggedEnum();
+                Ast.EnumDecl enumeration = parseTaggedEnum().withVisibility(modifiers.visibility);
                 if (!pendingEnumMethods.isEmpty()) {
                     pendingEnumMethods.clear();
                     throw error(previous(), "enum methods are supported only on root enum declarations");
@@ -2385,6 +2403,12 @@ public final class Parser {
                 rejectCallableStructuralAnnotation(annotations, "contract declarations");
                 rejectDiscardedDeclarationAnnotations(annotations, "contract declarations");
                 return recordVisibility(parseContract(modifiers.visibility), modifiers);
+            }
+            if (isContextualIdentifier("inverted") && nominalStructAhead()) {
+                validateOnlyVisibilityModifiers(modifiers, "structs");
+                rejectCallableStructuralAnnotation(annotations, "struct declarations");
+                rejectDiscardedDeclarationAnnotations(annotations, "struct declarations");
+                return recordVisibility(parseNominalStruct(modifiers.visibility), modifiers);
             }
             boolean inverted = isContextualIdentifier("inverted") && checkNext(CLASS) && advance() != null;
             if (match(CLASS)) {
@@ -3393,9 +3417,8 @@ public final class Parser {
     /**
      * `inverted` is a contextual keyword: it only means something directly after
      * `define` (and visibility/abstract modifiers), so `inverted` stays a legal
-     * identifier elsewhere. Classes were handled before this point. `define
-     * inverted struct` has no lowering yet, so it fails closed with a precise
-     * diagnostic instead of a silent fallback to ordinary row-wise storage.
+     * identifier elsewhere. Classes and structs were handled before this point,
+     * so anything else after it is refused here.
      */
     private static final String INVERTED = dev.oreslang.types.TypeChecker.INVERTED;
     /** What InvertedArray<T>, and every other array type, is used with; and where first. */
@@ -3465,6 +3488,147 @@ public final class Parser {
                 klass.sealedStateFields(), marked, klass.actorMessageContract(), klass.migrations());
     }
 
+    /** The header of each impl block, such as `Pair<T, U>`. */
+    private final List<java.util.Map.Entry<Token, Ast.TypeRef>> implHeads = new ArrayList<>();
+
+    /** An impl block belongs to a class or struct of this file and repeats its type parameters. */
+    private void checkImplHeads(List<Ast.Decl> declarations, List<Ast.ModuleDecl> modules) {
+        List<Ast.Decl> everywhere = new ArrayList<>(declarations);
+        for (Ast.ModuleDecl module : modules) everywhere.addAll(module.declarations());
+        for (var head : implHeads) {
+            for (Ast.Decl declaration : everywhere) {
+                if (!(declaration instanceof Ast.ClassDecl klass) || !klass.name().equals(head.getValue().name())) continue;
+                if (klass.actorKind() != Ast.ActorKind.NONE) {
+                    throw error(head.getKey(), "E_IMPL: " + klass.name()
+                            + " is an actor; an impl block belongs to a class or struct");
+                }
+                List<String> written = head.getValue().arguments().stream().map(Ast.TypeRef::name).toList();
+                if (!written.equals(klass.genericParameters())) {
+                    throw error(head.getKey(), "E_IMPL: an impl block repeats the type parameters of its class: "
+                            + klass.name() + (klass.genericParameters().isEmpty() ? ""
+                                    : "<" + String.join(", ", klass.genericParameters()) + ">"));
+                }
+            }
+        }
+    }
+
+    /**
+     * Structs of this file that are classes with only fields: inverted, stored in columns, with an
+     * impl block or an interface, or with fields that say who may use or assign them. The others
+     * are aliases of a closed aggregate type, whose fields can also be moved out one by one.
+     */
+    private java.util.Set<String> nominalStructs;
+
+    private java.util.Set<String> nominalStructs() {
+        if (nominalStructs != null) return nominalStructs;
+        java.util.Set<String> nominal = new java.util.HashSet<>();
+        java.util.Set<String> plain = new java.util.HashSet<>();
+        java.util.Set<String> wanted = new java.util.HashSet<>();
+        for (int i = 1; i + 2 < tokens.size(); i++) {
+            Token token = tokens.get(i);
+            Token next = tokens.get(i + 1);
+            if (token.type() == STRUCT && next.type() == IDENT && tokens.get(i + 2).type() != LBRACE) {
+                (tokens.get(i - 1).lexeme().equals("inverted") || declaresAccess(i + 2) ? nominal : plain).add(next.lexeme());
+            } else if (token.type() == IMPL && next.type() == IDENT
+                    && (tokens.get(i + 2).type() == AS || tokens.get(i + 2).type() == LT)) {
+                wanted.add(next.lexeme());
+            } else if (token.lexeme().equals("InvertedArray") && next.type() == LT) {
+                wanted.add(tokens.get(i + 2).lexeme());
+            }
+        }
+        plain.retainAll(wanted);
+        nominal.addAll(plain);
+        return nominalStructs = nominal;
+    }
+
+    /** Whether the struct whose name ends before `at` has an interface, braces, or a field with `pub`, `let` or `val`. */
+    private boolean declaresAccess(int at) {
+        if (tokens.get(at).type() != AS || tokens.get(at + 1).type() == LBRACE) return true;
+        for (int i = at + 1; i < tokens.size() && tokens.get(i).type() != END; i++) {
+            switch (tokens.get(i).type()) {
+                case PUB, PRIVATE, LET, VAL -> { return true; }
+                default -> { }
+            }
+        }
+        return false;
+    }
+
+    private boolean nominalStructAhead() {
+        if (isContextualIdentifier("inverted")) return checkNext(STRUCT);
+        return check(STRUCT) && checkNext(IDENT) && nominalStructs().contains(tokens.get(current + 1).lexeme());
+    }
+
+    /** `define [inverted] struct P as int x; pub let y: int; end`: a class that only has fields. */
+    private Ast.ClassDecl parseNominalStruct(Ast.Visibility visibility) {
+        boolean inverted = matchContextualIdentifier("inverted");
+        consume(STRUCT, "expected struct");
+        String name = consumeTypeDeclarationName("expected struct name");
+        if (check(LT)) throw error(peek(), "E_STRUCT: a struct has no type parameters yet; use a class");
+        List<Ast.TypeRef> interfaces = match(IMPLEMENTS, IMPL) ? parseTypeRefList() : List.of();
+        consume(AS, "expected 'as' after " + name);
+        boolean braces = match(LBRACE);
+        Token.Type close = braces ? RBRACE : END;
+        java.util.LinkedHashMap<String, Ast.FieldDecl> fields = new java.util.LinkedHashMap<>();
+        while (!check(close) && !check(EOF)) {
+            Ast.Visibility shown = match(PUB) ? Ast.Visibility.PUBLIC : Ast.Visibility.PRIVATE;
+            if (shown == Ast.Visibility.PRIVATE) match(PRIVATE);
+            Ast.BindingKind binding = match(LET) ? Ast.BindingKind.LET : Ast.BindingKind.VAL;
+            if (binding == Ast.BindingKind.VAL) match(VAL);
+            if (check(FNC) || check(STATIC) || isContextualIdentifier("mtd") || isContextualIdentifier("constructor")
+                    || check(IDENT) && checkNext(LPAREN)) {
+                throw error(peek(), "E_STRUCT: struct " + name + " has only fields; write its methods in 'impl "
+                        + name + " as ... end'");
+            }
+            boolean named = check(IDENT) && checkNext(COLON);
+            String field = named ? advance().lexeme() : null;
+            if (named) advance();
+            Ast.TypeRef type = parseTypeRef();
+            if (!named) field = consume(IDENT, "expected field name").lexeme();
+            if (check(EQUAL)) {
+                throw error(peek(), "E_STRUCT: a struct field has no initial value; the literal gives every field");
+            }
+            if (!match(SEMICOLON, COMMA) && !check(close) && !isImplicitNewlineTerminator()) {
+                throw error(peek(), "field declaration should end with ';'");
+            }
+            if (fields.putIfAbsent(field, new Ast.FieldDecl(
+                    field, shown, binding, type, List.of(), null, false, false)) != null) {
+                throw error(previous(), "duplicate field '" + field + "' in " + name);
+            }
+        }
+        consume(close, "expected '" + (braces ? "}" : "end") + "' after " + name);
+        if (braces) match(END);
+        if (fields.isEmpty()) throw error(previous(), name + " must declare at least one field");
+        List<Ast.Annotation> markers = new ArrayList<>();
+        markers.add(new Ast.Annotation(dev.oreslang.types.TypeChecker.STRUCT, List.of()));
+        if (inverted) markers.add(new Ast.Annotation(INVERTED, List.of()));
+        return new Ast.ClassDecl(name, visibility, false, Ast.ActorKind.NONE, List.of(), List.of(), interfaces,
+                List.copyOf(fields.values()), null, List.of(),
+                new Ast.ActorConcurrency(Ast.ActorTransport.GENERIC, 1, 1), List.of(), markers);
+    }
+
+    private boolean nominalStructLiteral(String name) {
+        if (nominalStructs().contains(name)) return true;
+        // An imported name may be a struct too; TypeChecker knows.
+        return current + 2 < tokens.size() && tokens.get(current + 1).type() == IDENT
+                && tokens.get(current + 2).type() == COLON && importedNames.contains(name);
+    }
+
+    /** `P{y: 2, x: 1}`: the values are computed in the order in which they are written. */
+    private Ast.Expr parseNominalStructLiteral(String name) {
+        consume(LBRACE, "expected '{' after " + name);
+        java.util.LinkedHashMap<String, Ast.Expr> values = new java.util.LinkedHashMap<>();
+        while (!check(RBRACE)) {
+            String field = consumeStaticObjectKeyName("expected struct field name");
+            consume(COLON, "expected ':' after struct field name");
+            if (values.putIfAbsent(field, new Ast.NamedArgExpr(field, parseExpression())) != null) {
+                throw error(previous(), "E_STRUCT: " + name + " gives the field " + field + " twice");
+            }
+            if (!match(COMMA)) break;
+        }
+        consume(RBRACE, "expected '}' after struct literal");
+        return new Ast.NewExpr(Ast.TypeRef.simple(name), List.copyOf(values.values()), true);
+    }
+
     private void rejectUnimplementedInvertedAggregate() {
         if (!check(IDENT) || !peek().lexeme().equals("inverted")) return;
         Token keyword = peek();
@@ -3472,11 +3636,7 @@ public final class Parser {
             throw error(keyword, "E_INVERTED_ACTOR: 'inverted' must be followed by 'class' or 'struct'; "
                     + "an actor may hold an InvertedArray in its state");
         }
-        if (!checkNext(STRUCT)) {
-            throw error(keyword, "E_INVERTED_SYNTAX: 'inverted' must be followed by 'class' or 'struct'");
-        }
-        throw error(keyword, "'define inverted struct' is not yet executable on this backend; it is rejected"
-                + " rather than silently lowered to row-wise (AoS) storage. Use 'define inverted class'");
+        throw error(keyword, "E_INVERTED_SYNTAX: 'inverted' must be followed by 'class' or 'struct'");
     }
 
     private void validateClassModifiers(Modifiers modifiers) {
@@ -5541,7 +5701,26 @@ public final class Parser {
      * Explicit stable tags and enum methods retain the existing as/end syntax.
      * Both forms enter the same nominal enum registry and payload checks.
      */
-    private Ast.EnumDecl parseCanonicalEnum(String name) {
+    /** `<T, K: Eq>` after the name of an enum. */
+    private List<Ast.EnumParameter> parseEnumParameters() {
+        if (!match(LT)) return List.of();
+        List<Ast.EnumParameter> parameters = new ArrayList<>();
+        do {
+            Token name = consume(IDENT, "expected generic parameter name");
+            if (name.lexeme().equals("_") || parameters.stream().anyMatch(each -> each.name().equals(name.lexeme()))) {
+                throw error(name, "invalid or duplicate generic parameter '" + name.lexeme() + "'");
+            }
+            Token bound = match(COLON) ? consume(IDENT, "expected a generic bound after ':'") : null;
+            if (bound != null && !bound.lexeme().equals("Eq")) {
+                throw error(bound, "E_GENERIC_BOUND: an enum takes the bound Eq, not " + bound.lexeme());
+            }
+            parameters.add(new Ast.EnumParameter(name.lexeme(), bound != null));
+        } while (match(COMMA));
+        consume(GT, "expected '>' after generic parameters");
+        return parameters;
+    }
+
+    private Ast.EnumDecl parseCanonicalEnum(String name, List<Ast.EnumParameter> parameters) {
         List<Ast.EnumCase> cases = new ArrayList<>();
         java.util.Set<String> names = new java.util.HashSet<>();
         while (!check(RBRACE) && !check(EOF)) {
@@ -5565,12 +5744,13 @@ public final class Parser {
         if (cases.isEmpty()) {
             throw error(previous(), "enum must declare at least one case");
         }
-        return new Ast.EnumDecl(name, cases);
+        return new Ast.EnumDecl(name, parameters, cases);
     }
 
     private Ast.EnumDecl parseTaggedEnum() {
         String name = consume(IDENT, "expected enum name").lexeme();
-        if (match(LBRACE)) return parseCanonicalEnum(name);
+        List<Ast.EnumParameter> parameters = parseEnumParameters();
+        if (match(LBRACE)) return parseCanonicalEnum(name, parameters);
         consume(AS, "expected 'as' after enum name");
         List<Ast.EnumCase> cases = new ArrayList<>();
         java.util.Set<String> names = new java.util.HashSet<>();
@@ -5578,6 +5758,7 @@ public final class Parser {
         int nextTag = 1;
         while (!check(END) && !check(EOF)) {
             if (check(IDENT) && checkNext(LPAREN)) {
+                if (!parameters.isEmpty()) throw error(peek(), "methods of a generic enum are not supported");
                 parseEnumMethod(name, names);
                 continue;
             }
@@ -5585,7 +5766,7 @@ public final class Parser {
             if (!names.add(start.lexeme())) {
                 throw error(start, "duplicate enum case " + start.lexeme());
             }
-            Ast.TypeRef payload = match(COLON) ? parseTypeRef() : null;
+            Ast.TypeRef payload = match(COLON) || check(LBRACE) ? parseTypeRef() : null;
             int tag;
             if (match(EQUAL)) {
                 long raw = Long.parseLong(
@@ -5630,7 +5811,7 @@ public final class Parser {
         if (cases.size() > 4096) {
             throw error(previous(), "enum exceeds 4096 cases");
         }
-        return new Ast.EnumDecl(name, cases);
+        return new Ast.EnumDecl(name, parameters, cases);
     }
 
     private Ast.TypeAliasDecl parseTypeDenotation(List<Ast.Annotation> annotations, Modifiers before) {
@@ -6951,6 +7132,16 @@ public final class Parser {
             if (infer || args.size() != 1) throw error(previous(), "InvertedArray<T> needs one element class");
             invertedElements.putIfAbsent(args.getFirst(), previous());
             return new Ast.TypeRef("Array", args, false);
+        }
+        if (name.equals("Pair") && !infer && !args.isEmpty() && !shadowedOfTypes.contains(name)) {
+            // Pair<string, V> is the older spelling of Pair<V>; a key is always a string.
+            if (args.size() == 2) {
+                Ast.TypeRef key = args.removeFirst();
+                if (!key.arguments().isEmpty() || !key.name().equalsIgnoreCase("string"))
+                    throw error(previous(), "E_TYPE: the key of a Pair is a string; write Pair<V>");
+            }
+            if (args.size() != 1) throw error(previous(), "E_ARITY: Pair<V> takes the type of its value");
+            usedPreludeProducts.add(name);
         }
         if (args.size() == 1 && List.of("Array", "List", "Vector", "Slice").contains(name)) {
             plainElements.putIfAbsent(args.getFirst(), previous());
@@ -8325,7 +8516,7 @@ public final class Parser {
         List<Ast.SelectArm> arms = new ArrayList<>();
         boolean seenDefault = false;
         while (!(endDelimited ? check(END) : check(RBRACE)) && !check(EOF)) {
-            if (matchContextualKeyword("when", "case")) {
+            if (matchContextualKeyword("when", "case", "upon", "ready")) {
                 if (seenDefault) {
                     throw error(previous(), "select default arm must be last");
                 }
@@ -8435,7 +8626,7 @@ public final class Parser {
                 continue;
             }
 
-            throw error(peek(), "expected when/case/default inside select");
+            throw error(peek(), "expected when/case/upon/ready/default inside select");
         }
 
         if (endDelimited) {
@@ -9242,8 +9433,12 @@ public final class Parser {
             name = consume(IDENT, "expected binding name after typed const sigil").lexeme();
         } else if (functionShorthand) {
             name = consume(IDENT, "expected function binding name").lexeme();
-        } else if (canonicalAttoSource && check(IDENT) && checkNext(COLON_ASSIGN)) {
-            throw error(tokens.get(current + 1), "E_PAIR_STORAGE_UNSUPPORTED: stored Pair bindings require nominal typed lowering");
+        } else if (check(IDENT) && checkNext(COLON_ASSIGN)) {
+            // `const y := 5;` is exactly `const y = y := 5;`.
+            name = peek().lexeme();
+            Ast.Expr pair = parsePair();
+            consume(SEMICOLON, "expected ';' after the value of a pair");
+            return new Ast.BindingStmt(kind, null, name, pair, mutableReferent);
         } else if (check(IDENT) && nameIsFollowedByIoDeclarationRead()) {
             name = advance().lexeme(); // `val name << source;`
         } else if (looksLikeNamedCallableBindingSignature()) {
@@ -11881,10 +12076,32 @@ public final class Parser {
         return null;
     }
 
+    /** `key := value` at the current token. The name on the left is the key itself and is never looked up. */
+    private Ast.Expr parsePair() {
+        Ast.Expr key = new Ast.LiteralExpr(advance().lexeme());
+        consume(COLON_ASSIGN, "expected ':=' after the key of a pair");
+        if (inlinePairLiteral()) throw pairChain();
+        Ast.Expr value = parsePipeline();
+        if (check(COLON_ASSIGN) || check(FAT_ARROW)) throw pairChain();
+        return newPair(List.of(), List.of(key, value));
+    }
+
+    private IllegalArgumentException pairChain() {
+        return error(peek(), "E_PAIR_CHAIN: put parentheses around one of the pairs; ':=' does not chain");
+    }
+
+    /** The built-in pair, also where a file has its own type called Pair. */
+    private Ast.NewExpr newPair(List<Ast.TypeRef> arguments, List<Ast.Expr> items) {
+        String product = shadowedOfTypes.contains(PAIR) ? HIDDEN_PAIR : PAIR;
+        usedPreludeProducts.add(product);
+        return new Ast.NewExpr(new Ast.TypeRef(product, arguments, arguments.isEmpty()), items);
+    }
+
     private Ast.Expr parseAssignment() {
+        if (inlinePairLiteral()) return parsePair();
         Ast.Expr expr = parsePipeline();
-        if (canonicalAttoSource && check(COLON_ASSIGN)) {
-            throw error(peek(), "E_PAIR_STORAGE_UNSUPPORTED: standalone Pair values require nominal typed lowering");
+        if (check(COLON_ASSIGN)) {
+            throw error(peek(), "E_PAIR_KEY: the left side of ':=' is a name or a string literal");
         }
         rejectUnsupportedActorPipeline();
         String compound = checkCompoundShift();
@@ -13469,7 +13686,7 @@ public final class Parser {
             Ast.Expr channel = null;
             Ast.Expr written = null;
             SelectReadBinding binding = null;
-            if (matchContextualKeyword("when", "case")) {
+            if (matchContextualKeyword("when", "case", "upon", "ready")) {
                 if (seenDefault) throw error(previous(), "select default arm must be last");
                 rejectPerArmChannelWaitModifier();
                 if (match(READCH) || match(AWAIT)) {
@@ -13493,7 +13710,7 @@ public final class Parser {
                 consume(COLON, "select default arm requires ':'");
                 operation = Ast.ChannelOperation.DEFAULT;
             } else {
-                throw error(peek(), "expected when/case/default inside select");
+                throw error(peek(), "expected when/case/upon/ready/default inside select");
             }
             if (check(FAT_ARROW)) {
                 throw error(peek(), "select arms use the slim arrow '->'; '=>' is not an arm delimiter");
@@ -13608,7 +13825,8 @@ public final class Parser {
                 return new Ast.TupleExpr(items);
             case "Pair":
             case "Entry":
-                if (items.size() != 2) throw error(previous(), kind + ".of expects exactly two values");
+                if (items.size() != 2) throw error(previous(), "E_ARITY: " + kind + ".of takes a key and a value");
+                if (kind.equals("Pair")) return newPair(List.of(), items);
                 usedPreludeProducts.add(kind);
                 return new Ast.NewExpr(new Ast.TypeRef(kind, List.of(), true), items);
             default:
@@ -13810,6 +14028,15 @@ public final class Parser {
                 // function-value representation with ownership and AOT proof.
                 throw error(peek(), (factory.equals("Map.of_entries") ? factory : factory + ".of")
                         + " must be invoked as a checked collection factory");
+            } else if (PAIR.equals(canonicalOfFactory(expr)) && check(LT) && adjacent(previous(), peek())
+                    && looksLikeTypeArgumentCall()) {
+                List<Ast.TypeRef> types = parseCallTypeArguments();
+                if (types.size() != 1) throw error(previous(), "E_ARITY: Pair.of<V> takes the type of its value");
+                consume(LPAREN, "expected '(' after Pair.of type arguments");
+                List<Ast.Expr> items = parseArgumentsUntil(RPAREN);
+                consume(RPAREN, "expected ')' after Pair.of arguments");
+                if (items.size() != 2) throw error(previous(), "E_ARITY: Pair.of takes a key and a value");
+                expr = newPair(types, items);
             } else if (check(LT) && adjacent(previous(), peek()) && looksLikeTypeArgumentCall()) {
                 List<Ast.TypeRef> typeArguments = parseCallTypeArguments();
                 consume(LPAREN, "expected '(' after call type arguments");
@@ -13852,16 +14079,53 @@ public final class Parser {
                 } else {
                     expr = new Ast.MemberExpr(expr, member);
                 }
+            } else if (expr instanceof Ast.NameExpr name && check(LBRACE) && nominalStructLiteral(name.name())) {
+                expr = parseNominalStructLiteral(name.name());
             } else if (expr instanceof Ast.NameExpr name && check(LBRACE)
                     && rootAggregateShapes.containsKey(name.name())) {
                 // `Point{ x: 3 }` for a root define struct/record: the same checked
                 // literal as `struct{x: int}{x: 3}` / `record{...}`.
                 RootAggregate shape = rootAggregateShapes.get(name.name());
-                expr = parseObjectLiteral(shape.struct() ? Ast.ObjectKind.EXPLICIT_STRUCT : Ast.ObjectKind.RECORD,
+                Ast.ObjectExpr literal = parseObjectLiteral(
+                        shape.struct() ? Ast.ObjectKind.EXPLICIT_STRUCT : Ast.ObjectKind.RECORD,
                         shape.struct() ? shape.fields() : List.of());
+                if (shape.struct() && literal.fields().stream().noneMatch(Ast.ObjectField::spread)) {
+                    for (Ast.StructFieldSpec field : shape.fields()) {
+                        if (literal.fields().stream().anyMatch(given -> given.name().equals(field.name()))) continue;
+                        throw error(previous(), "E_STRUCT: field " + field.name() + " of " + name.name() + " has no value");
+                    }
+                }
+                expr = literal;
             } else if (expr instanceof Ast.MemberExpr enumCase && startsEnumPayload(enumCase)) {
                 // `Level.High { by: 1 }` is `Level.High({ by: 1 })`.
                 expr = new Ast.CallExpr(expr, List.of(parseAnonymousRecord(true)));
+            } else if (startsVariantTypeArguments(expr)) {
+                // `Poll<int>.Ready { value: 1 }`: the call carries the type arguments of the enum.
+                List<Ast.TypeRef> types = parseCallTypeArguments();
+                consume(DOT, "expected '.' after the type arguments of an enum");
+                Ast.MemberExpr variant = new Ast.MemberExpr(expr, consume(IDENT, "expected an enum variant").lexeme());
+                List<Ast.Expr> fields = List.of();
+                if (startsEnumPayload(variant)) {
+                    fields = List.of(parseAnonymousRecord(true));
+                } else if (match(LPAREN)) {
+                    fields = parseCallArgumentsUntil(RPAREN);
+                    consume(RPAREN, "expected ')' after arguments");
+                }
+                expr = new Ast.CallExpr(variant, types, true, fields);
+            } else if (isContextualIdentifier("with") && checkNext(LT) && namesVariant(
+                    expr instanceof Ast.CallExpr made ? made.callee() : expr)) {
+                // `Poll.Pending with <T=int>` says the same as `Poll<int>.Pending`.
+                Token clause = advance();
+                List<Ast.TypeRef> types = parseCallTypeArguments();
+                if (expr instanceof Ast.CallExpr made) {
+                    if (made.typeArgumentsPresent()) {
+                        throw error(clause, "the type arguments of this variant are written twice; "
+                                + "keep the ones after the enum or the `with` clause");
+                    }
+                    expr = new Ast.CallExpr(made.callee(), types, true, made.arguments());
+                } else {
+                    expr = new Ast.CallExpr(expr, types, true, List.of());
+                }
             } else if (expr instanceof Ast.NameExpr name
                     && check(LBRACE) && isLocalTypeName(name.name())) {
                 expr = parseLocalAggregateConstructor(name.name());
@@ -15328,6 +15592,11 @@ public final class Parser {
                         List.of(wrapped, interceptor));
             }
             if (PRELUDE_PRODUCTS.containsKey(type.name())) usedPreludeProducts.add(type.name());
+            if (nominalStructs().contains(type.name())
+                    || rootAggregateShapes.containsKey(type.name()) && rootAggregateShapes.get(type.name()).struct()) {
+                throw error(previous(), "E_STRUCT: " + type.name() + " is a struct; build it with "
+                        + type.name() + "{field: value}");
+            }
             return new Ast.NewExpr(type, args);
         }
         if (match(OBJ)) {
@@ -15493,7 +15762,7 @@ public final class Parser {
 
     // The atomic token must not be classified as named arguments or Record fields.
     private boolean inlinePairLiteral() {
-        return canonicalAttoSource && (check(IDENT) || check(STRING)) && checkNext(COLON_ASSIGN);
+        return (check(IDENT) || check(STRING)) && checkNext(COLON_ASSIGN);
     }
 
     private Token readInlinePairLiteralKey() {
@@ -15549,6 +15818,7 @@ public final class Parser {
                 if (entryOnly) throw error(peek(), "Map.of_entries accepts Entry items only, not Pair");
                 itemKind = 1;
                 key = new Ast.LiteralExpr(readInlinePairLiteralKey().lexeme());
+                if (inlinePairLiteral()) throw pairChain();
                 value = parseExpression();
             } else if (inlineProductFactory("Pair") || inlineProductFactory("Entry")) {
                 boolean pair = inlineProductFactory("Pair");
@@ -15624,8 +15894,7 @@ public final class Parser {
             } else {
                 // An immediate := item is Pair syntax, not a named call argument.
                 // Reuse the canonical lexer token and the same key proof as Pair.of.
-                boolean literalPair = canonicalAttoSource
-                        && (check(IDENT) || check(STRING)) && checkNext(COLON_ASSIGN);
+                boolean literalPair = inlinePairLiteral();
                 boolean pair = literalPair || inlineProductFactory("Pair");
                 if (pairStyle != null && pairStyle != pair)
                     throw error(peek(), "Record.of cannot mix named fields and Pair items in this profile");
@@ -15635,6 +15904,7 @@ public final class Parser {
                     Token key = advance();
                     consume(COLON_ASSIGN, "expected ':=' after inline Pair key");
                     name = checkedInlineRecordPairName(key.lexeme());
+                    if (inlinePairLiteral()) throw pairChain();
                 } else if (pair) {
                     openInlineProductFactory();
                     name = readInlineRecordPairName();
@@ -15662,9 +15932,7 @@ public final class Parser {
                     throw error(previous(), "duplicate named field in Record.of: '" + name + "'");
                 }
                 Ast.Expr value = canonicalAttoSource ? parseRecordFieldValue() : parseExpression();
-                if (literalPair && check(COLON_ASSIGN)) {
-                    throw error(peek(), "E_PAIR_STORAGE_UNSUPPORTED: standalone Pair values require nominal typed lowering");
-                }
+                if (literalPair && check(COLON_ASSIGN)) throw pairChain();
                 if (pair && !literalPair) consume(RPAREN, "Pair.of requires exactly two arguments");
                 fields.add(Ast.ObjectField.named(name, value));
             }
@@ -15741,7 +16009,7 @@ public final class Parser {
                     consume(COLON, "expected ':' after struct field name");
                     fields.add(Ast.ObjectField.named(name, parseExpression()));
                 }
-            } while (match(COMMA));
+            } while (match(COMMA) && !(explicitStruct && check(RBRACE)));
         }
         consume(RBRACE, explicitStruct
                 ? "expected '}' after explicit struct initializer"
@@ -16818,6 +17086,11 @@ public final class Parser {
     }
 
     private Ast.Expr parseRecordFieldValue() {
+        if (inlinePairLiteral()) {
+            // `{ x: age := 41 }` stores a pair. After `x :=` a second one would be a chain.
+            if (previous().type() == COLON_ASSIGN) throw pairChain();
+            if (previous().type() == EQUAL || previous().type() == COLON) return parsePair();
+        }
         // An ungrouped second '=' cannot be a hidden assignment expression.
         Ast.Expr value = parsePipeline();
         if (check(EQUAL))
@@ -16882,9 +17155,35 @@ public final class Parser {
 
     /** {@code Enum.Case { field:}. Whether the name is an enum case is the type checker's question. */
     private boolean startsEnumPayload(Ast.MemberExpr member) {
-        return member.receiver() instanceof Ast.NameExpr owner && Character.isUpperCase(owner.name().charAt(0))
-                && Character.isUpperCase(member.member().charAt(0)) && check(LBRACE) && current + 2 < tokens.size()
+        return namesVariant(member) && check(LBRACE) && current + 2 < tokens.size()
                 && tokens.get(current + 1).type() == IDENT && tokens.get(current + 2).type() == COLON;
+    }
+
+    /** {@code Poll.Ready} or {@code lib.Poll.Ready}. */
+    private static boolean namesVariant(Ast.Expr expression) {
+        return expression instanceof Ast.MemberExpr member && Character.isUpperCase(member.member().charAt(0))
+                && namesEnum(member.receiver());
+    }
+
+    private static boolean namesEnum(Ast.Expr expression) {
+        return expression instanceof Ast.NameExpr owner && Character.isUpperCase(owner.name().charAt(0))
+                || expression instanceof Ast.MemberExpr imported && imported.receiver() instanceof Ast.NameExpr
+                        && Character.isUpperCase(imported.member().charAt(0));
+    }
+
+    /** {@code <int>.Ready} directly after the name of an enum. */
+    private boolean startsVariantTypeArguments(Ast.Expr owner) {
+        if (!namesEnum(owner) || !check(LT) || !adjacent(previous(), peek())) return false;
+        int depth = 0;
+        for (int i = current; i + 2 < tokens.size() && i - current <= 256; i++) {
+            Token.Type type = tokens.get(i).type();
+            if (type == LT) depth++;
+            else if (type == GT && --depth == 0) {
+                return tokens.get(i + 1).type() == DOT && tokens.get(i + 2).type() == IDENT
+                        && Character.isUpperCase(tokens.get(i + 2).lexeme().charAt(0));
+            } else if (type == SEMICOLON || type == LPAREN || type == RBRACE || type == EOF) return false;
+        }
+        return false;
     }
 
     private Ast.ObjectExpr parseAnonymousRecord(boolean explicit) {

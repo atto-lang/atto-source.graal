@@ -428,7 +428,7 @@ public final class TreeShaker {
                 for (Ast.Expr argument : created.arguments()) {
                     arguments.add(substitute(argument, substitutions, shadowed));
                 }
-                return new Ast.NewExpr(created.type(), arguments);
+                return created.with(arguments);
             }
             if (expression instanceof Ast.AwaitExpr awaited) {
                 Ast.AwaitExpr rebuilt = new Ast.AwaitExpr(
@@ -1058,7 +1058,7 @@ public final class TreeShaker {
                 for (Ast.Expr argument : created.arguments()) {
                     arguments.add(rewriteExpression(argument, module, locals));
                 }
-                return new Ast.NewExpr(created.type(), arguments);
+                return created.with(arguments);
             }
             if (expression instanceof Ast.AwaitExpr awaited) {
                 Ast.AwaitExpr rebuilt = new Ast.AwaitExpr(
