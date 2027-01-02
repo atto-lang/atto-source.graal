@@ -450,9 +450,10 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
                     tenantId, workflowId, runId, now, now);
             // Revoke every expired process, including shards outside a smaller
             // replacement layout. Keep epoch rows so later growth cannot replay a claim.
+            // This process keeps what nobody took while it was late, so its keys go on without a new start.
             change("UPDATE durable_shards SET owner='' WHERE " + TYPE
-                    + " AND owner<>'' AND owner NOT IN (SELECT process FROM durable_processes WHERE " + TYPE + ")",
-                    tenantId, workflowId, runId, tenantId, workflowId, runId);
+                    + " AND owner<>'' AND owner NOT IN (SELECT process FROM durable_processes WHERE " + TYPE + ") AND NOT (owner=? AND shard<?)",
+                    tenantId, workflowId, runId, tenantId, workflowId, runId, process, (long) shards);
             change("""
                     INSERT OR REPLACE INTO durable_processes (tenant,workflow,run,process,shards,until_ms,lease_ms)
                     VALUES (?,?,?,?,?,?,?)""", tenantId, workflowId, runId, process, (long) shards, now + time, time);
