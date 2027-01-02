@@ -14767,9 +14767,9 @@ public final class ActorRuntime implements AutoCloseable {
                 turnFence++; // the cleanup may have left continuations of its own
                 if (restart == pending) restart = null;
             }
+            commitStep(); // what on_start sent, before anyone can see this actor as idle
             // The abandoned messages count as handled, so that a drain can finish.
             for (long sequence : abandoned) markMessageProcessed(sequence);
-            commitStep(); // what on_start sent
         }
 
         private static RuntimeException rethrowable(Throwable cause) {
