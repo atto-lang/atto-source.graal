@@ -2094,6 +2094,21 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         @Override
+        public void wentBack(String actorTypeName, ActorRuntime.ActorCodeExecutor earlier, Throwable cause, long lostChanges) {
+            context.reportActorFailure("actor " + actorTypeName + ActorRuntime.wentBackText(codeImage() != earlier.codeImage(), lostChanges));
+        }
+
+        @Override
+        public void keepsNoState(String actorTypeName) {
+            context.reportActorFailure("actor " + actorTypeName + ActorRuntime.NO_KEPT_STATE);
+        }
+
+        @Override
+        public void lostMail(String actorTypeName, long messages) {
+            context.reportActorFailure("actor " + actorTypeName + ActorRuntime.lostMailText(messages));
+        }
+
+        @Override
         public boolean isPanic(Throwable failure) {
             return dev.oreslang.runtime.TrapFailurePolicy.isPanic(failure, OresPanic.class);
         }
@@ -21736,6 +21751,12 @@ public final class OresEvalRootNode extends RootNode {
             if (object.ownedState != null) object.ownedState.trackSteps(undo);
             if (object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps fields) fields.trackSteps(undo);
             return object.fields.isEmpty() || object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps;
+        }
+        @Override public boolean stepChanged() {
+            return undo.stepChanged()
+                    || object.sealed != null && object.sealed.stepChanged()
+                    || object.ownedState != null && object.ownedState.stepChanged()
+                    || object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps fields && fields.stepChanged();
         }
         @Override public void commitStep() {
             if (object.sealed != null) object.sealed.commitStep();
