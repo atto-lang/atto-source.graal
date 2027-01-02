@@ -226,6 +226,10 @@ atto-deploy canary  --service shop --cohort Cart --steps 1,10,100 --samples 500 
   `inspect` counts it.
 - **Canary:** a good sample is a message that was finished on the new version. A failure
   is a message that failed on it, or an actor whose state could not be moved.
+- **Limit:** an actor ends if it fails a fourth time within ten seconds, also on a new
+  version. A canary normally takes the version back before that, but on a very busy machine
+  it may be too late. Keeping such an actor on its old version (atto-spec chapter 27, rule
+  24) is not built yet.
 - **Refused by `stage`:** an actor with other start values, a state that cannot be carried
   over, and a version that uses an actor which the program does not have or has with other
   messages or start values.
