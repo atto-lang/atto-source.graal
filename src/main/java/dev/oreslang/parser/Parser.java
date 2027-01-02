@@ -3742,12 +3742,17 @@ public final class Parser {
         }
     }
 
-    private void validateInterfaceCallableModifiers(Modifiers modifiers) {
-        if (modifiers.visibilitySeen || modifiers.async || modifiers.suspends || modifiers.generator || modifiers.nonLexical || modifiers.trapped
+    private void validateInterfaceCallableModifiers(Modifiers modifiers, boolean mayWait) {
+        if (modifiers.visibilitySeen || !mayWait && waits(modifiers) || modifiers.generator || modifiers.nonLexical || modifiers.trapped
                 || modifiers.isStatic || modifiers.isAbstract || modifiers.shared || modifiers.untrusted) {
             throw error(previous(),
-                    "interface callable signatures currently accept only the structural callable modifier");
+                    mayWait ? "interface callable signatures accept only the modifiers susp and structural"
+                            : "module contract signatures accept only the structural callable modifier");
         }
+    }
+
+    private static boolean waits(Modifiers modifiers) {
+        return modifiers.async || modifiers.suspends;
     }
 
     private void validateNoModifiers(Modifiers modifiers, String context) {
@@ -4561,34 +4566,17 @@ public final class Parser {
             // silently treated as ordinary actor methods before runtime
             // teardown dispatch and typed exceptional-effect lowering exist.
             if (check(IDENT) && peek().lexeme().equals("tear_down")) {
-                int lifecycleStartToken = current;
                 Ast.MethodDecl teardown = parseMethod(annotations, mods);
-                // Fail closed at admission, not after state has already been
-                // mutated during shutdown. Nested lambda/defer awaits are also
-                // disallowed in this first synchronous lifecycle slice.
-                for (int i = lifecycleStartToken; i < current; i++) {
-                    Token token = tokens.get(i);
-                    if (token.type() == AWAIT
-                            || (token.type() == RT
-                                    && i + 1 < current
-                                    && tokens.get(i + 1).lexeme().equals("cooperate"))) {
-                        throw error(token,
-                                "actor tear_down cannot await or cooperate until "
-                                        + "scheduler-owned async teardown lowering exists");
-                    }
-                }
                 // tear_down is a runtime-only lifecycle entry point, not an
-                // ordinary user-invokable actor method. The first executable
-                // slice is synchronous; suspend/async awaits require a pinned
-                // teardown continuation and are rejected until implemented.
-                if (teardown.isStatic() || teardown.async() || teardown.suspends()
+                // ordinary user-invokable actor method. One that waits is a susp method.
+                if (teardown.isStatic() || teardown.async()
                         || teardown.arity() != 0
                         || !teardown.genericParameters().isEmpty()
                         || !teardown.returnType().name().equals("void")
                         || !teardown.returnType().arguments().isEmpty()) {
                     throw error(previous(),
-                            "actor tear_down must be a synchronous, nonstatic, "
-                                    + "zero-argument, nongeneric void lifecycle method");
+                            "actor tear_down must be a nonstatic, zero-argument, "
+                                    + "nongeneric void lifecycle method");
                 }
                 if (methods.stream().anyMatch(m -> m.name().equals("tear_down"))) {
                     throw error(previous(), "actor tear_down may be declared only once");
@@ -5032,7 +5020,7 @@ public final class Parser {
                                         : looksLikeNominalInterfaceCallableHead(current))
                         && !bareInterfaceMemberHasBody())) {
                 memberModifiers = mergeModifiers(memberModifiers, parseModifiers());
-                validateInterfaceCallableModifiers(memberModifiers);
+                validateInterfaceCallableModifiers(memberModifiers, !moduleContract);
                 CallableStructural callableStructural = normalizeCallableStructural(memberAnnotations, memberModifiers.structural);
                 if (!callableStructural.annotations().isEmpty()) {
                     throw error(previous(),
@@ -5061,7 +5049,7 @@ public final class Parser {
                     consumeMemberTerminator(terminator, "interface function signature should end with ';'");
                 }
                 members.add(new Ast.InterfaceFunctionDecl(memberName, callableStructural.enabled(), memberGenerics, params, returns, effects,
-                        mutableReceiver));
+                        mutableReceiver, waits(memberModifiers)));
                 continue;
             }
 
@@ -5082,7 +5070,7 @@ public final class Parser {
                         method.genericParameters(), method.parameters(), method.returnType(),
                         method.effects(), OwnershipChecker.declaresWritableReceiver(method)
                                 || OwnershipChecker.infersReceiver(method)
-                                        && OwnershipChecker.assignsSelfField(method.body())));
+                                        && OwnershipChecker.assignsSelfField(method.body()), method.async() || method.suspends()));
                 if (!method.isAbstract()) {
                     traitDefaults.computeIfAbsent(name, ignored -> new ArrayList<>()).add(method);
                 }
@@ -8268,6 +8256,19 @@ public final class Parser {
                             ? "yield* statement should end with ';'"
                             : "yield statement should end with ';'");
             return new Ast.YieldStmt(value, delegated);
+        }
+        if (check(SUSPENDS) && checkNext(DEFER)) {
+            // The block may wait. It runs in place, as a part of this function.
+            advance();
+            advance();
+            if (match(PIPE)) {
+                consume(PIPE, "a deferred cleanup takes no parameters");
+                consume(ARROW, "expected '->' after '||'");
+            }
+            if (!check(LBRACE)) throw error(peek(), "susp defer takes a block, such as susp defer { await close(); };");
+            List<Ast.Stmt> cleanup = parseDeferNullaryBlock().blockBody();
+            consumeStatementTerminator("defer statement should end with ';'");
+            return new Ast.DeferStmt(new Ast.LambdaExpr(List.of(), null, cleanup, false, null, true));
         }
         if (match(DEFER)) {
             Ast.Expr expression;

@@ -485,7 +485,7 @@ final class CompiledActorProgramTest {
         refused("define actor A as\n  receive(ActorMail<int> mail): void { return; }\n  tear_down(): void { return; }\nend" + main,
                 "tear_down of A");
         refused("define actor A as\n  receive(ActorMail<int> mail): void { return; }\n  susp on_start(): void { await sleep(1ms); }\nend" + main,
-                "must be synchronous");
+                "on_start of A, which waits");
         refused("susp fnc one(): int { return 1; }\npub susp fnc main(): int { return 1 + await one(); }\n", "waiting inside ReturnStmt");
         refused("pub fnc main(): int { val a = spawn Missing(); return 0; }\n", "Missing");
     }
