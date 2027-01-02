@@ -176,10 +176,7 @@ public final class HttpReceiveAotCompiler {
                     public static ActorRuntime.ActorCodeExecutor install(SharedCodeImageStore store, NativeHttp http) {
                         return new %s(store.publishCompiled(%s.class.getName(), "%s"), http);
                     }
-                    private static final class SourcePanic extends RuntimeException implements UntrappableTaskFailure {
-                        SourcePanic(String message) { super(message, null, true, false); }
-                    }
-                    private static void panic(String message) { throw new SourcePanic(message); }
+                    private static void panic(String message) { throw new CompiledPanic(message); }
                     private static long unwrapInt(java.util.OptionalLong value) {
                         if (value.isEmpty()) throw GuestOrdinaryThrow.signal(GuestErrorValue.optionUnwrap());
                         return value.getAsLong();
