@@ -2532,6 +2532,56 @@ public final class TypeChecker {
                             + "declare the enclosing callable susp");
     }
 
+    /** A caller sees only the interface, so a method waits exactly when its interface says so. */
+    private void requireSameWaiting(Ast.ClassDecl klass, Ast.InterfaceDecl iface, Set<Ast.InterfaceDecl> seen) {
+        if (!seen.add(iface)) return;
+        for (Ast.InterfaceMember member : iface.members()) {
+            if (!(member instanceof Ast.InterfaceFunctionDecl slot)) continue;
+            ResolvedMethod found = findMethodTarget(klass, nominalClassType(klass), slot.name(),
+                    slot.parameters().size(), new LinkedHashSet<>());
+            if (found == null) continue;
+            boolean waits = found.method().suspends() || found.method().async();
+            if (waits == slot.suspends()) continue;
+            throw new IllegalArgumentException("E_INTERFACE: method '" + klass.name() + "." + slot.name()
+                    + (waits ? "' waits, but interface '" : "' never waits, but interface '") + iface.name()
+                    + (waits ? "' does not declare it with susp" : "' declares it with susp; declare the method with susp too"));
+        }
+        for (Ast.TypeRef parentRef : iface.parents()) {
+            Ast.InterfaceDecl parent = findInterface(parentRef.name());
+            if (parent != null) requireSameWaiting(klass, parent, seen);
+        }
+    }
+
+    /** Whether the interface, or one that it extends, has a method declared with susp. */
+    private boolean declaresWaiting(Ast.InterfaceDecl iface, Set<Ast.InterfaceDecl> seen) {
+        if (iface == null || iface.moduleContract() || !seen.add(iface)) return false;
+        for (Ast.InterfaceMember member : iface.members()) {
+            if (member instanceof Ast.InterfaceFunctionDecl slot && slot.suspends()) return true;
+        }
+        return iface.parents().stream().anyMatch(parent -> declaresWaiting(findInterface(parent.name()), seen));
+    }
+
+    /**
+     * A suspending function may take the interface as a parameter and then knows nothing about the
+     * object. So each class proves here, once, that its fields stay valid while a task waits.
+     */
+    private void requireFieldsOutliveWait(Ast.ClassDecl klass, Named interfaceType) {
+        Map<String, Type> visible = new HashMap<>();
+        // The caller proves the type arguments that the interface shows.
+        for (Type argument : interfaceType.arguments()) {
+            if (argument instanceof Generic shown) visible.put(shown.name(), Primitive.INT);
+        }
+        boolean previous = staysWithCaller;
+        staysWithCaller = true;
+        try {
+            if (isSendSafe(nominalClassType(klass), new LinkedHashSet<>(), visible)) return;
+        } finally {
+            staysWithCaller = previous;
+        }
+        throw new IllegalArgumentException("E_INTERFACE: class '" + klass.name() + "' cannot implement interface '"
+                + interfaceType.name() + "', which has a waiting method: a field holds something that cannot be kept across a wait");
+    }
+
     private void requireSuspendableCall(boolean suspends, String label) {
         if (suspends && !currentMaySuspend)
             throw new IllegalArgumentException(
@@ -4183,6 +4233,8 @@ public final class TypeChecker {
             if (!assignable(actual, expected)) {
                 throw new IllegalArgumentException("class '" + klass.name() + "' does not implement interface '" + interfaceRef.name() + "': expected " + expected + " but got " + actual);
             }
+            requireSameWaiting(klass, iface, new LinkedHashSet<>());
+            if (declaresWaiting(iface, new LinkedHashSet<>())) requireFieldsOutliveWait(klass, interfaceType);
         }
         // An inherited HasFuture<T> witness constrains the effective
         // implementation slot even when the child never says 'implements'.
@@ -9097,6 +9149,7 @@ public final class TypeChecker {
                         Ast.InterfaceFunctionDecl method = target.function();
                         Ast.InterfaceDecl owner = target.owner();
                         conditionalCalls.dispatched(call, named.name(), method.name());
+                        requireSuspendableCall(method.suspends(), "interface method '" + method.name() + "'");
                         Named ownerType = target.ownerType();
                         String label = "interface method " + owner.name() + "." + method.name();
                         validateCallTypeArgumentMarker(call, method.genericParameters(), label);
@@ -9121,6 +9174,7 @@ public final class TypeChecker {
                                 bindings,
                                 label);
                         channelPayloadGenerics.recordCall(currentGenericCaller, method, acceptedCallBindings, label);
+                        requireSendableBindings(method.suspends(), label);
                         return result;
                     }
                 }
@@ -14483,6 +14537,12 @@ public final class TypeChecker {
         // The error of a request holds only what went wrong.
         if (klass == null && Set.of("Error", "RequestError").contains(named.name()) && named.arguments().isEmpty()) {
             return new AutoTraitRules.Capabilities(true, false, false);
+        }
+        // Every class of such an interface was proven to keep nothing that a wait could break.
+        if (klass == null && staysWithCaller && declaresWaiting(findInterface(named.name()), new LinkedHashSet<>())) {
+            return new AutoTraitRules.Capabilities(named.arguments().stream()
+                    .allMatch(argument -> inferBoundaryAutoTraits(argument, seen, genericBindings).send()),
+                    false, false);
         }
         if (klass == null || klass.actorKind() != Ast.ActorKind.NONE) {
             return new AutoTraitRules.Capabilities(false, false, false);
