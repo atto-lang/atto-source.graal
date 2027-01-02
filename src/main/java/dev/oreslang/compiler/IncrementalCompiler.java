@@ -6,6 +6,7 @@ import dev.oreslang.imports.ImportRules;
 import dev.oreslang.parser.Parser;
 import dev.oreslang.types.TypeChecker;
 import dev.oreslang.types.OwnershipChecker;
+import dev.oreslang.types.RuntimeParkingLoanGraph;
 
 import java.nio.file.Path;
 import java.util.ArrayDeque;
@@ -425,6 +426,7 @@ public final class IncrementalCompiler {
             Ast.Program checked;
             TypeChecker.BufferedStdioParkingProof stdioProof = null;
             TypeChecker.RequestEffectFacts requestEffects = null;
+            var crossFile = new OwnershipChecker.CrossFileLoans();
             LinkedClasses linked = linkedById.get(id);
             Map<String, Ast.InterfaceDecl> contracts =
                     linkedInterfaces(id, parsed.get(id), parsed, normalizedImportResolutions);
@@ -457,7 +459,7 @@ public final class IncrementalCompiler {
                     OwnershipChecker.checkWithImportedClasses(
                             checked, linked.ownershipClasses(), analysis.shortInferredAliases(),
                             linkedOwnershipModules, linkedFunctions,
-                            contracts, readSlots, writers, ownWriters, exportedModes);
+                            contracts, readSlots, writers, ownWriters, exportedModes, crossFile);
                 }
             } catch (IllegalArgumentException invalid) {
                 Ast.Program sourceProgram = parsed.get(id);
@@ -476,7 +478,9 @@ public final class IncrementalCompiler {
                     normalized.get(id),
                     checked,
                     stdioProof,
-                    requestEffects);
+                    requestEffects,
+                    crossFile.calls(),
+                    crossFile.parking());
             next.put(id, unit);
             rebuilt.add(id);
         }
@@ -550,6 +554,11 @@ public final class IncrementalCompiler {
         return new Ast.Program(program.namespace(), program.imports(), modules, program.exports());
     }
 
+    /** {@code Color} for an enum {@code paint.Color} of a module. */
+    private static String simpleName(Ast.EnumDecl enumeration) {
+        return enumeration.name().substring(enumeration.name().lastIndexOf('.') + 1);
+    }
+
     /** Qualifies a module under its alias, and records which parameter each function parameter came from. */
     private static Ast.ModuleDecl qualifyLinkedModule(
             String alias, String unitId, Ast.ModuleDecl module, Map<Ast.Param, Ast.Param> origins,
@@ -557,7 +566,8 @@ public final class IncrementalCompiler {
         Ast.ModuleDecl qualified = ForeignModuleQualifier.qualify(alias, module, pair);
         qualified = withDeclarations(qualified, qualified.declarations().stream()
                 .map(each -> each instanceof Ast.EnumDecl enumeration
-                        ? enumeration.importedAs(alias + "." + enumeration.name(), unitId) : each).toList());
+                        ? enumeration.importedAs(alias + "." + simpleName(enumeration),
+                                new Ast.EnumOrigin(unitId, enumeration.name())) : each).toList());
         for (int i = 0; i < module.declarations().size(); i++) {
             if (!(module.declarations().get(i) instanceof Ast.FunctionDecl original)) continue;
             var linked = (Ast.FunctionDecl) qualified.declarations().get(i);
@@ -628,6 +638,12 @@ public final class IncrementalCompiler {
                 for (Ast.ModuleDecl module : target.modules()) {
                     if (module.name().equals(name)) {
                         String alias = dev.oreslang.imports.ImportRules.localName(imported, name);
+                        String hidden = ImportedMemberScan.firstReference(
+                                program, alias, ImportedMemberScan.privateEnums(module));
+                        if (hidden != null) {
+                            throw new IllegalArgumentException("module '" + name + "' does not export '" + hidden
+                                    + "'; it is private to that module");
+                        }
                         if (result.putIfAbsent(alias, qualifyLinkedModule(alias, targetId, module, origins,
                                 BuiltInPairs.renamed(program, target))) != null) {
                             throw new IllegalArgumentException(
@@ -1401,6 +1417,8 @@ public final class IncrementalCompiler {
             if (param.receives() != null) abi.append(' ').append(param.receives());
             // Named arguments make source parameter names observable API.
             appendLengthPrefixed(abi, param.name());
+            // A caller that leaves the argument out has this value compiled into it.
+            if (param.defaultValue() != null) appendLengthPrefixed(abi.append(" default "), param.defaultValue().toString());
             abi.append(',');
         }
         abi.append(')');
@@ -1545,11 +1563,13 @@ public final class IncrementalCompiler {
             String sourceText,
             Ast.Program program,
             TypeChecker.BufferedStdioParkingProof bufferedStdioProof,
-            TypeChecker.RequestEffectFacts requestEffects) {
+            TypeChecker.RequestEffectFacts requestEffects,
+            List<OwnershipChecker.ImportedCallUnderLoan> importedCallsUnderLoan,
+            RuntimeParkingLoanGraph waitingCalls) {
         public CompiledUnit(String unitId, String packageId, String namespace, String sourceDigest,
                             String abiDigest, Set<String> dependencies, String sourceText,
                             Ast.Program program, TypeChecker.BufferedStdioParkingProof proof) {
-            this(unitId, packageId, namespace, sourceDigest, abiDigest, dependencies, sourceText, program, proof, null);
+            this(unitId, packageId, namespace, sourceDigest, abiDigest, dependencies, sourceText, program, proof, null, List.of(), null);
         }
         public CompiledUnit(String unitId, String packageId, String namespace, String sourceDigest,
                             String abiDigest, Set<String> dependencies, String sourceText,
@@ -1560,6 +1580,7 @@ public final class IncrementalCompiler {
 
         public CompiledUnit {
             dependencies = Set.copyOf(dependencies);
+            importedCallsUnderLoan = List.copyOf(importedCallsUnderLoan);
             if (requestEffects != null && !requestEffects.belongsTo(program))
                 throw new IllegalArgumentException("request effect proof does not bind this checked unit");
             if (bufferedStdioProof != null && (!bufferedStdioProof.closedExecutable()

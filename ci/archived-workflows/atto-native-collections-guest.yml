@@ -39,7 +39,7 @@ jobs:
           [[ "$EXPECTED_HEAD" =~ ^[a-f0-9]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           test -z "$(git status --porcelain)"
-          test "$(git hash-object src/main/resources/dev/oreslang/core/collections.atto)" = "2d7498823772098c5c4c3c3d07f66a8b6ffef343"
+          test "$(git hash-object src/main/resources/dev/oreslang/core/collections.atto)" = "bc45b74ead3edb84ccfb8fb8b9b8450e33edb5cd"
           echo "EXACT_HEAD=$EXPECTED_HEAD"
           echo "EXACT_TREE=$(git rev-parse 'HEAD^{tree}')"
       - uses: graalvm/setup-graalvm@27b360dbb857524eaf0b4c4cef364d38e5b4f173 # v1 pinned

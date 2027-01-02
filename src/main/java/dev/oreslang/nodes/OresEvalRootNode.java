@@ -320,18 +320,21 @@ public final class OresEvalRootNode extends RootNode {
         private NativeAttoSequence copyOfScalars() {
             acquireRead();
             try {
-                NativeAttoSequence result = new NativeAttoSequence(kind);
-                for (Object item : this) {
-                    if (item instanceof OresObject || item instanceof NativeAttoSequence
-                            || item instanceof OresKeyedMap<?, ?>) {
-                        throw new IllegalStateException("rt copy cannot alias mutable array elements");
-                    }
-                    result.add(item);
-                }
-                return result;
+                return copyOfScalars(kind, this);
             } finally {
                 releaseRead();
             }
+        }
+
+        private static NativeAttoSequence copyOfScalars(String kind, List<?> items) {
+            NativeAttoSequence result = new NativeAttoSequence(kind);
+            for (Object item : items) {
+                if (item instanceof OresObject || item instanceof List<?> || item instanceof OresKeyedMap<?, ?>) {
+                    throw new IllegalStateException("rt copy cannot alias mutable array elements");
+                }
+                result.add(item);
+            }
+            return result;
         }
 
         private void acquireRead() {
@@ -1164,6 +1167,11 @@ public final class OresEvalRootNode extends RootNode {
 
         // ---- In-place source actor hot upgrade (ActorUpgrade.source_checkpoint) ----
 
+        @Override
+        public boolean lacksStorage(String actorTypeName) {
+            return dev.oreslang.types.TypeChecker.isDurable(requireLocalActorClass(actorTypeName));
+        }
+
         /**
          * Code identity: this linked unit's program. The three compatibility
          * identities hash the same canonical strings as LLVM's
@@ -1772,7 +1780,11 @@ public final class OresEvalRootNode extends RootNode {
         private String classDefinition(Ast.ClassDecl klass, List<Object> open) {
             // A user class that extends List holds elements beside its fields.
             java.util.Set<String> parameters = java.util.Set.copyOf(klass.genericParameters());
-            return nested("class " + klass.name(), klass, open, () -> klass.parents().stream()
+            return nested("class " + klass.name(), klass, open, () -> klass.interfaces().stream()
+                    // A caller waits for the type of answer it was promised.
+                    .filter(each -> each.name().equals("UnaryRequest") && findInterface("UnaryRequest") == null)
+                    .map(each -> "answers " + canonicalUpgradeType(each.arguments().getFirst(), parameters, open) + ";")
+                    .collect(java.util.stream.Collectors.joining()) + klass.parents().stream()
                     .map(parent -> "is " + canonicalUpgradeType(parent, parameters, open) + ";")
                     .collect(java.util.stream.Collectors.joining()) + klass.fields().stream()
                     .map(field -> field.bindingKind() + (field.mutableReferent() ? " mut " : " ") + field.name()
@@ -2180,17 +2192,43 @@ public final class OresEvalRootNode extends RootNode {
                     || !(parts.get(0) instanceof String unit) || !(parts.get(1) instanceof String module)
                     || !(parts.get(2) instanceof String name))
                 throw new IllegalArgumentException("E_TYPED_REQUEST: invalid nominal request packet");
-            Ast.TypeRef expected = receive.parameters().getFirst().type().arguments().getFirst();
-            List<Ast.TypeRef> alternatives = expected.isUnion() ? expected.arguments() : List.of(expected);
-            for (Ast.TypeRef alternative : alternatives) {
+            ClassFacade nominal = requestClass(receive, unit, module, name);
+            if (nominal == null)
+                throw new IllegalArgumentException("E_TYPED_REQUEST: request not admitted by exact receiver layout");
+            RequestLayout layout = nominal.owner().requestRecordLayout(nominal, true, new LinkedHashSet<>());
+            return transformRequestData(layout, parts.get(3), false, new RequestWireBudget(), 0);
+        }
+
+        /**
+         * The class this receiver has for a request, or null. A caller may come
+         * from another version of the code: its class is the same one if the
+         * fields and the promised answer are.
+         */
+        private ClassFacade requestClass(Ast.MethodDecl receive, String unit, String module, String name) {
+            Ast.TypeRef expected = messageType(receive);
+            for (Ast.TypeRef alternative : expected.isUnion() ? expected.arguments() : List.of(expected)) {
+                if (findClass(alternative.name()) == null && importedConstructibleClass(alternative.name()) == null) continue;
                 ClassFacade nominal = requestNominal(alternative);
-                if (nominal.owner().codeUnitId.equals(unit) && nominal.klass().name().equals(name)
-                        && module.equals(nominal.owner().classModules.get(nominal.klass()))) {
-                    RequestLayout layout = nominal.owner().requestRecordLayout(nominal, true, new LinkedHashSet<>());
-                    return transformRequestData(layout, parts.get(3), false, new RequestWireBudget(), 0);
-                }
+                if (!nominal.klass().name().equals(name)
+                        || !module.equals(nominal.owner().classModules.get(nominal.klass()))) continue;
+                if (nominal.owner().codeUnitId.equals(unit)
+                        || context.linkedCodeUnit(unit) instanceof Evaluator caller && caller.findClass(name) != null
+                        && caller.requestDefinition(name).equals(nominal.owner().requestDefinition(name))) return nominal;
             }
-            throw new IllegalArgumentException("E_TYPED_REQUEST: request not admitted by exact receiver layout");
+            return null;
+        }
+
+        private String requestDefinition(String name) {
+            return enumDefinitions.computeIfAbsent("class " + name, key -> definition(name, new ArrayList<>()));
+        }
+
+        @Override
+        public boolean readsRequest(String actorTypeName, Object packet) {
+            Ast.MethodDecl receive = findMethod(
+                    requireLocalActorClass(actorTypeName), CallableSelector.instance("receive", 1));
+            return receive != null && packet instanceof List<?> parts && parts.size() == 4
+                    && parts.get(0) instanceof String unit && parts.get(1) instanceof String module
+                    && parts.get(2) instanceof String name && requestClass(receive, unit, module, name) != null;
         }
 
         @Override
@@ -8265,7 +8303,7 @@ public final class OresEvalRootNode extends RootNode {
                     evalSuspendableExpr(task, trapped.expression(), env,
                             (t, value, failure) -> {
                                 if (failure == null) {
-                                    continuation.accept(t, trapOk(value), null);
+                                    continuation.accept(t, trapOk(trapped, value), null);
                                 } else if (failure instanceof RuntimeException ordinary
                                         && isTrappableFailure(ordinary)) {
                                     continuation.accept(t, trapErr(ordinary), null);
@@ -14029,7 +14067,7 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private String homeUnit(NominalEnumRegistry.EnumType enumeration) {
-            return enumeration.origin() == null ? codeUnitId : normalizeUnitId(enumeration.origin());
+            return enumeration.origin() == null ? codeUnitId : normalizeUnitId(enumeration.origin().unit());
         }
 
         private boolean isOfEnum(NominalEnumValue value, NominalEnumRegistry.EnumType enumeration) {
@@ -14589,6 +14627,10 @@ public final class OresEvalRootNode extends RootNode {
                     if (operation.equals("copy") && value instanceof NativeAttoSequence sequence) {
                         yield sequence.copyOfScalars();
                     }
+                    // An array that came in mail is a read-only list. Its copy is an ordinary array.
+                    if (operation.equals("copy") && value instanceof List<?> received) {
+                        yield NativeAttoSequence.copyOfScalars("Array", received);
+                    }
                     if (operation.equals("share")) {
                         if (value instanceof FrozenSharedOwner shared) {
                             if (!shared.payload.inAllocationDomain(context)) {
@@ -14921,7 +14963,7 @@ public final class OresEvalRootNode extends RootNode {
                 try {
                     activeCatchers.get()[0]++;
                     try {
-                        return trapOk(eval(trapped.expression(), env));
+                        return trapOk(trapped, eval(trapped.expression(), env));
                     } finally {
                         activeCatchers.get()[0]--;
                     }
@@ -21654,6 +21696,14 @@ public final class OresEvalRootNode extends RootNode {
     /** `trap` success: a value that is already a Result is not wrapped again. */
     private static Object trapOk(Object value) {
         return value instanceof ResultValue result ? result : new ResultValue(true, value);
+    }
+    /** The checker marks the traps whose operand holds an Option: Some gives its value, None an Err. */
+    private static Object trapOk(Ast.TrapExpr trapped, Object value) {
+        Object result = trapOk(value);
+        if (trapped.option() != Ast.TrapOption.REMOVE || !(result instanceof ResultValue outcome)
+                || !outcome.ok() || !(outcome.value() instanceof OptionValue option)) return result;
+        return option.present() ? new ResultValue(true, option.value())
+                : new ResultValue(false, new TrapError("NoneError", "value is None"));
     }
     /** A typed ordinary guest throw preserves the original Error identity;
      *  legacy host failures retain the separately documented sanitizer path.
