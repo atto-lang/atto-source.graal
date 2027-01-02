@@ -32,6 +32,22 @@ final class HotReloadServingGuestCurrentMainTest {
     }
 
     @Test
+    void fileScopedGenerationsRetainOwnershipAdmissionThroughPublication() {
+        String header = "use file namespace;\n";
+        String program = header + "pub fnc main(): void { return; }";
+        try (var manager = new HotReloadManager(IsolatePolicy.developer(), PROFILE)) {
+            var first = manager.reloadAndStart(CODE_UNIT, program);
+            assertSame(first, manager.serving(CODE_UNIT));
+            assertThrows(RuntimeException.class, () -> manager.reloadAndStart(CODE_UNIT, header + FAILING));
+            assertSame(first, manager.serving(CODE_UNIT));
+            var second = manager.reloadAndStart(CODE_UNIT, program + "\n");
+            assertTrue(second.started());
+            assertNotEquals(first.id(), second.id());
+            assertSame(second, manager.serving(CODE_UNIT));
+        }
+    }
+
+    @Test
     void realAttoActorGenerationsExecuteAndOnlyStartedGenerationServes()
             throws Exception {
         String v1 = example("counter-v1.atto");
