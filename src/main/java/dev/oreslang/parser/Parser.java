@@ -9220,6 +9220,11 @@ public final class Parser {
             case Ast.ChannelOpExpr received -> true;
             case Ast.NameExpr name -> name.name().equals("None");
             case Ast.RuntimeCallExpr moved -> moved.operation().equals("take");
+            // A value with branches is new when every branch gives a new value.
+            case Ast.ConditionalExpr chosen -> isFreshUpdateValue(chosen.whenTrue())
+                    && isFreshUpdateValue(chosen.whenFalse());
+            case Ast.MatchExpr matched -> matched.arms().stream().allMatch(arm -> isFreshUpdateValue(arm.value()));
+            case Ast.SelectExpr selected -> selected.armValues().stream().allMatch(Parser::isFreshUpdateValue);
             default -> false;
         };
     }
@@ -12057,6 +12062,8 @@ public final class Parser {
      * "try ... catch (...) ... finally ... end" lower to the same TryStmt.
      * The opening delimiter selects the style for every arm; a keyword try
      * owns exactly one END, and braced tries must not consume an END.
+     * {@code catch (T e)} handles only a T. Any other error goes to the next
+     * catch, or on to the caller, after `finally` in both cases.
      */
     private Ast.TryStmt parseTry() {
         boolean braced = check(LBRACE);
@@ -12067,29 +12074,34 @@ public final class Parser {
 
         String errorName = null;
         List<Ast.Stmt> catchBody = List.of();
-        if (match(CATCH)) {
-            consume(LPAREN, "expected '(' after catch");
-            if (check(RPAREN)) {
-                // An unspellable internal binder ensures catch() never makes
-                // an exception variable visible to user code.
-                errorName = "$catch_ignored";
+        if (check(CATCH)) {
+            List<CatchClause> clauses = new ArrayList<>();
+            do {
+                if (!clauses.isEmpty() && clauses.getLast().type() == null)
+                    throw error(peek(), "this catch is never reached; the one before it handles every error");
+                clauses.add(parseCatchClause(braced));
+            } while (check(CATCH) && (!braced || isBracedCatch()));
+            CatchClause last = clauses.getLast();
+            if (clauses.size() == 1 && last.type() == null) {
+                errorName = last.name();
+                catchBody = last.body();
             } else {
-                Token first = consume(IDENT, "expected catch binding or Error type");
-                if (check(IDENT)) {
-                    if (!first.lexeme().equals("Error")) {
-                        throw error(first, "typed catch currently requires Error");
+                // No name in the source can be this one, so the clauses cannot see it.
+                errorName = "$caught";
+                // An error class from another file extends Error, also when this file never names it.
+                usedPreludeProducts.add("Error");
+                catchBody = List.of(new Ast.ExprStmt(new Ast.RuntimeCallExpr("throw",
+                        List.of(new Ast.NameExpr(errorName)))));
+                for (CatchClause clause : clauses.reversed()) {
+                    if (clause.name().startsWith("$")) {
+                        catchBody = clause.body();
+                        continue;
                     }
-                    errorName = consume(IDENT, "expected name after catch Error").lexeme();
-                } else {
-                    errorName = first.lexeme();
+                    Ast.TypeRef type = clause.type() == null ? Ast.TypeRef.simple("Error") : clause.type();
+                    catchBody = List.of(new Ast.IfStmt(List.of(new Ast.IfBranch(new Ast.TypeTestExpr(
+                            new Ast.NameExpr(errorName), type, clause.name()), clause.body())), catchBody));
                 }
             }
-            consume(RPAREN, "expected ')' after catch binding");
-            if (!braced && check(LBRACE)) {
-                throw error(peek(), "keyword try catch body cannot use braces; use end");
-            }
-            catchBody = braced ? parseBlock() : parseTryKeywordBody(FINALLY, END);
-            if (!braced && check(CATCH)) throw error(peek(), "at most one catch clause is allowed");
         }
 
         List<Ast.Stmt> finallyBody = List.of();
@@ -12104,6 +12116,39 @@ public final class Parser {
         }
         if (!braced) consume(END, "expected 'end' to close keyword try");
         return new Ast.TryStmt(body, errorName, catchBody, finallyBody);
+    }
+
+    /** One `catch (...) body`. The type is null when it handles every error. */
+    private record CatchClause(Ast.TypeRef type, String name, List<Ast.Stmt> body) {}
+
+    /** A catch without braces after a braced one belongs to the keyword try around both. */
+    private boolean isBracedCatch() {
+        int at = current;
+        while (at < tokens.size() && tokens.get(at).type() != RPAREN && tokens.get(at).type() != EOF) at++;
+        return at + 1 < tokens.size() && tokens.get(at + 1).type() == LBRACE;
+    }
+
+    private CatchClause parseCatchClause(boolean braced) {
+        consume(CATCH, "expected catch");
+        consume(LPAREN, "expected '(' after catch");
+        Ast.TypeRef type = null;
+        String name;
+        if (check(RPAREN)) {
+            // An unspellable internal binder ensures catch() never makes
+            // an exception variable visible to user code.
+            name = "$catch_ignored";
+        } else if (check(IDENT) && checkNext(RPAREN)) {
+            name = advance().lexeme();
+        } else {
+            type = parseTypeRef();
+            if (type.equals(Ast.TypeRef.simple("Error"))) type = null;
+            name = consume(IDENT, "expected a name after the error type of catch").lexeme();
+        }
+        consume(RPAREN, "expected ')' after catch binding");
+        if (!braced && check(LBRACE)) {
+            throw error(peek(), "keyword try catch body cannot use braces; use end");
+        }
+        return new CatchClause(type, name, braced ? parseBlock() : parseTryKeywordBody(CATCH, FINALLY, END));
     }
 
     private List<Ast.Stmt> parseTryKeywordBody(Token.Type... stops) {
@@ -14918,6 +14963,13 @@ public final class Parser {
         }
         return new StrictEdges(new Ast.BinaryExpr(op.equals("==")?"eq":op.equals("!=")?"neq":op,left.expression(),right.expression()),yes,no);
     }
+    /** {@code set name <-} starts at this token. */
+    private boolean strictSetAt(int at) {
+        return at>=0&&at+3<tokens.size()&&tokens.get(at).type()==IDENT&&tokens.get(at).lexeme().equals("set")
+                &&tokens.get(at+1).type()==IDENT&&tokens.get(at+2).type()==LT&&tokens.get(at+3).type()==MINUS
+                &&adjacent(tokens.get(at+2),tokens.get(at+3));
+    }
+
     private List<Ast.Stmt> strictVerifiedReturns(RefinedQuantity declared,RefinedQuantity guaranteed,Token name,
             List<Integer> upperParameters,List<Ast.Param> parameters,List<RefinedQuantity> required,int depth) {
         if(depth>16)throw error(peek(),"E_VERIFY_UNSUPPORTED: strict return depth");
@@ -15000,11 +15052,14 @@ public final class Parser {
             tail.add(0,new Ast.BindingStmt(Ast.BindingKind.LET,VERIFIED_CARRIER,key,value.expression(),false));
             return tail;
         }
-        if(check(IDENT)&&checkNext(EQUAL)) {
+        boolean arrow=strictSetAt(current);
+        if(arrow||check(IDENT)&&checkNext(EQUAL)) {
+            if(arrow)advance();
             Token local=verifiedName("expected mutable binding");String key=local.lexeme();
             var type=strictMutable.get(key);
             if(type==null)throw error(local,"E_VERIFY_UNSUPPORTED: assignment requires mutable binding");
-            consume(EQUAL,"expected '='");var value=parseVerifiedExpression(0);consume(SEMICOLON,"expected ';'");
+            if(arrow){advance();advance();}else consume(EQUAL,"expected '='");
+            var value=parseVerifiedExpression(0);consume(SEMICOLON,"expected ';'");
             type.require(value.type(),"E_REFINEMENT_BINDING","assignment "+key);
             verifiedLocals.put(key,new RefinedQuantity(type.unit(),value.type().range(),type.i32()));
             verifiedUpperBounds.put(key,value.upperBounds());
@@ -15024,7 +15079,7 @@ public final class Parser {
                 var tok=tokens.get(k);
                 if(tok.type()==LBRACE)nesting++;
                 else if(tok.type()==RBRACE)nesting--;
-                else if(tok.type()==IDENT&&k+1<tokens.size()&&tokens.get(k+1).type()==EQUAL
+                else if(tok.type()==IDENT&&k+1<tokens.size()&&(tokens.get(k+1).type()==EQUAL||strictSetAt(k-1))
                         &&savedMutable.containsKey(tok.lexeme()))writes.add(tok.lexeme());
             }
             if(nesting!=0)throw error(peek(),"E_VERIFY_UNSUPPORTED: unterminated loop");
