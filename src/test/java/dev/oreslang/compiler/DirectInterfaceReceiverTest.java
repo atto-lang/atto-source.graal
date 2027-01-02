@@ -15,28 +15,32 @@ final class DirectInterfaceReceiverTest {
     @TempDir Path root;
 
     private static final String COUNTERS = """
-            define interface Counter as
-              step(mut self)(int by): int;
-              read(): int;
+            define interface Stepper as
+              step(mut self)(int by): void;
+            end
+            define interface Counter extends Stepper as
+              matches(int n): bool;
             end
             define class Up implements Counter as
               let int n = 10;
-              pub step(mut self)(int by): int { self.n = self.n + by; return self.n; }
-              pub read(): int { return self.n; }
+              pub step(mut self)(int by): void { self.n = self.n + by; return; }
+              pub matches(int n): bool { return self.n eq n; }
             end
             define class Down implements Counter as
               let int n = 32;
-              pub step(int by): int { self.n = self.n - by; return self.n; }
-              pub read(): int { return self.n; }
+              pub step(int by): void { self.n = self.n - by; return; }
+              pub matches(int n): bool { return self.n eq n; }
             end
-            fnc move_by(mut Counter c, int n): int { return c.step(n); }
-            fnc inspect(Counter c): int { return c.read(); }
+            fnc change(mut Stepper s, int n): void { s.step(n); return; }
+            fnc move_by(mut Counter c, int n): void { c.step(n); change(borrow! c, 1); return; }
+            fnc inspect(Counter c, int n): bool { return c.matches(n); }
             pub fnc main(): int {
               val a = new Up();
               val b = new Down();
-              val first = move_by(borrow! a, 3);
-              val second = move_by(borrow! b, 7);
-              return first * 10000 + second * 100 + inspect(a) + inspect(b);
+              move_by(borrow! a, 3);
+              move_by(borrow! b, 7);
+              if inspect(a, 14) && inspect(b, 24) do return 42; fi
+              return 0;
             }
             """;
 
@@ -47,7 +51,7 @@ final class DirectInterfaceReceiverTest {
         var generated = StaticNominalAotCompiler.compileExecutable(entry, Map.of(), output);
         assertTrue(generated.javaSource().contains("implements I"));
         try (var loader = new URLClassLoader(new URL[]{output.toUri().toURL()}, getClass().getClassLoader())) {
-            assertEquals(132538L, loader.loadClass(generated.binaryName()).getMethod("run").invoke(null));
+            assertEquals(42L, loader.loadClass(generated.binaryName()).getMethod("run").invoke(null));
         }
     }
 
@@ -72,6 +76,6 @@ final class DirectInterfaceReceiverTest {
 
     @Test
     void refusesAWriterBehindAReadOnlySlot() throws Exception {
-        reject(COUNTERS.replace("step(mut self)(int by): int;", "step(int by): int;"), "read-only");
+        reject(COUNTERS.replace("step(mut self)(int by): void;", "step(int by): void;"), "read-only");
     }
 }
