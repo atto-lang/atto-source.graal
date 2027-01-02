@@ -10,10 +10,10 @@ end
 
 pub susp fnc main() -> int {
     val calculator = await spawn Calculator();
-    val expired = await calculator.ask(new Add(100), timeout_ms: 0);
+    val expired = await calculator.send(new Add(100), timeout_ms: 0);
     if !expired.is_err() do return 9; fi
-    val first = await calculator.ask(new Add(40), 5000);
-    val second = await calculator.ask(new Add(first.unwrap()));
+    val first = await calculator.send(new Add(40), 5000);
+    val second = await calculator.send(new Add(first.unwrap()));
     stop! calculator;
     await calculator.get_done();
     return second.unwrap();
