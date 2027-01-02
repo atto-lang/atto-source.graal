@@ -237,9 +237,10 @@ public final class IncrementalCompiler {
                 final Ast.Program rawProgram;
                 final Ast.Program expandedProgram;
                 try {
-                    rawProgram = layout.withEffectiveNamespace(id, strictAtto
+                    rawProgram = layout.withEffectiveNamespace(id, staticAot
+                            ? Parser.parseStrictAttoForStaticAot(entry.getValue()) : strictAtto
                             ? Parser.parseStrictAtto(entry.getValue())
-                            : Parser.parse(entry.getValue()));
+                            : Parser.parseSourceUnit(entry.getValue(), id));
                     expandedProgram = AnnotationExpander.expand(rawProgram);
                 } catch (IllegalArgumentException invalid) {
                     throw new SourceUnitDiagnosticException(id, "", "", invalid);
@@ -1375,6 +1376,7 @@ public final class IncrementalCompiler {
         StringBuilder out = new StringBuilder();
         if (fn.structural()) out.append("structural ");
         if (fn.mutableReceiver()) out.append("mut-self ");
+        if (fn.suspends()) out.append("susp ");
         out.append(" iface-fnc ").append(fn.name())
                 .append("#arity").append(fn.parameters().size());
         appendGenerics(out, fn.genericParameters());

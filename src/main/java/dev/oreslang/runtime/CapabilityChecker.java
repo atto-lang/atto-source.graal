@@ -197,12 +197,19 @@ public final class CapabilityChecker {
                     }
                     for (Ast.TypeRef parent : klass.parents()) checkType(parent, actorPolicy);
                     for (Ast.TypeRef iface : klass.interfaces()) checkType(iface, actorPolicy);
+                    // State that stays sealed (a serial actor's slots) is not among the fields.
+                    for (Ast.ProtectedStateField field : klass.sealedStateFields()) checkType(field.type(), actorPolicy);
                     for (Ast.FieldDecl field : klass.fields()) {
                         checkType(field.type(), actorPolicy);
                         if (field.initializer() != null) {
                             checkActorInitializer(field.initializer(), actorPolicy,
                                     klass.actorKind() != Ast.ActorKind.NONE);
                         }
+                    }
+                    if (klass.constructor() != null) {
+                        checkCallableTypes(klass.constructor().parameters(), null, actorPolicy);
+                        checkActorStatements(klass.constructor().body(), actorPolicy,
+                                klass.actorKind() != Ast.ActorKind.NONE);
                     }
                     for (Ast.MethodDecl method : klass.methods()) {
                         checkType(method.explicitReceiverType(), actorPolicy);
@@ -294,9 +301,13 @@ public final class CapabilityChecker {
                 if (field.initializer() != null) checkExpr(field.initializer(), policy);
             }
             // An object stored in a private actor is itself an authority
-            // carrier. Its instance methods must therefore be admissible
+            // carrier. Its constructor and instance methods must be admissible
             // under the actor's policy; otherwise an ordinary class could
             // hide a SharedMutex/process.share_readonly call behind a method.
+            if (klass.constructor() != null) {
+                checkCallableTypes(klass.constructor().parameters(), null, policy);
+                checkStatements(klass.constructor().body(), policy);
+            }
             for (Ast.MethodDecl method : klass.methods()) {
                 if (method.isStatic()) continue;
                 checkType(method.explicitReceiverType(), policy);

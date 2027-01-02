@@ -65,6 +65,10 @@ begins.
   back has to be declared. Later, `ActorUpgrade.orKeptState(n)` takes the kept state if the
   present one cannot be carried back and at most `n` changes are lost.
 - **Another upgrade during a trial:** the actor still keeps its oldest state.
+- **A third version that waits while the new code fails for good:** it comes before the old
+  code. The actor starts again on it, with its last committed state, and the trial goes on.
+  Waiting messages that it cannot read are counted as rejected by that upgrade. If the state
+  does not get there, or the third version does not start, the actor goes back as above.
 - **End of the trial:** 100 finished messages and 60 seconds without a failure, or the
   version is promoted.
 
@@ -201,6 +205,24 @@ same actor are `Counter-2` and so on. `--actor-control-socket=PATH` uses one
 socket path instead. The thread that prints the program's output serves the
 socket, so there is no extra thread. Without either option nothing listens.
 
+A program that runs from source with the evaluator takes
+`--actor-control-socket=PATH` too. The image is then an `.atto` file with a name
+of its own that defines the same actor, and the SHA-256 is that of the file:
+
+```sh
+java ... dev.oreslang.launcher.OresMain --allow-net=127.0.0.1:8080 --actor-control-socket=/run/shop/ctl shop.atto
+
+atto-deploy stage --socket /run/shop/ctl --cohort Counter --image shop-2.atto --sha256 HEX
+```
+
+- The file is checked and linked into the running program. Only its actor is
+  used, so its `main` never runs.
+- It may import the standard library and unchanged files of the program, but no
+  other file, because the SHA-256 covers only the version itself.
+- A linked version stays in memory until the program ends.
+- One extra host thread serves the socket. `--actor-control-service` and
+  `--actor-control-store` need a compiled program.
+
 A host program in Java offers a pool itself, and polls from a thread that runs
 no actors:
 
@@ -241,6 +263,23 @@ atto-deploy inspect --service shop          # arguments  customer:String,number:
 atto-deploy stage   --service shop --cohort Cart --image cart.image --sha256 HEX --key-argument customer
 atto-deploy canary  --service shop --cohort Cart --steps 1,10,100 --samples 500 --step-timeout 60
 ```
+
+`scripts/atto-java` starts the same compilers for `atto-deploy`, which then builds the images
+itself and finds out what has changed:
+
+```sh
+export ATTO_JAVA=.../scripts/atto-java ATTO_JAVA_CLASSPATH=target/classes:...
+atto-deploy changed --service shop --source shop.atto --compiler atto-java
+atto-deploy release --service shop --from old/shop.atto --source shop.atto --compiler atto-java
+```
+
+- `atto-java print-actor-code-v1 SOURCE` prints a SHA-256 for the code of each actor type and
+  for the code outside the actors, and who sends what to whom. Comments and the place of the
+  file do not count.
+- `inspect` shows the same digests: `main_code`, and `stable_code` and `candidate_code` for
+  each type.
+- An `ActorRef<T>` says which messages it takes, not which actor it is. So a send counts for
+  every type that takes those messages, and `release` can be stricter than needed.
 
 - **Cohorts:** each type of actor in the program is one. It covers all its actors, now
   and later.

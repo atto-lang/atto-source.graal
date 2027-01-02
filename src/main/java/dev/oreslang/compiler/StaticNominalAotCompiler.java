@@ -3,6 +3,8 @@ package dev.oreslang.compiler;
 import dev.oreslang.ast.Ast;
 import dev.oreslang.ast.SealedActorState;
 import dev.oreslang.ast.CallableSelector;
+import dev.oreslang.imports.ImportRules;
+import dev.oreslang.stdlib.CoreLibrarySources;
 import dev.oreslang.runtime.LinkedProgramRunner;
 import dev.oreslang.runtime.SealedScalarState;
 
@@ -24,7 +26,7 @@ import java.util.StringJoiner;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
-/** Closed synchronous nominal/classfile lowering of production-checked source.
+/** Closed nominal/classfile lowering of production-checked source.
  * Fixed nominal layouts, direct call identities, move slots and lexical
  * array borrows become ordinary Java code at build time. Unsupported reachable
  * expressions or effects fail before classfile publication. The generated
@@ -35,7 +37,7 @@ public final class StaticNominalAotCompiler {
     /** Failures are guest errors, which generated catch blocks see. */
     private static final String ARITHMETIC = "dev.oreslang.runtime.GuestIntegerArithmetic.";
     /** Operators that always evaluate both sides, from left to right. */
-    private static final Set<String> STRICT = Set.of("+", "-", "*", "%", "eq", "neq", "<", "<=", ">", ">=");
+    private static final Set<String> STRICT = Set.of("+", "-", "*", "%", "^^", "eq", "neq", "<", "<=", ">", ">=");
     private static final String CLEANUP = "dev.oreslang.runtime.GuestFinally.";
     private static final int MAX_CALLABLES = 128, MAX_CLASSES = 64, MAX_DEPTH = 64, MAX_STATEMENTS = 4096;
 
@@ -147,13 +149,15 @@ public final class StaticNominalAotCompiler {
     }
     enum Kind { TEXT, INT, BOOL, VOID, NOMINAL, ARRAY, OPTION, RESULT, SHARED, SERVER, HANDLER, EXCHANGE, FUTURE, ERROR, INTERFACE,
         /** An ActorRef, the mail of a receive, and {@code self} in an actor's own methods. */
-        ACTOR, MAIL, ACTOR_SELF }
+        ACTOR, MAIL, ACTOR_SELF, OUTPUT_STREAM, OUTPUT_STEP, OUTPUT,
+        /** A fresh child returned to an immediately awaiting caller. */
+        TASK }
     record Type(Kind kind, ClassId nominal, Type element, Type error, InterfaceId contract) {
         Type(Kind kind, ClassId nominal, Type element) { this(kind, nominal, element, null, null); }
         Type(Kind kind, ClassId nominal, Type element, Type error) { this(kind, nominal, element, error, null); }
         boolean reference() {
             return kind == Kind.NOMINAL || kind == Kind.ARRAY || kind == Kind.INTERFACE
-                    || kind == Kind.SERVER || kind == Kind.HANDLER || kind == Kind.EXCHANGE || kind == Kind.FUTURE
+                    || kind == Kind.SERVER || kind == Kind.HANDLER || kind == Kind.EXCHANGE || kind == Kind.FUTURE || kind == Kind.TASK
                     || kind == Kind.OPTION && element.reference()
                     || kind == Kind.RESULT && (element.reference() || error.reference());
         }
@@ -196,7 +200,10 @@ public final class StaticNominalAotCompiler {
     private record InterfaceSlot(String symbol, Ast.InterfaceFunctionDecl source, List<Type> params, Type result) { }
     private static final class InterfaceLayout {
         final String name;
+        // The inherited slots retain their declaring interface's generated symbols.
+        final List<InterfaceId> ancestors = new ArrayList<>();
         final Map<String, InterfaceSlot> methods = new LinkedHashMap<>();
+        boolean resolvingParents = true;
         InterfaceLayout(String name) { this.name = name; }
     }
 
@@ -211,6 +218,10 @@ public final class StaticNominalAotCompiler {
 
     private final LinkedProgramRunner.StaticSourceGraph graph;
     private SpawnDemand spawns;
+    /** What the compiled code sends to actors. */
+    private final Set<Type> sent = new java.util.LinkedHashSet<>();
+    /** The actors that the compiled code spawns, not those that it only has references to. */
+    private final Set<String> started = new java.util.TreeSet<>();
     private final ActorDemand actorDemand;
     private final Ast.FunctionDecl rootEntry;
     private final Map<ClassId, Layout> classes = new LinkedHashMap<>();
@@ -304,6 +315,9 @@ public final class StaticNominalAotCompiler {
                         static <T, E> Outcome<T, E> ok(T value) {
                             return new Outcome<>(true, Objects.requireNonNull(value), null);
                         }
+                        static Outcome<Object, dev.oreslang.runtime.GuestErrorValue> settled(dev.oreslang.runtime.GuestErrorValue refused) {
+                            return refused == null ? ok(Boolean.TRUE) : err(refused);
+                        }
                         static <T, E> Outcome<T, E> err(E error) {
                             return new Outcome<>(false, null, Objects.requireNonNull(error));
                         }
@@ -341,6 +355,12 @@ public final class StaticNominalAotCompiler {
             this.actor = actor == null ? null : new ClassId(module, actor);
         }
 
+        /** The types of all messages that the code compiled so far can send. */
+        Set<Type> sent() { return compiler.sent; }
+
+        /** The actors that the code compiled so far can start. */
+        Set<String> started() { return compiler.started; }
+
         Type type(Ast.TypeRef ref) { return compiler.type(module, ref); }
 
         /** Compiles the function and gives the Java call of it, or a frame if it can wait. */
@@ -359,7 +379,14 @@ public final class StaticNominalAotCompiler {
             return compiler.callCode(compiler.lower(callable), true, all.toString());
         }
 
-        String members() { return VALUE_SUPPORT + compiler.renderLayouts() + compiler.methods; }
+        String members() {
+            return VALUE_SUPPORT + """
+                    private static Maybe<ActorRuntime.ActorOutput<Object>> outputValue(
+                            GeneratorRuntime.Step<ActorRuntime.ActorOutput<Object>> step) {
+                        return step.done() ? Maybe.none() : Maybe.some(step.value());
+                    }
+                    """ + compiler.renderLayouts() + compiler.methods;
+        }
     }
 
     /** What compiled code reaches its program through, or null if it has no need to. */
@@ -388,7 +415,13 @@ public final class StaticNominalAotCompiler {
         Callable target = candidates.getFirst();
         if (target.parameters().stream().anyMatch(p -> p.consuming() || p.mutable()))
             throw unsupported("entry requires an explicit host ownership bridge");
-        Code code = lower(target);
+        boolean scheduled = target.function.suspends() && functionName.equals("main")
+                && target.parameters().isEmpty() && probes == null && hostType() == null;
+        if (scheduled) {
+            spawns = (caller, name) -> { throw unsupported("actor creation requires an actor program"); };
+        }
+        Code code = scheduled ? lowerWaiting(target) : lower(target);
+        if (scheduled && code.result != INT) throw unsupported("suspending entry must return int");
         // This first public native link surface accepts scalar supplied inputs.
         // Nominal returns may expose source-defined read methods to static callers.
         if (code.params.stream().anyMatch(type -> !scalar(type)))
@@ -402,9 +435,18 @@ public final class StaticNominalAotCompiler {
             parameters.add(javaType(code.params.get(i)) + " argument" + i);
             arguments.add("argument" + i);
         }
-        String call = callCode(code, true, arguments.toString());
-        String wrapper = "    public static " + javaType(code.result) + " run(" + parameters + ") {\n"
-                + "        " + (code.result == VOID ? "" : "return ") + call + ";\n    }\n";
+        String wrapper;
+        if (scheduled) {
+            wrapper = """
+                        public static long run() throws Exception {
+                            return CompiledActorGuest.runScalar(host -> %s);
+                        }
+                    """.formatted(frameCode(code, ""));
+        } else {
+            String call = callCode(code, true, arguments.toString());
+            wrapper = "    public static " + javaType(code.result) + " run(" + parameters + ") {\n"
+                    + "        " + (code.result == VOID ? "" : "return ") + call + ";\n    }\n";
+        }
         if (probes != null) {
             wrapper += "    private static final dev.oreslang.runtime.AttoCoverageCountersV1 COVERAGE =\n"
                     + "            new dev.oreslang.runtime.AttoCoverageCountersV1(" + probes.size() + ", \"" + coverageBuild + "\");\n"
@@ -415,7 +457,7 @@ public final class StaticNominalAotCompiler {
                     + "    public static void main(String[] args) throws java.io.IOException {\n"
                     + "        System.exit(runCovered(args));\n    }\n";
         } else if (functionName.equals("main") && code.params.isEmpty() && code.result == INT) {
-            wrapper += "    public static void main(String[] args) {\n"
+            wrapper += "    public static void main(String[] args)" + (scheduled ? " throws Exception" : "") + " {\n"
                     + "        if (args.length != 0) throw new IllegalArgumentException(\"guest arguments unsupported\");\n"
                     + "        System.exit(Math.toIntExact(run()));\n    }\n";
         }
@@ -424,7 +466,7 @@ public final class StaticNominalAotCompiler {
                 import java.util.ArrayList;
                 import java.util.List;
                 import java.util.Objects;
-                import dev.oreslang.runtime.LogicalStackQuota;
+                """ + (scheduled ? "import dev.oreslang.runtime.*;\n" : "import dev.oreslang.runtime.LogicalStackQuota;\n") + """
                 public final class %s {
                     private %s() { }
                 %s                %s%s%s
@@ -451,7 +493,11 @@ public final class StaticNominalAotCompiler {
         prepareInterfaceMethods();
         StringBuilder layouts = new StringBuilder();
         interfaces.forEach((id, layout) -> {
-            layouts.append("    private interface ").append(layout.name).append(" {\n");
+            layouts.append("    private interface ").append(layout.name);
+            if (!layout.ancestors.isEmpty())
+                layouts.append(" extends ").append(String.join(", ", layout.ancestors.stream()
+                        .map(parent -> interfaceLayout(parent).name).toList()));
+            layouts.append(" {\n");
             for (InterfaceSlot slot : layout.methods.values()) {
                 StringJoiner params = new StringJoiner(", ");
                 if (hostType() != null) params.add(hostType() + " host");
@@ -525,7 +571,9 @@ public final class StaticNominalAotCompiler {
         for (Ast.TypeRef implemented : c.interfaces()) {
             Type type = type(klass.module, implemented);
             if (type.kind != Kind.INTERFACE) throw unsupported("unsupported nominal conformance");
-            layout.contracts.add(type.contract);
+            if (!layout.contracts.contains(type.contract)) layout.contracts.add(type.contract);
+            for (InterfaceId parent : interfaceLayout(type.contract).ancestors)
+                if (!layout.contracts.contains(parent)) layout.contracts.add(parent);
         }
         for (Ast.FieldDecl field : c.fields()) {
             if (!field.annotations().isEmpty()) throw unsupported("annotated nominal field");
@@ -616,13 +664,23 @@ public final class StaticNominalAotCompiler {
         if (prior != null) return prior;
         Ast.InterfaceDecl iface = id.ast;
         if (iface.declarationKind() != Ast.InterfaceKind.INTERFACE || !iface.genericParameters().isEmpty()
-                || !iface.parents().isEmpty() || interfaces.size() >= MAX_CLASSES)
+                || interfaces.size() >= MAX_CLASSES)
             throw unsupported("unsupported nominal interface " + iface.name());
         InterfaceLayout layout = new InterfaceLayout("I" + interfaces.size());
         interfaces.put(id, layout);
         demandModule(id.module);
+        for (Ast.TypeRef parent : iface.parents()) {
+            Type base = type(id.module, parent);
+            if (base.kind != Kind.INTERFACE) throw unsupported("expected an interface parent");
+            InterfaceLayout inherited = interfaceLayout(base.contract);
+            if (inherited.resolvingParents) throw unsupported("cyclic interface inheritance");
+            if (!layout.ancestors.contains(base.contract)) layout.ancestors.add(base.contract);
+            for (InterfaceId ancestor : inherited.ancestors)
+                if (!layout.ancestors.contains(ancestor)) layout.ancestors.add(ancestor);
+        }
+        layout.resolvingParents = false;
         for (Ast.InterfaceMember member : iface.members()) {
-            if (!(member instanceof Ast.InterfaceFunctionDecl method) || method.structural()
+            if (!(member instanceof Ast.InterfaceFunctionDecl method) || method.structural() || method.suspends()
                     || !method.genericParameters().isEmpty() || !method.effects().isEmpty())
                 throw unsupported("unsupported interface member");
             List<Type> params = method.parameters().stream().map(param -> parameterType(id.module, param)).toList();
@@ -634,6 +692,17 @@ public final class StaticNominalAotCompiler {
                     method, params, result)) != null) throw unsupported("ambiguous interface method");
         }
         return layout;
+    }
+
+    private InterfaceSlot interfaceMethod(InterfaceId id, String key) {
+        InterfaceLayout layout = interfaceLayout(id);
+        InterfaceSlot declared = layout.methods.get(key);
+        if (declared != null) return declared;
+        for (InterfaceId parent : layout.ancestors) {
+            InterfaceSlot inherited = interfaceLayout(parent).methods.get(key);
+            if (inherited != null) return inherited;
+        }
+        throw unsupported("unknown checked interface method");
     }
 
     private void prepareInterfaceMethods() {
@@ -650,7 +719,9 @@ public final class StaticNominalAotCompiler {
                         .filter(method -> method.name().equals(slot.source.name()) && !method.isStatic()
                                 && method.parameters().size() == slot.params.size()
                                 && method.visibility() == Ast.Visibility.PUBLIC).toList();
-                if (candidates.size() != 1 || mutableSelf(candidates.getFirst()))
+                // The checked graph already validates inferred writers against the slot.
+                // A declared writer is valid only behind a writable interface method.
+                if (candidates.size() != 1 || mutableSelf(candidates.getFirst()) && !slot.source.mutableReceiver())
                     throw unsupported("unavailable checked interface implementation");
                 Code implementation = lower(new Callable(klass.module, klass, null, candidates.getFirst(), null));
                 if (!implementation.params.equals(slot.params) || !implementation.result.equals(slot.result))
@@ -760,15 +831,19 @@ public final class StaticNominalAotCompiler {
             case HANDLER -> "NativeHttp.Handler";
             case EXCHANGE -> "NativeHttp.Exchange";
             case FUTURE -> "OresFuture<Object>";
+            case TASK -> "TaskHandle<Object>";
             case ERROR -> "dev.oreslang.runtime.GuestErrorValue";
             case INTERFACE -> interfaceLayout(type.contract).name;
             case ACTOR -> "ActorRuntime.ActorRef<Object>";
             case MAIL -> "ActorRuntime.ActorInboxMail<Object>";
+            case OUTPUT_STREAM -> "ActorRuntime.ActorOutputStream<Object>";
+            case OUTPUT_STEP -> "GeneratorRuntime.Step<ActorRuntime.ActorOutput<Object>>";
+            case OUTPUT -> "ActorRuntime.ActorOutput<Object>";
             case ACTOR_SELF -> "State";
         };
     }
     private String boxedType(Type type) {
-        return type == INT ? "Long" : type == BOOL ? "Boolean" : javaType(type);
+        return type == INT ? "Long" : type == BOOL ? "Boolean" : type == VOID ? "Object" : javaType(type);
     }
 
     private Code lower(Callable callable) {
@@ -801,7 +876,14 @@ public final class StaticNominalAotCompiler {
         if (borrowedResult && !(namedSelector ? checkedNamedSelector(callable) : checkedFieldProjection(callable)))
             throw unsupported("borrowed result requires a checked returning loan contract");
         if (namedSelector && !borrowedResult) throw unsupported("named lifetime selector must return a loan");
-        Type result = callable.constructor != null ? nominal(callable.owner)
+        Type result;
+        if (spawns != null && callable.function != null && resultRef != null
+                && resultRef.name().equals("Future") && resultRef.arguments().size() == 1
+                && namedType(callable.module, "Future") == null) {
+            Type payload = type(callable.module, resultRef.arguments().getFirst());
+            if (!scalar(payload)) throw unsupported("returned task needs a scalar payload");
+            result = new Type(Kind.TASK, null, payload);
+        } else result = callable.constructor != null ? nominal(callable.owner)
                 : type(callable.module, borrowedResult ? resultRef.borrowedTarget() : resultRef);
         if (callable.owner != null && !ownsState(callable.owner)) layout(callable.owner);
         Code code = new Code("call" + callables.size(), result, params,
@@ -866,8 +948,12 @@ public final class StaticNominalAotCompiler {
         demandModule(callable.module);
         if (callable.function != null) {
             var f = callable.function;
+            // The parser normalizes `async routine` to a suspending routine.
+            boolean rootRoutine = f.kind() == Ast.CallableKind.ROUTINE && f.name().equals("main")
+                    && f.visibility() == Ast.Visibility.PUBLIC && f.parameters().isEmpty();
             if (f.async() || f.generator() || f.structural() || f.nonLexical() || f.trapped() || f.namedLifetimes() != null
-                    || f.actorKind() != Ast.ActorKind.NONE || !f.genericParameters().isEmpty() || f.kind() != Ast.CallableKind.FNC
+                    || f.actorKind() != Ast.ActorKind.NONE || !f.genericParameters().isEmpty()
+                    || f.kind() != Ast.CallableKind.FNC && !rootRoutine
                     || !f.annotations().isEmpty() || !f.effects().equals(Ast.EffectSpec.none()))
                 throw unsupported("unsupported function " + f.name());
         } else {
@@ -941,6 +1027,8 @@ public final class StaticNominalAotCompiler {
     private Type parameterType(Module module, Ast.Param parameter) {
         Ast.TypeRef ref = parameter.type();
         Type type = type(module, ref.isBorrow() ? ref.borrowedTarget() : ref);
+        // Text is immutable, so a read-only loan of it is the text itself.
+        if (ref.isBorrow() && type == TEXT && !ref.mutableBorrow() && !parameter.consuming()) return type;
         if (ref.isBorrow() && ((!type.reference() && type.kind != Kind.SHARED) || parameter.consuming()
                 || type.kind == Kind.SHARED && ref.mutableBorrow()))
             throw unsupported("unsupported borrowed formal");
@@ -1597,7 +1685,7 @@ public final class StaticNominalAotCompiler {
         /** Waits for the operand, which then is in {@code in}. */
         private Type await(Ast.AwaitExpr await, int depth) {
             if (await.coreAdapter()) throw unsupported("unsupported core await adapter");
-            Value value = expression(settled(await.expression(), depth), false, depth);
+            Value value = expression(settled(await.expression(), depth), false, depth, null, true);
             // `await spawn A()` goes on once the actor has started.
             if (value.type.kind == Kind.ACTOR) value = new Value(future(value.type), "await(" + value.code + ".readyRef())", ValueMode.OWNER);
             if (value.type.kind != Kind.FUTURE) throw unsupported("await of a value");
@@ -1611,6 +1699,12 @@ public final class StaticNominalAotCompiler {
             return value instanceof Ast.RuntimeCallExpr op && op.operation().equals("$binding_transfer") ? op.arguments().getFirst() : value;
         }
         private void returned(Ast.Expr result, int depth) {
+            if (function.result.kind == Kind.TASK) {
+                if (guarded != 0 || !(result instanceof Ast.TaskExpr task))
+                    throw unsupported("expected a directly returned task outside cleanup");
+                line("return " + returnedTask(task, depth) + ";");
+                return;
+            }
             if (result instanceof Ast.MatchExpr choice) {
                 // Each arm returns, so a call in an arm is a tail call like any other.
                 match(choice.subject(), valueArms(choice), depth, arm -> {
@@ -1624,6 +1718,55 @@ public final class StaticNominalAotCompiler {
             if (fields == null && emitSelfTail(result, depth)) return;
             line("return " + result(result, depth).code + ";");
         }
+        /** Only capture plain values or an explicit transfer. A call, field
+         * access or other computation belongs to the child, so evaluating
+         * such an expression while building its frame would change timing. */
+        private String returnedTask(Ast.TaskExpr task, int depth) {
+            if (task.domain() != Ast.ExecutionDomain.CPU || task.legacyNb()
+                    || task.typedDefaultSelectI64() || task.typedCountedSelectI64()
+                    || task.body().size() != 1 || !(task.body().getFirst() instanceof Ast.ReturnStmt ret)
+                    || !(ret.value() instanceof Ast.CallExpr call) || call.origin() != Ast.CallOrigin.DIRECT
+                    || call.typeArgumentsPresent() || !(call.callee() instanceof Ast.NameExpr name)
+                    || locals.containsKey(name.name())) throw unsupported("task needs one direct call");
+            Callable target = function(callable.module, name.name(), call.arguments().size(), false);
+            if (!target.function.suspends()) throw unsupported("task requires a suspending child");
+            Code code = lowerWaiting(target);
+            require(function.result.element, code.result);
+            if (task.payloadType() != null) require(code.result, type(callable.module, task.payloadType()));
+            Ast.Program program = graph.build().units().get(callable.module.unit()).program();
+            var admission = Ast.CheckedTaskCaptures.require(program, task,
+                    Ast.CheckedTaskCaptures.requireProgramEpoch(program));
+            var admitted = admission.captureTransfers();
+            Set<String> used = new HashSet<>();
+            List<Value> captures = new ArrayList<>();
+            for (int i = 0; i < code.params.size(); i++) {
+                Ast.Expr capture = call.arguments().get(i);
+                boolean transfer = false;
+                Ast.Expr input = capture;
+                if (capture instanceof Ast.RuntimeCallExpr op && op.operation().equals("take")
+                        && op.arguments().size() == 1) {
+                    input = op.arguments().getFirst();
+                    transfer = true;
+                }
+                if (input instanceof Ast.NameExpr local) {
+                    var mode = transfer ? Ast.TaskCaptureTransfer.MOVE : Ast.TaskCaptureTransfer.COPY;
+                    if (admitted.get(local.name()) != mode) throw unsupported("unproven task capture");
+                    used.add(local.name());
+                } else if (!(capture instanceof Ast.LiteralExpr)) throw unsupported("task needs a simple capture");
+                Type expected = code.params.get(i);
+                Value value = expression(capture, false, depth + 1, expected);
+                require(expected, value.type);
+                if (target.parameters().get(i).type().isBorrow()
+                        || !scalar(expected) && !(transfer && value.mode == ValueMode.OWNER && expected.kind == Kind.NOMINAL))
+                    throw unsupported("task capture requires a scalar or a transferred owner");
+                captures.add(value);
+            }
+            if (!used.equals(admitted.keySet())) throw unsupported("unlowered task capture");
+            // Java evaluates every constructor argument (including Slot.take)
+            // before startTask can publish the frame to another carrier.
+            return "host.startTask(" + frameCode(code, join(captures)) + ")";
+        }
+
         private Value result(Ast.Expr result, int depth) {
             // `return x` hands an owned x over, like `return take! x`.
             Value value = function.resultMode == ValueMode.OWNER && ownedName(result)
@@ -2036,6 +2179,10 @@ public final class StaticNominalAotCompiler {
         }
 
         private Value expression(Ast.Expr expr, boolean tail, int depth, Type expected) {
+            return expression(expr, tail, depth, expected, false);
+        }
+
+        private Value expression(Ast.Expr expr, boolean tail, int depth, Type expected, boolean directlyAwaited) {
             if (depth > MAX_DEPTH) throw unsupported("expression nesting budget");
             if (expr instanceof Ast.NameExpr n) {
                 if (n.name().equals("None") && !locals.containsKey("None") && expected != null
@@ -2117,9 +2264,17 @@ public final class StaticNominalAotCompiler {
                     return new Value(field.type, "(" + receiver.code + ")." + field.name,
                             field.type.reference() ? ValueMode.BORROW : ValueMode.COPY);
                 }
-                if (receiver.type.kind == Kind.MAIL && member.member().equals("value"))
+                if (receiver.type.kind == Kind.ACTOR && member.member().equals("outputs"))
+                    return copy(new Type(Kind.OUTPUT_STREAM, null, receiver.type.element), receiver.code + ".outputs()");
+                if (receiver.type.kind == Kind.OUTPUT_STEP) {
+                    if (member.member().equals("done")) return copy(BOOL, receiver.code + ".done()");
+                    if (member.member().equals("value"))
+                        return copy(option(new Type(Kind.OUTPUT, null, receiver.type.element)), "outputValue(" + receiver.code + ")");
+                }
+                boolean envelope = receiver.type.kind == Kind.MAIL || receiver.type.kind == Kind.OUTPUT;
+                if (envelope && member.member().equals("value"))
                     return copy(receiver.type.element, "((" + boxedType(receiver.type.element) + ") " + receiver.code + ".value())");
-                if (receiver.type.kind == Kind.MAIL && member.member().equals("sequence"))
+                if (envelope && member.member().equals("sequence"))
                     return copy(INT, receiver.code + ".sequence()");
                 if (receiver.type.kind == Kind.ERROR && member.member().equals("message"))
                     return copy(TEXT, "(" + receiver.code + ").message()");
@@ -2189,7 +2344,7 @@ public final class StaticNominalAotCompiler {
                                 + (success ? "ok" : "err");
                     return new Value(expected, constructor + "(" + value.code + ")", mode(expected));
                 }
-                return call(call, tail, depth);
+                return call(call, tail, depth, directlyAwaited);
             }
             throw unsupported("unsupported expression " + expr.getClass().getSimpleName());
         }
@@ -2221,6 +2376,10 @@ public final class StaticNominalAotCompiler {
                     if (left.type == TEXT) yield copy(TEXT, "(" + l + " + " + r + ")");
                     require(INT, left.type); yield copy(INT, ARITHMETIC + "add(" + l + ", " + r + ")");
                 }
+                case "^^" -> {
+                    require(INT, left.type);
+                    yield copy(INT, "(" + l + " ^ " + r + ")");
+                }
                 case "/" -> throw unsupported("int / int gives a double, which this compiler does not lower");
                 case "-", "*" -> {
                     require(INT, left.type);
@@ -2232,7 +2391,7 @@ public final class StaticNominalAotCompiler {
                 default -> throw unsupported("unsupported binary operator " + b.operator());
             };
         }
-        private Value call(Ast.CallExpr call, boolean tail, int depth) {
+        private Value call(Ast.CallExpr call, boolean tail, int depth, boolean directlyAwaited) {
             if (call.callee() instanceof Ast.NameExpr name) {
                 if (locals.containsKey(name.name())) throw unsupported("dynamic callable");
                 // Match the checker's lexical family selection before arity.
@@ -2240,7 +2399,7 @@ public final class StaticNominalAotCompiler {
                 if (callable.instance() && !CallableSelector.reservedImplicitReceiverCallName(name.name())
                         && callable.owner.ast.methods().stream().anyMatch(m -> !m.isStatic() && m.name().equals(name.name()))) {
                     return call(call.rewrite(new Ast.MemberExpr(new Ast.NameExpr("self"), name.name()),
-                            call.typeArguments(), call.typeArgumentsPresent(), call.arguments()), tail, depth);
+                            call.typeArguments(), call.typeArgumentsPresent(), call.arguments()), tail, depth, directlyAwaited);
                 }
                 if (spawns != null && name.name().equals("sleep") && call.arguments().size() == 1 && !declares("sleep")) return sleep(call, depth);
                 if (spawns != null && name.name().equals("to_string") && call.arguments().size() == 1 && !declares("to_string")) {
@@ -2248,13 +2407,15 @@ public final class StaticNominalAotCompiler {
                     if (!scalar(value.type)) throw unsupported("to_string of an object");
                     return copy(TEXT, "String.valueOf(" + value.code + ")");
                 }
-                return invoke(function(callable.module, name.name(), call.arguments().size(), false), null, call.arguments(), tail, depth);
+                return invoke(function(callable.module, name.name(), call.arguments().size(), false),
+                        null, call.arguments(), tail, depth, directlyAwaited);
             }
             if (!(call.callee() instanceof Ast.MemberExpr member)) throw unsupported("dynamic call target");
             Ast.Expr receiver = member.receiver();
             if (receiver instanceof Ast.NameExpr name && !locals.containsKey(name.name())) {
                 Module imported = importedModule(callable.module, name.name());
-                if (imported != null) return invoke(function(imported, member.member(), call.arguments().size(), true), null, call.arguments(), tail, depth);
+                if (imported != null) return invoke(function(imported, member.member(), call.arguments().size(), true),
+                        null, call.arguments(), tail, depth, directlyAwaited);
                 if (actorDemand != null && name.name().equals("http")) {
                     if (member.member().equals("handler") && call.arguments().size() == 1
                             && call.arguments().getFirst() instanceof Ast.LiteralExpr literal
@@ -2266,7 +2427,23 @@ public final class StaticNominalAotCompiler {
                         List<Value> args = exactArguments(call, depth, TEXT, INT, INT, INT, INT);
                         return new Value(SERVER, "host.listen(" + join(args) + ")", ValueMode.OWNER);
                     }
+                    if (member.member().equals("listen_proxy")) {
+                        List<Value> args = exactArguments(call, depth, TEXT, INT, INT, INT, INT);
+                        return new Value(SERVER, "host.listenProxy(" + join(args) + ")", ValueMode.OWNER);
+                    }
                     throw unsupported("unsupported hosted HTTP builtin " + member.member());
+                }
+                if (actorDemand != null && name.name().equals(dev.oreslang.parser.Parser.ORIGIN_CLIENT)) {
+                    if (!member.member().equals("configure_pool") || callable.function != rootEntry)
+                        throw unsupported("the root configures origin pools only");
+                    return copy(StaticNominalAotCompiler.result(VOID, ERROR), "Outcome.settled(host.configurePool("
+                            + join(exactArguments(call, depth, TEXT, INT, INT, INT, INT, INT)) + "))");
+                }
+                if (actorDemand != null && name.name().equals("stdio") && member.member().equals("log")
+                        && call.arguments().size() == 1) {
+                    Value value = expression(call.arguments().getFirst(), false, depth + 1);
+                    if (!scalar(value.type)) throw unsupported("root log requires scalar");
+                    return copy(VOID, "CompiledHttpGuest.log(String.valueOf(" + value.code + "))");
                 }
                 if (actorDemand != null && name.name().equals("stdio") && member.member().equals("println")
                         && callable.function == rootEntry && call.arguments().size() == 1) {
@@ -2286,6 +2463,13 @@ public final class StaticNominalAotCompiler {
                 if (klass != null) return invoke(method(klass, member.member(), call.arguments().size(), true), null, call.arguments(), tail, depth);
             }
             if (receiver instanceof Ast.MemberExpr qualified && qualified.receiver() instanceof Ast.NameExpr alias && !locals.containsKey(alias.name())) {
+                if (spawns != null && alias.name().equals("stdio") && !declares("stdio")
+                        && qualified.member().equals("stdout") && member.member().equals("write")
+                        && call.arguments().size() == 1) {
+                    Value argument = expression(call.arguments().getFirst(), false, depth + 1);
+                    if (!scalar(argument.type)) throw unsupported("stdout requires a scalar");
+                    return copy(VOID, "host.write(String.valueOf(" + argument.code + "))");
+                }
                 Module imported = importedModule(callable.module, alias.name());
                 if (imported != null) {
                     ClassId klass = classByName(imported, qualified.member(), true);
@@ -2297,11 +2481,31 @@ public final class StaticNominalAotCompiler {
             if (actorDemand != null && (value.type == SERVER || value.type == HANDLER || value.type == EXCHANGE))
                 return httpMethod(receiver, value, member.member(), call, depth);
             if (value.type.kind == Kind.ACTOR) return actorCall(value, member.member(), call, depth);
-            if (value.type.kind == Kind.ACTOR_SELF)
+            if (value.type.kind == Kind.OUTPUT_STREAM && member.member().equals("next")) {
+                exactArguments(call, depth);
+                return new Value(future(new Type(Kind.OUTPUT_STEP, null, value.type.element)),
+                        "await(" + value.code + ".next())", ValueMode.OWNER);
+            }
+            if (value.type.kind == Kind.ACTOR_SELF) {
+                if (spawns != null && member.member().equals("end")) {
+                    exactArguments(call, depth);
+                    return copy(VOID, "host.end()");
+                }
+                if (spawns != null && member.member().equals("send")) {
+                    // The compiled ActorRef ABI has one scalar type. Reject a different
+                    // output type at the producer, including in replacement code.
+                    var receive = value.type.nominal.ast.methods().stream()
+                            .filter(m -> m.name().equals("receive")).findFirst().orElseThrow();
+                    Type mail = type(value.type.nominal.module, receive.parameters().getFirst().type());
+                    Value output = exactArguments(call, depth, mail.element).getFirst();
+                    return copy(VOID, "host.emit(" + output.code + ")");
+                }
                 return invoke(method(value.type.nominal, member.member(), call.arguments().size(), false), value, call.arguments(), tail, depth);
+            }
             if (value.type.kind == Kind.INTERFACE) {
-                InterfaceSlot slot = interfaceLayout(value.type.contract).methods.get(member.member() + "/" + call.arguments().size());
-                if (slot == null) throw unsupported("unknown checked interface method");
+                InterfaceSlot slot = interfaceMethod(value.type.contract, member.member() + "/" + call.arguments().size());
+                if (slot.source.mutableReceiver() && value.mode != ValueMode.OWNER)
+                    value = writablePlace(receiver);
                 List<Value> arguments = new ArrayList<>();
                 for (int index = 0; index < slot.params.size(); index++) {
                     Ast.Param formal = slot.source.parameters().get(index);
@@ -2400,8 +2604,9 @@ public final class StaticNominalAotCompiler {
         private Value actorOperation(Ast.RuntimeCallExpr op, int depth) {
             if (op.operation().equals("spawn")) {
                 var selection = dev.oreslang.runtime.ActorStartupProfile.selection(op);
-                if (selection.workers() || selection.init() != null) throw unsupported("spawn options");
+                if (selection.init() != null) throw unsupported("named startup fields");
                 Spawned actor = spawns.register(callable.module, selection.target().type().name());
+                started.add(actor.key());
                 List<Ast.Expr> given = selection.target().arguments();
                 if (given.size() != actor.arguments.size()) throw unsupported("spawn arity mismatch");
                 if (given.stream().skip(1).anyMatch(this::containsTry))
@@ -2412,8 +2617,10 @@ public final class StaticNominalAotCompiler {
                     require(actor.arguments.get(index), value.type);
                     values.add(value);
                 }
-                return copy(actor(actor.message), "host.spawn(" + StaticJavaAotSupport.quote(actor.key)
-                        + (values.isEmpty() ? "" : ", " + join(values)) + ")");
+                String name = StaticJavaAotSupport.quote(actor.key);
+                String start = selection.workers() ? "host.spawnWorker(" + name + ", " + selection.mailboxCapacity()
+                        : "host.spawn(" + name;
+                return copy(actor(actor.message), start + (values.isEmpty() ? "" : ", " + join(values)) + ")");
             }
             if (op.operation().equals("$actor_graceful_stop") && op.arguments().size() == 1) {
                 Value target = expression(op.arguments().getFirst(), false, depth + 1);
@@ -2449,6 +2656,7 @@ public final class StaticNominalAotCompiler {
             return copy(type, type == VOID ? "CompiledActorGuest.done" + code : code.toString());
         }
         private Value actorCall(Value actor, String name, Ast.CallExpr call, int depth) {
+            if (name.equals("send") || name.equals("try_send")) sent.add(actor.type.element);
             return switch (name) {
                 case "send" -> copy(VOID, actor.code + ".send(" + exactArguments(call, depth, actor.type.element).getFirst().code + ")");
                 case "try_send" -> copy(BOOL, actor.code + ".trySend(" + exactArguments(call, depth, actor.type.element).getFirst().code + ")");
@@ -2566,11 +2774,45 @@ public final class StaticNominalAotCompiler {
             };
         }
 
+        // An alloc file can import the like-named core module. Its public
+        // functions then live at file scope, not inside a synthetic module.
+        // Only resolve a checked, explicit library edge. Never search unrelated units.
+        private Callable libraryFunction(Module owner, String localName, int arity) {
+            var unit = graph.build().units().get(owner.unit);
+            Callable selected = null;
+            for (Ast.ImportDecl imp : unit.program().imports()) {
+                if (imp.kind() != Ast.ImportKind.FUNCTION || imp.wildcard()
+                        || !CoreLibrarySources.isLayeredLibraryImport(imp.path())) continue;
+                for (String name : imp.names()) {
+                    if (!ImportRules.localName(imp, name).equals(localName)) continue;
+                    String target = ImportGraph.resolveImportUnitId(owner.unit, imp,
+                            graph.build().units().keySet(), graph.resolutions());
+                    if (target == null || !unit.dependencies().contains(target))
+                        throw unsupported("unresolved library function " + localName);
+                    for (var module : graph.build().units().get(target).program().modules()) {
+                        if (module.visibility() != Ast.Visibility.PUBLIC) continue;
+                        for (var decl : module.declarations()) {
+                            if (!(decl instanceof Ast.FunctionDecl fn) || !fn.name().equals(name)
+                                    || fn.visibility() != Ast.Visibility.PUBLIC) continue;
+                            if (selected != null || fn.parameters().size() != arity)
+                                throw unsupported("ambiguous library function or arity " + localName);
+                            selected = new Callable(new Module(target, module), null, fn, null, null);
+                        }
+                    }
+                }
+            }
+            return selected;
+        }
+
         private Callable function(Module owner, String name, int arity, boolean external) {
             List<Callable> found = owner.ast.declarations().stream()
                     .filter(d -> d instanceof Ast.FunctionDecl f && f.name().equals(name) && f.parameters().size() == arity
                             && (!external || f.visibility() == Ast.Visibility.PUBLIC))
                     .map(d -> new Callable(owner, null, (Ast.FunctionDecl)d, null, null)).toList();
+            if (found.isEmpty() && !external && !declares(name)) {
+                Callable linked = libraryFunction(owner, name, arity);
+                if (linked != null) return linked;
+            }
             if (found.size() != 1) throw unsupported("missing or ambiguous function " + name);
             return found.getFirst();
         }
@@ -2582,6 +2824,10 @@ public final class StaticNominalAotCompiler {
             return found.getFirst();
         }
         private Value invoke(Callable target, Value receiver, List<Ast.Expr> args, boolean tail, int depth) {
+            return invoke(target, receiver, args, tail, depth, false);
+        }
+        private Value invoke(Callable target, Value receiver, List<Ast.Expr> args, boolean tail, int depth,
+                             boolean directlyAwaited) {
             boolean recursiveEdge = active.contains(target); // never for a function that can wait: its calls are on the heap
             if (recursiveEdge && !target.equals(callable))
                 throw unsupported("mutually recursive callable requires a trampoline");
@@ -2610,6 +2856,11 @@ public final class StaticNominalAotCompiler {
                 arguments.add(value);
             }
             if (waits) return new Value(future(code.result), "call(" + frameCode(code, join(arguments)) + ")", ValueMode.OWNER);
+            if (code.result.kind == Kind.TASK) {
+                if (!directlyAwaited) throw unsupported("returned task needs an immediate await");
+                return new Value(future(code.result.element),
+                        "awaitTask(" + callCode(code, true, join(arguments)) + ")", ValueMode.OWNER);
+            }
             return new Value(code.result, callCode(code, !tail, join(arguments)), code.resultMode);
         }
     }
@@ -2674,6 +2925,8 @@ public final class StaticNominalAotCompiler {
     private static String join(List<Value> values) { return String.join(", ", values.stream().map(Value::code).toList()); }
     private void require(Type expected, Type actual) {
         if (expected.equals(actual)) return;
+        if (expected.kind == Kind.INTERFACE && actual.kind == Kind.INTERFACE
+                && interfaceLayout(actual.contract).ancestors.contains(expected.contract)) return;
         if (expected.kind == Kind.INTERFACE && actual.kind == Kind.NOMINAL
                 && layout(actual.nominal).contracts.contains(expected.contract)) return;
         throw unsupported("static type mismatch " + expected.kind + "/" + actual.kind);
