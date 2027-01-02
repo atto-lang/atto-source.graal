@@ -2,6 +2,8 @@ package dev.oreslang.compiler;
 
 import dev.oreslang.ast.Ast;
 import dev.oreslang.ast.CallableSelector;
+import dev.oreslang.imports.ImportRules;
+import dev.oreslang.stdlib.CoreLibrarySources;
 import dev.oreslang.runtime.LinkedProgramRunner;
 import dev.oreslang.runtime.SealedScalarState;
 
@@ -2468,11 +2470,45 @@ public final class StaticNominalAotCompiler {
             };
         }
 
+        // An alloc file can import the like-named core module. Its public
+        // functions then live at file scope, not inside a synthetic module.
+        // Only resolve a checked, explicit library edge. Never search unrelated units.
+        private Callable libraryFunction(Module owner, String localName, int arity) {
+            var unit = graph.build().units().get(owner.unit);
+            Callable selected = null;
+            for (Ast.ImportDecl imp : unit.program().imports()) {
+                if (imp.kind() != Ast.ImportKind.FUNCTION || imp.wildcard()
+                        || !CoreLibrarySources.isLayeredLibraryImport(imp.path())) continue;
+                for (String name : imp.names()) {
+                    if (!ImportRules.localName(imp, name).equals(localName)) continue;
+                    String target = ImportGraph.resolveImportUnitId(owner.unit, imp,
+                            graph.build().units().keySet(), graph.resolutions());
+                    if (target == null || !unit.dependencies().contains(target))
+                        throw unsupported("unresolved library function " + localName);
+                    for (var module : graph.build().units().get(target).program().modules()) {
+                        if (module.visibility() != Ast.Visibility.PUBLIC) continue;
+                        for (var decl : module.declarations()) {
+                            if (!(decl instanceof Ast.FunctionDecl fn) || !fn.name().equals(name)
+                                    || fn.visibility() != Ast.Visibility.PUBLIC) continue;
+                            if (selected != null || fn.parameters().size() != arity)
+                                throw unsupported("ambiguous library function or arity " + localName);
+                            selected = new Callable(new Module(target, module), null, fn, null, null);
+                        }
+                    }
+                }
+            }
+            return selected;
+        }
+
         private Callable function(Module owner, String name, int arity, boolean external) {
             List<Callable> found = owner.ast.declarations().stream()
                     .filter(d -> d instanceof Ast.FunctionDecl f && f.name().equals(name) && f.parameters().size() == arity
                             && (!external || f.visibility() == Ast.Visibility.PUBLIC))
                     .map(d -> new Callable(owner, null, (Ast.FunctionDecl)d, null, null)).toList();
+            if (found.isEmpty() && !external && !declares(name)) {
+                Callable linked = libraryFunction(owner, name, arity);
+                if (linked != null) return linked;
+            }
             if (found.size() != 1) throw unsupported("missing or ambiguous function " + name);
             return found.getFirst();
         }
