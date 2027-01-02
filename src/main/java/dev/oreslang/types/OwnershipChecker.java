@@ -158,6 +158,8 @@ public final class OwnershipChecker {
     private Set<Ast.CallExpr> typedParkingSites;
     private final Set<Ast.CallExpr> visitedTypedParkingSites = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
     private int mutexCriticalSectionDepth;
+    /** Above zero inside a {@code handle_state} body: its loops keep the turn, so a loan may live across a round. */
+    private int stateGuardDepth;
     private int loopDepth;
     private boolean currentAsyncGenerator;
     /** Every active try records outer roots transferred anywhere inside its body. */
@@ -2429,7 +2431,7 @@ public final class OwnershipChecker {
     }
 
     private static final Set<String> COLLECTION_WRITES =
-            Set.of("add", "set", "push", "pop", "reserve", "sort", "sort_desc", "erase_swap");
+            Set.of("add", "set", "push", "pop", "reserve", "sort", "sort_desc", "erase_swap", "insert", "remove_at", "$sort_rows");
 
     /** True when {@code call} writes what {@code name} holds; otherwise adds the method it calls on it. */
     private boolean callMutates(
@@ -2481,6 +2483,11 @@ public final class OwnershipChecker {
                 && !(assign.target() instanceof Ast.NameExpr)) return true;
         if (node instanceof Ast.UnaryExpr unary && unary.operator().equals("&mut")
                 && rootedAt(unary.operand(), name)) return true;
+        // A stored row is lent out of its array, so a writing loop needs the array for writing.
+        if (node instanceof Ast.ForOfStmt loop && loop.mutableReferent() && rootedAt(loop.iterable(), name)) {
+            Ast.TypeRef rows = heldType(loop.iterable(), name, klass);
+            if (rows != null && invertedElement(rows) != null) return true;
+        }
         if (node instanceof Ast.CallExpr call && callMutates(call, name, klass, called)) return true;
         // Closures over self are checked on their own (see assignsSelfField).
         if (node instanceof Ast.LambdaExpr && name.equals("self")) return false;
@@ -2834,7 +2841,7 @@ public final class OwnershipChecker {
                 && method.name().equals("receive")) {
             sourceTask = true;
         }
-        if (sourceTask && mutexCriticalSectionDepth == 0 && !parent.hasLiveMutexGuard()) {
+        if (sourceTask && stateGuardDepth == 0 && mutexCriticalSectionDepth == 0 && !parent.hasLiveMutexGuard()) {
             checkSuspensionBorrows(parent, "implicitly cooperate at a loop backedge");
         }
         loopDepth++;
@@ -3006,7 +3013,12 @@ public final class OwnershipChecker {
         }
         if (stmt instanceof Ast.BlockStmt block) {
             if (block.localStreamTerminal()) checkExplicitSuspension(scope, "stream terminal");
-            checkBlock(block.body(), scope, returnType);
+            if (block.stateGuard()) stateGuardDepth++;
+            try {
+                checkBlock(block.body(), scope, returnType);
+            } finally {
+                if (block.stateGuard()) stateGuardDepth--;
+            }
             return;
         }
         if (stmt instanceof Ast.UsingTelemetrySpanStmt span) {
@@ -5222,6 +5234,12 @@ public final class OwnershipChecker {
             return checkExpr(unary.operand(), scope, false);
         }
         if (expr instanceof Ast.RuntimeCallExpr runtime) {
+            if (runtime.operation().equals("$sort_keys"))
+                return new ValueInfo(Ast.TypeRef.simple("$SortKeys"), ValueKind.COPY, null);
+            if (runtime.operation().equals("$sort_key")) {
+                for (Ast.Expr operand : runtime.arguments()) checkExpr(operand, scope, false);
+                return new ValueInfo(Ast.TypeRef.simple("void"), ValueKind.COPY, null);
+            }
             if (runtime.operation().equals("$source_actor_pipe")) {
                 if (currentInstanceMethodOwner != null || lambdaBodyDepth != 0)
                     throw error(E_BORROW, "actor pipeline requires root source callable");
@@ -7427,7 +7445,7 @@ public final class OwnershipChecker {
             // add/set or Vector's push/pop/reserve entry points. Reserve is
             // also a write effect because it can relocate backing storage.
             boolean mutatingCollectionMember = java.util.Set.of(
-                    "add", "set", "push", "pop", "reserve", "sort", "sort_desc", "erase_swap")
+                    "add", "set", "push", "pop", "reserve", "sort", "sort_desc", "erase_swap", "insert", "remove_at", "$sort_rows")
                     .contains(member.member());
             Ast.TypeRef memberReceiverType = receiverType(member.receiver(), scope);
             requireWritableStream(member, memberReceiverType, scope);
@@ -7553,7 +7571,7 @@ public final class OwnershipChecker {
                     requireChangeableReceiver(
                             member.receiver(),
                             scope,
-                            "collection method '" + member.member() + "'");
+                            "collection method '" + (member.member().equals("$sort_rows") ? "sort_by_key" : member.member()) + "'");
                 }
             }
 
