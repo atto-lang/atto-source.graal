@@ -70,7 +70,7 @@ final class StrictAttoLinkedGraphTest {
         var bad = Map.of(
                 "src/types.atto", files.get("src/types.atto"),
                 "src/use.atto", files.get("src/use.atto")
-                        .replace("options.limit eq options.limit", "options.limit eq 7.5"));
+                        .replace("options.limit eq options.limit", "options.limit eq 7.0"));
         SourceUnitDiagnosticException error = assertThrows(
                 SourceUnitDiagnosticException.class,
                 () -> new IncrementalCompiler().compileStrictAtto(bad));
