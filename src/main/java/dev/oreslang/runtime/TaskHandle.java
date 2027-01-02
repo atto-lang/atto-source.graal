@@ -329,7 +329,10 @@ public final class TaskHandle<T> {
         // checkpoint: the scheduler injects one authenticated cancellation
         // resume so the task unwinds itself, and cleanup turns run normally.
         boolean cleanupAware = task instanceof OresScheduler.CleanupAwareTask<?>;
-        boolean cleanupTurn = OresScheduler.cancellationCleanupTurn();
+        // A cleanup that the task's own code came to goes on to its end, also
+        // after a cancellation. The scheduler cancels the task at its next wait.
+        boolean cleanupTurn = OresScheduler.cancellationCleanupTurn()
+                || task instanceof OresScheduler.CleanupAwareTask<?> source && source.cleanupRunning();
         boolean deferToScheduler = false;
         synchronized (resumeBoundaryLock) {
             if (cancellation.isCancelled() && !cleanupTurn) {

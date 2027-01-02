@@ -355,9 +355,16 @@ final class ProgramActorRestartTest {
     @Test
     void aDeferThatAlreadyRunsGoesOnToItsEnd() throws Exception {
         check(worker("""
-                    susp defer { await process.sleep_async(600); self.handle_state(critical-write |s| -> { s.kept = s.kept + n; }); stdio.println("closed"); };
+                    defer await self.close(n);
                     await process.sleep_async(1);
-                """, ""), 42, List.of("closed", "closed", "kept 3"), List.of("actor Worker restarted after a failure: asked"));
+                """, "").replace("  susp receive(", """
+                  susp fnc close(int n): void using state.write {
+                    await process.sleep_async(600);
+                    self.handle_state(critical-write |s| -> { s.kept = s.kept + n; });
+                    stdio.println("closed");
+                    return;
+                  }
+                  susp receive("""), 42, List.of("closed", "closed", "kept 3"), List.of("actor Worker restarted after a failure: asked"));
     }
 
     @Test
@@ -372,15 +379,14 @@ final class ProgramActorRestartTest {
     @Test
     void aCancelledTaskEndsItsRunningCleanup() throws Exception {
         check("""
-                susp fnc work(): int {
-                  try { await process.sleep_async(1); }
-                  finally { stdio.println("closes"); await process.sleep_async(300); stdio.println("closed"); }
-                  await process.sleep_async(1);
-                  stdio.println("goes on");
-                  return 1;
-                }
                 pub susp fnc main(): int {
-                  val t = async work();
+                  val Future<int> t = task {
+                    try { await process.sleep_async(1); }
+                    finally { stdio.println("closes"); await process.sleep_async(300); stdio.println("closed"); }
+                    await process.sleep_async(1);
+                    stdio.println("goes on");
+                    return 1;
+                  };
                   await process.sleep_async(100);
                   t.cancel();
                   val r = trap! await t;
@@ -398,6 +404,6 @@ final class ProgramActorRestartTest {
                       if n == 2 do await process.sleep_async(600000); stdio.println("late"); fi
                       self.handle_state(critical-write |s| -> { s.kept = s.kept + n; });
                     }
-                """, ""), 42, List.of("kept 1"), List.of("actor Worker restarted after a failure: asked"));
+                """, "await process.sleep_async(6000);"), 42, List.of("kept 1"), List.of("actor Worker restarted after a failure: asked"));
     }
 }
