@@ -310,20 +310,24 @@ final class AttoDurableKeyedActorsGuestTest {
         Host old = new Host(COUNTER, 1);
         Host next = new Host(COUNTER, 1).shared("next", lease);
         var denied = new java.util.concurrent.CompletableFuture<String>();
+        var owner = new java.util.concurrent.atomic.AtomicReference<String>();
 
         // Use the existing guest, scheduler and stores. Interpose only to move
         // the shard at the exact boundary between a completed receive and its save.
         var api = SharedDurableActorStore.class;
         var boundary = (SharedDurableActorStore) java.lang.reflect.Proxy.newProxyInstance(
                 api.getClassLoader(), new Class<?>[] {api}, (self, method, args) -> {
+                    // The scheduler appends a unique incarnation to the display name.
+                    if (method.getName().equals("activate") && args.length == 2)
+                        owner.set(((SharedDurableActorStore.ShardClaim) args[1]).process());
                     boolean move = method.getName().equals("commitTurn")
                             && args[0] instanceof DurableActorStore.Turn turn
                             && turn.consumedDeliveryId().equals("m2");
                     try {
                         if (move) {
-                            next.sqlite.leave("tenant", "test", "Counter", "old");
+                            next.sqlite.leave("tenant", "test", "Counter", java.util.Objects.requireNonNull(owner.get()));
                             // Claim the shard without opening the key. The actor epoch still matches.
-                            var claims = next.sqlite.share("tenant", "test", "Counter", "next", 1, lease, List.of());
+                            var claims = next.sqlite.share("tenant", "test", "Counter", "handoff", 1, lease, List.of());
                             if (claims.claims().size() != 1) throw new IllegalStateException("transfer failed");
                         }
                         var result = method.invoke(old.sqlite, args);
@@ -348,6 +352,7 @@ final class AttoDurableKeyedActorsGuestTest {
         denied.get(60, TimeUnit.SECONDS);
         var address = new DurableActorStore.Address("tenant", "test", "Counter", "k");
         assertEquals(List.of("m2"), next.sqlite.unread(address).stream().map(DurableActorStore.Inbound::deliveryId).toList());
+        next.sqlite.leave("tenant", "test", "Counter", "handoff");
         until(() -> next.out("k").size() >= 1, next);
         next.tell("k", "m3", 8L);
         next.awaitOut("k", "m2/0=11", "m3/0=19");
