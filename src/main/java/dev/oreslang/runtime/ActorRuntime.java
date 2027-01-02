@@ -69,6 +69,13 @@ public final class ActorRuntime implements AutoCloseable {
     private static final int MAX_EVENT_TOPICS_PER_GROUP = 1_024;
     private static final int MAX_SUPPRESSED_CLEANUP_FAILURES = 64;
     private static final long CLOSE_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
+    /**
+     * How long close() waits for carrier threads once every actor has ended, and
+     * stop() for an actor that only needs a thread to end. Nothing holds them any
+     * more, but on a busy machine the operating system may take longer than
+     * {@link #CLOSE_WAIT_NANOS} to run them.
+     */
+    private static final long CARRIER_EXIT_WAIT_NANOS = TimeUnit.SECONDS.toNanos(5);
     private static final long MAILMAN_MAX_BATCH_NANOS = TimeUnit.MILLISECONDS.toNanos(2);
     private static final int INTERNAL_CONTINUATION_SLOTS = 1_024;
     private static final int REENTRANT_SOURCE_RECEIVES = 32;
@@ -4292,6 +4299,9 @@ public final class ActorRuntime implements AutoCloseable {
 
         default boolean servesUnaryHttp(String actorTypeName) { return false; }
 
+        /** Declared durable, and this executor has no storage for it. Such an actor may not run in memory only. */
+        default boolean lacksStorage(String actorTypeName) { return false; }
+
         ActorOwnedGuestState initializeActor(
                 String actorTypeName,
                 ActorContext<Object> context) throws Exception;
@@ -4371,6 +4381,9 @@ public final class ActorRuntime implements AutoCloseable {
          * this version reads it if both define it the same way.
          */
         default Object messageFor(String actorTypeName, Object message) { return message; }
+
+        /** Whether this code answers a typed request: it has the same class, with the same answer type. */
+        default boolean readsRequest(String actorTypeName, Object packet) { return true; }
 
         /**
          * LLVM-equal image ids (FNV-1a-64 over the canonical state, DATA
@@ -5710,7 +5723,8 @@ public final class ActorRuntime implements AutoCloseable {
                 cell.lifecycleLock.notifyAll();
             }
             try {
-                if (failure != null) {
+                boolean cancelled = failure != null && cell.cancelledByUpgrade(failure);
+                if (failure != null && !cancelled) {
                     Throwable terminal = OresFuture.unwrap(failure);
                     if (terminal instanceof java.util.concurrent.CancellationException && cell.endRequested) return;
                     if (terminal instanceof RuntimeException runtime) throw runtime;
@@ -5723,8 +5737,9 @@ public final class ActorRuntime implements AutoCloseable {
                 synchronized (cell.lifecycleLock) {
                     cell.completeReceivePermitLocked();
                     if (reply != null) {
-                        boolean commit = !cell.stopped.get() && !cell.finalized;
-                        outcome = reply.claim(commit, false, commit ? "Handler completed without a reply" : "Request stopped");
+                        boolean commit = !cancelled && !cell.stopped.get() && !cell.finalized;
+                        outcome = reply.claim(commit, false, commit ? "Handler completed without a reply"
+                                : cancelled ? "Request cancelled by an upgrade" : "Request stopped");
                     }
                 }
                 if (reply != null) reply.publish(outcome);
@@ -9845,6 +9860,10 @@ public final class ActorRuntime implements AutoCloseable {
                 throw new IllegalArgumentException(
                         "source actor type name cannot be blank");
             }
+            if (codeExecutor.lacksStorage(codeActorType)) {
+                throw new IllegalArgumentException("E_PERSISTENCE_IO: actor " + codeActorType
+                        + " is durable; start it with AttoDurableKeyedActorsV1, which stores it");
+            }
         } else {
             Objects.requireNonNull(behaviorFactory, "behaviorFactory");
         }
@@ -10739,7 +10758,7 @@ public final class ActorRuntime implements AutoCloseable {
         if (currentActor.get() != null || finalizingActor.get() != null) return;
 
         try {
-            cell.awaitFinalized(CLOSE_WAIT_NANOS);
+            cell.awaitFinalizedUnlessHeld();
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(
@@ -13312,6 +13331,11 @@ public final class ActorRuntime implements AutoCloseable {
             }
             if (!cell.retirementFinished()) stillRunning.add(cell.ref.id());
         }
+        // An actor that is still running may never end, so that is reported
+        // within the short limit. Carriers without actors only have to exit.
+        if (stillRunning.isEmpty() && !interrupted) {
+            deadline = System.nanoTime() + CARRIER_EXIT_WAIT_NANOS;
+        }
 
         boolean dispatchersTerminated = true;
         for (ExecutorService dispatcher : List.of(privateDispatcher, sharedDispatcher, untrustedDispatcher)) {
@@ -13907,6 +13931,8 @@ public final class ActorRuntime implements AutoCloseable {
         private boolean finalized;
         private boolean finalizationReady;
         private boolean finalizationPublished;
+        /** Runs the step that sourceSchedulerClosing or finalizationPublished stands for. Guarded by lifecycleLock. */
+        private Thread endingThread;
         private boolean finalizationDeferred;
         private ActorOwnedGuestState retiringState;
         // Guarded by lifecycleLock. Even rolled-back admission excludes leaf proof.
@@ -14111,6 +14137,10 @@ public final class ActorRuntime implements AutoCloseable {
             if (candidateImage == null) {
                 throw new SecurityException(
                         "source upgrade candidate must be identity-bound to a CodeImage");
+            }
+            if (candidate.lacksStorage(codeActorType) && !current.lacksStorage(codeActorType)) {
+                throw new IllegalArgumentException("E_PERSISTENCE_IO: the new version of " + codeActorType
+                        + " is durable, but this actor has no storage");
             }
             SourceUpgradeIdentity installed = current.upgradeIdentity(codeActorType);
             SourceUpgradeIdentity next = candidate.upgradeIdentity(codeActorType);
@@ -14339,8 +14369,9 @@ public final class ActorRuntime implements AutoCloseable {
         private boolean readByNext(PendingUpgrade<M> upgrade, MessageEnvelope mail) {
             if (!upgrade.plan.admits_queued.test((M) mail.value())) return false;
             if (upgrade.plan.sourceCandidate == null || upgrade.sameMessages) return true;
-            // Only an enum value says which type its sender meant. For any other, the types decide.
-            return mail.sourceReply() == null && mail.value() instanceof NominalEnumValue
+            // Only a request and an enum value say which type their sender meant. For any other, the types decide.
+            if (mail.sourceReply() != null) return upgrade.plan.sourceCandidate.readsRequest(codeActorType, mail.value());
+            return mail.value() instanceof NominalEnumValue
                     && upgrade.plan.sourceCandidate.messageFor(codeActorType, mail.value()) != null;
         }
 
@@ -14352,19 +14383,21 @@ public final class ActorRuntime implements AutoCloseable {
         private void requireReadable(Object message, SourceReplyReceipt request) {
             PendingUpgrade<M> next = pendingUpgrade != null ? pendingUpgrade : runningUpgrade;
             ActorUpgrade<M> plan = next == null || next.plan.handOff ? null : next.plan;
-            boolean readNow = request != null
-                    || (installedReads == null || installedReads.test((M) message)) && reads(codeExecutor, message);
+            boolean readNow = (installedReads == null || installedReads.test((M) message))
+                    && reads(codeExecutor, message, request);
             boolean sameType = plan == null || plan.sourceCandidate == null || next.sameMessages;
-            if (plan != null && (!plan.admits_queued.test((M) message) || !reads(plan.sourceCandidate, message)
-                    || !sameType && readNow && (request != null || !(message instanceof NominalEnumValue))))
+            if (plan != null && (!plan.admits_queued.test((M) message) || !reads(plan.sourceCandidate, message, request)
+                    || !sameType && readNow && request == null && !(message instanceof NominalEnumValue)))
                 throw new ActorMessageClosedException(ref.id());
             if (readNow) return;
             if (plan == null) throw new ActorMessageClosedException(ref.id());
             throw new ActorMailboxFullException(ref.id(), "reads this message once it has switched to its next code");
         }
 
-        private boolean reads(ActorCodeExecutor code, Object message) {
-            return code == null || !sourceVersions || message == null || code.messageFor(codeActorType, message) != null;
+        private boolean reads(ActorCodeExecutor code, Object message, SourceReplyReceipt request) {
+            if (code == null || !sourceVersions || message == null) return true;
+            return request != null ? code.readsRequest(codeActorType, message)
+                    : code.messageFor(codeActorType, message) != null;
         }
 
         /** The queued mail of generation N ran, and nothing of it is in flight. Guarded by lifecycleLock. */
@@ -15088,7 +15121,7 @@ public final class ActorRuntime implements AutoCloseable {
                     sourceSchedulerClosing = true;
                     try {
                         Runnable cleanup = () -> closeSourceSchedulerOutsideLock(scheduler);
-                        Thread.ofVirtual().name("ores-actor-" + ref.id() + "-scheduler-close")
+                        endingThread = Thread.ofVirtual().name("ores-actor-" + ref.id() + "-scheduler-close")
                                 .start(topologyReceipt == null ? cleanup : topologyReceipt.auxiliary("actor_scheduler_close_virtual", cleanup));
                     } catch (VirtualMachineError | ThreadDeath fatal) {
                         sourceSchedulerClosing = false;
@@ -15220,6 +15253,7 @@ public final class ActorRuntime implements AutoCloseable {
             synchronized (lifecycleLock) {
                 if (!finalizationReady || finalizationPublished) return;
                 finalizationPublished = true;
+                endingThread = Thread.currentThread();
                 state = retiringState;
                 retiringState = null;
                 leases = List.copyOf(shardLeases);
@@ -15522,6 +15556,42 @@ public final class ActorRuntime implements AutoCloseable {
             }
         }
 
+        /**
+         * Waits until this actor has ended, or something has held it for
+         * {@link #CLOSE_WAIT_NANOS}. Time in which it only needs a thread does not
+         * count, up to {@link #CARRIER_EXIT_WAIT_NANOS} in all.
+         */
+        private void awaitFinalizedUnlessHeld() throws InterruptedException {
+            long begun = System.nanoTime();
+            long free = begun;
+            while (true) {
+                awaitFinalized(TimeUnit.MILLISECONDS.toNanos(25));
+                long now = System.nanoTime();
+                if (retirementFinished() || now - begun >= CARRIER_EXIT_WAIT_NANOS) return;
+                if (needsOnlyAThreadToEnd()) free = now;
+                else if (now - free >= CLOSE_WAIT_NANOS) return;
+            }
+        }
+
+        /** No turn, callback, child, open resource or missing receipt keeps this stopped actor: its next step waits for a thread. */
+        private boolean needsOnlyAThreadToEnd() {
+            List<ActorCell<?>> waitsFor;
+            synchronized (lifecycleLock) {
+                if (finalizationPublished || sourceSchedulerClosing) {
+                    return switch (endingThread.getState()) {
+                        case BLOCKED, WAITING, TIMED_WAITING -> false; // such as a callback that waits
+                        case NEW, RUNNABLE, TERMINATED -> true;
+                    };
+                }
+                if (finalizationReady) return true;
+                if (activeTurns != 0) return false;
+                if (scheduled.get()) return true;
+                waitsFor = List.copyOf(children);
+            }
+            for (ActorCell<?> child : waitsFor) if (!child.needsOnlyAThreadToEnd()) return false;
+            return !waitsFor.isEmpty();
+        }
+
         private void cancelQueuedScheduleOnShutdown() {
             synchronized (lifecycleLock) {
                 if (scheduled.get() && !carrierActive) {
@@ -15718,6 +15788,10 @@ public final class ActorRuntime implements AutoCloseable {
             }
             try {
                 ExecutorService dispatcher = dispatcher();
+                // A full turn gate runs submit later, on whichever carrier gives
+                // up its permit. The home lane may then be busy with another
+                // actor's turn, so only this carrier may keep the turn there.
+                final Thread endingCarrier = endingTurn ? Thread.currentThread() : null;
                 Runnable dispatch = () -> runBatch(dispatchTicket);
                 java.util.function.Consumer<Runnable> submit = runnable -> {
                     if (dispatcher instanceof ActorAffinityDispatcher lanes) {
@@ -15740,7 +15814,7 @@ public final class ActorRuntime implements AutoCloseable {
                             // permit, cancellation and exactly-once claim.
                             runnable.run();
                         };
-                        if (endingTurn) lanes.continueOnLane(dispatchLane, entry);
+                        if (Thread.currentThread() == endingCarrier) lanes.continueOnLane(dispatchLane, entry);
                         else lanes.executeOnLane(dispatchLane, entry);
                     } else {
                         dispatcher.execute(runnable);
@@ -16478,6 +16552,18 @@ public final class ActorRuntime implements AutoCloseable {
                     ? (OresScheduler.CleanupAwareTask<T>) bound::resume : bound;
         }
 
+        /**
+         * An upgrade that ran out of time cancels the receives of generation N
+         * (spec ch. 27 rule 12). Such a receive has ended and did not fail: the
+         * actor goes on with generation N+1.
+         */
+        private boolean cancelledByUpgrade(Throwable failure) {
+            synchronized (lifecycleLock) {
+                return pendingUpgrade != null && pendingUpgrade.cancelIssued && !stopped.get()
+                        && OresFuture.unwrap(failure) instanceof java.util.concurrent.CancellationException;
+            }
+        }
+
         private void settleRetainedReceive(long sequence, Throwable failure) {
             RetainedReceive<M> retained;
             synchronized (lifecycleLock) {
@@ -16486,7 +16572,7 @@ public final class ActorRuntime implements AutoCloseable {
                     throw new IllegalStateException("source DATA completion missing retained receive");
                 }
             }
-            if (failure != null) {
+            if (failure != null && !cancelledByUpgrade(failure)) {
                 Throwable terminal = OresFuture.unwrap(failure);
                 if (terminal instanceof java.util.concurrent.CancellationException && endRequested) return;
                 if (terminal instanceof RuntimeException runtime) throw runtime;
@@ -16596,10 +16682,10 @@ public final class ActorRuntime implements AutoCloseable {
         private void settleUnstartedMail(List<MessageEnvelope> unstarted, int unanswered) {
             synchronized (lifecycleLock) {
                 if (instance != null) {
-                    // A restart runs the code that is installed now.
+                    // A restart runs the code that is installed now. Requests are not carried over.
                     ActorCodeExecutor installed = codeExecutor;
                     instance.detach(ref, unstarted, unanswered, mailInHand, instanceMayContinue,
-                            message -> reads(installed, message));
+                            message -> reads(installed, message, null));
                     return;
                 }
                 ref.abandonedMail.addAndGet(unstarted.size() + unanswered);
