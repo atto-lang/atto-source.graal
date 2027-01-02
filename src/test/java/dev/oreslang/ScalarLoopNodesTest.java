@@ -247,7 +247,7 @@ final class ScalarLoopNodesTest {
             for (int i = 0; i < 4; i++) body.append(statement(2, variables));
             int rounds = 1 + random.nextInt(400);
             return helper + "fnc run(): void { let int a = " + random.nextInt(9) + "; let int b = 7;\n try {\n"
-                    + "for (let int i = 0; i < " + rounds + "; i = i + 1) {\n" + body + "}\n"
+                    + "for (let int i = 0; i < " + rounds + "; set i <- i + 1) {\n" + body + "}\n"
                     + "} catch (e) { stdio.println(\"caught\"); }\n"
                     + "stdio.println(a); stdio.println(b); return; }\n"
                     + "pub fnc main(): void { run(); stdio.stdout.write(\"#\");"
@@ -256,8 +256,12 @@ final class ScalarLoopNodesTest {
 
         private String statement(int depth, List<String> variables) {
             return switch (random.nextInt(depth == 0 ? 3 : 6)) {
-                case 0 -> "a = " + call(variables) + ";\n";
-                case 1 -> "b = " + number(2, variables) + ";\n";
+                case 0 -> "set a <- " + call(variables) + ";\n";
+                case 1 -> {
+                    String value = number(2, variables);
+                    // A variable may not be set from itself.
+                    yield "set b <- " + (value.equals("b") ? "(b + 0)" : value) + ";\n";
+                }
                 case 2 -> {
                     String name = "v" + names++;
                     String text = "val int " + name + " = " + number(1, variables) + ";\n";

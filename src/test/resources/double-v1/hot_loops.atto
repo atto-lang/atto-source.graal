@@ -1,0 +1,56 @@
+// Loops that run often enough for the fast number nodes, which see an int next to a double.
+fnc half(int n): double { return n * 0.5; }
+
+fnc widen(int n): double { return n * 1.0; }
+
+fnc twice(double x): double { return x + x; }
+
+fnc mixed_sum(int count): double {
+  let double total = 0.0;
+  let int i = 0;
+  while i < count do
+    set total <- total + i;
+    set total <- total - i * 0.25;
+    set i <- i + 1;
+  done
+  return total;
+}
+
+fnc calls(int count): double {
+  let double total = 0.0;
+  let int i = 0;
+  while i < count do
+    set total <- total + half(i) + widen(i) + twice(i * 1.0);
+    set i <- i + 1;
+  done
+  return total;
+}
+
+fnc counted(int count, double limit): int {
+  let int found = 0;
+  let int i = 0;
+  while i < count do
+    if (limit >= i * 1.0) { set found <- found + 1; }
+    set i <- i + 1;
+  done
+  return found;
+}
+
+fnc assigned(int count): double {
+  let double last = 0.5;
+  let int i = 0;
+  while i < count do
+    set last <- i * 1.0;
+    set last <- last / 2;
+    set i <- i + 1;
+  done
+  return last;
+}
+
+pub fnc main(): int {
+  stdio.println(to_string(mixed_sum(20000)));
+  stdio.println(to_string(calls(20000)));
+  stdio.println(to_string(counted(20000, 1000.5)));
+  stdio.println(to_string(assigned(20001)));
+  return 0;
+}
