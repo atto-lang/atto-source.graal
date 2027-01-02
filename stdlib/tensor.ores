@@ -20,11 +20,11 @@ define module tensor as
       let mut int chunk = b;
       let mut int count = 1;
       while chunk <= rest - chunk do
-        set chunk <- chunk + chunk;
-        set count <- count + count;
+        chunk = chunk + chunk;
+        count = count + count;
       done
-      set rest <- rest - chunk;
-      set quotient <- quotient + count;
+      rest = rest - chunk;
+      quotient = quotient + count;
     done
     return quotient;
   }
