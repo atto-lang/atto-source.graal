@@ -313,6 +313,9 @@ public final class StaticNominalAotCompiler {
                         static <T, E> Outcome<T, E> ok(T value) {
                             return new Outcome<>(true, Objects.requireNonNull(value), null);
                         }
+                        static Outcome<Object, dev.oreslang.runtime.GuestErrorValue> settled(dev.oreslang.runtime.GuestErrorValue refused) {
+                            return refused == null ? ok(Boolean.TRUE) : err(refused);
+                        }
                         static <T, E> Outcome<T, E> err(E error) {
                             return new Outcome<>(false, null, Objects.requireNonNull(error));
                         }
@@ -839,7 +842,7 @@ public final class StaticNominalAotCompiler {
         };
     }
     private String boxedType(Type type) {
-        return type == INT ? "Long" : type == BOOL ? "Boolean" : javaType(type);
+        return type == INT ? "Long" : type == BOOL ? "Boolean" : type == VOID ? "Object" : javaType(type);
     }
 
     private Code lower(Callable callable) {
@@ -1023,6 +1026,8 @@ public final class StaticNominalAotCompiler {
     private Type parameterType(Module module, Ast.Param parameter) {
         Ast.TypeRef ref = parameter.type();
         Type type = type(module, ref.isBorrow() ? ref.borrowedTarget() : ref);
+        // Text is immutable, so a read-only loan of it is the text itself.
+        if (ref.isBorrow() && type == TEXT && !ref.mutableBorrow() && !parameter.consuming()) return type;
         if (ref.isBorrow() && ((!type.reference() && type.kind != Kind.SHARED) || parameter.consuming()
                 || type.kind == Kind.SHARED && ref.mutableBorrow()))
             throw unsupported("unsupported borrowed formal");
@@ -2327,7 +2332,23 @@ public final class StaticNominalAotCompiler {
                         List<Value> args = exactArguments(call, depth, TEXT, INT, INT, INT, INT);
                         return new Value(SERVER, "host.listen(" + join(args) + ")", ValueMode.OWNER);
                     }
+                    if (member.member().equals("listen_proxy")) {
+                        List<Value> args = exactArguments(call, depth, TEXT, INT, INT, INT, INT);
+                        return new Value(SERVER, "host.listenProxy(" + join(args) + ")", ValueMode.OWNER);
+                    }
                     throw unsupported("unsupported hosted HTTP builtin " + member.member());
+                }
+                if (actorDemand != null && name.name().equals(dev.oreslang.parser.Parser.ORIGIN_CLIENT)) {
+                    if (!member.member().equals("configure_pool") || callable.function != rootEntry)
+                        throw unsupported("the root configures origin pools only");
+                    return copy(StaticNominalAotCompiler.result(VOID, ERROR), "Outcome.settled(host.configurePool("
+                            + join(exactArguments(call, depth, TEXT, INT, INT, INT, INT, INT)) + "))");
+                }
+                if (actorDemand != null && name.name().equals("stdio") && member.member().equals("log")
+                        && call.arguments().size() == 1) {
+                    Value value = expression(call.arguments().getFirst(), false, depth + 1);
+                    if (!scalar(value.type)) throw unsupported("root log requires scalar");
+                    return copy(VOID, "CompiledHttpGuest.log(String.valueOf(" + value.code + "))");
                 }
                 if (actorDemand != null && name.name().equals("stdio") && member.member().equals("println")
                         && callable.function == rootEntry && call.arguments().size() == 1) {
