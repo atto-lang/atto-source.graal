@@ -147,7 +147,7 @@ public final class StaticNominalAotCompiler {
     }
     enum Kind { TEXT, INT, BOOL, VOID, NOMINAL, ARRAY, OPTION, RESULT, SHARED, SERVER, HANDLER, EXCHANGE, FUTURE, ERROR, INTERFACE,
         /** An ActorRef, the mail of a receive, and {@code self} in an actor's own methods. */
-        ACTOR, MAIL, ACTOR_SELF,
+        ACTOR, MAIL, ACTOR_SELF, OUTPUT_STREAM, OUTPUT_STEP, OUTPUT,
         /** A fresh child returned to an immediately awaiting caller. */
         TASK }
     record Type(Kind kind, ClassId nominal, Type element, Type error, InterfaceId contract) {
@@ -348,7 +348,8 @@ public final class StaticNominalAotCompiler {
         /** Compiles the function and gives the Java call of it, or a frame if it can wait. */
         String call(Ast.FunctionDecl function) {
             Callable callable = new Callable(module, null, function, null, null);
-            if (function.suspends()) return compiler.frameCode(compiler.lowerWaiting(callable), "");
+            if (function.suspends() || function.async())
+                return compiler.frameCode(compiler.lowerWaiting(callable, function.async()), "");
             return compiler.callCode(compiler.lower(callable), true, "");
         }
 
@@ -361,7 +362,14 @@ public final class StaticNominalAotCompiler {
             return compiler.callCode(compiler.lower(callable), true, all.toString());
         }
 
-        String members() { return VALUE_SUPPORT + compiler.renderLayouts() + compiler.methods; }
+        String members() {
+            return VALUE_SUPPORT + """
+                    private static Maybe<ActorRuntime.ActorOutput<Object>> outputValue(
+                            GeneratorRuntime.Step<ActorRuntime.ActorOutput<Object>> step) {
+                        return step.done() ? Maybe.none() : Maybe.some(step.value());
+                    }
+                    """ + compiler.renderLayouts() + compiler.methods;
+        }
     }
 
     /** What compiled code reaches its program through, or null if it has no need to. */
@@ -782,6 +790,9 @@ public final class StaticNominalAotCompiler {
             case INTERFACE -> interfaceLayout(type.contract).name;
             case ACTOR -> "ActorRuntime.ActorRef<Object>";
             case MAIL -> "ActorRuntime.ActorInboxMail<Object>";
+            case OUTPUT_STREAM -> "ActorRuntime.ActorOutputStream<Object>";
+            case OUTPUT_STEP -> "GeneratorRuntime.Step<ActorRuntime.ActorOutput<Object>>";
+            case OUTPUT -> "ActorRuntime.ActorOutput<Object>";
             case ACTOR_SELF -> "State";
         };
     }
@@ -883,7 +894,10 @@ public final class StaticNominalAotCompiler {
     }
 
     /** A function that can wait. It becomes a class, and its code a switch over the places where it goes on. */
-    private Code lowerWaiting(Callable callable) {
+    private Code lowerWaiting(Callable callable) { return lowerWaiting(callable, false); }
+
+    /** An async main is the root scheduler task. Other async calls need their own task semantics. */
+    private Code lowerWaiting(Callable callable, boolean asyncMain) {
         Code prior = callables.get(callable);
         if (prior != null) return prior;
         if (spawns == null) throw unsupported("unsupported synchronous function " + callable.name());
@@ -891,8 +905,9 @@ public final class StaticNominalAotCompiler {
         demandModule(callable.module);
         if (callable.function != null) {
             var f = callable.function;
-            if (f.async() || f.generator() || f.structural() || f.nonLexical() || f.trapped() || f.namedLifetimes() != null
-                    || f.actorKind() != Ast.ActorKind.NONE || !f.genericParameters().isEmpty() || f.kind() != Ast.CallableKind.FNC
+            if (f.async() != asyncMain || f.generator() || f.structural() || f.nonLexical() || f.trapped() || f.namedLifetimes() != null
+                    || f.actorKind() != Ast.ActorKind.NONE || !f.genericParameters().isEmpty()
+                    || f.kind() != (asyncMain ? Ast.CallableKind.ROUTINE : Ast.CallableKind.FNC)
                     || !f.annotations().isEmpty() || !f.effects().equals(Ast.EffectSpec.none()))
                 throw unsupported("unsupported function " + f.name());
         } else {
@@ -2107,9 +2122,17 @@ public final class StaticNominalAotCompiler {
                     return new Value(field.type, "(" + receiver.code + ")." + field.name,
                             field.type.reference() ? ValueMode.BORROW : ValueMode.COPY);
                 }
-                if (receiver.type.kind == Kind.MAIL && member.member().equals("value"))
+                if (receiver.type.kind == Kind.ACTOR && member.member().equals("outputs"))
+                    return copy(new Type(Kind.OUTPUT_STREAM, null, receiver.type.element), receiver.code + ".outputs()");
+                if (receiver.type.kind == Kind.OUTPUT_STEP) {
+                    if (member.member().equals("done")) return copy(BOOL, receiver.code + ".done()");
+                    if (member.member().equals("value"))
+                        return copy(option(new Type(Kind.OUTPUT, null, receiver.type.element)), "outputValue(" + receiver.code + ")");
+                }
+                boolean envelope = receiver.type.kind == Kind.MAIL || receiver.type.kind == Kind.OUTPUT;
+                if (envelope && member.member().equals("value"))
                     return copy(receiver.type.element, "((" + boxedType(receiver.type.element) + ") " + receiver.code + ".value())");
-                if (receiver.type.kind == Kind.MAIL && member.member().equals("sequence"))
+                if (envelope && member.member().equals("sequence"))
                     return copy(INT, receiver.code + ".sequence()");
                 if (receiver.type.kind == Kind.ERROR && member.member().equals("message"))
                     return copy(TEXT, "(" + receiver.code + ").message()");
@@ -2278,6 +2301,13 @@ public final class StaticNominalAotCompiler {
                 if (klass != null) return invoke(method(klass, member.member(), call.arguments().size(), true), null, call.arguments(), tail, depth);
             }
             if (receiver instanceof Ast.MemberExpr qualified && qualified.receiver() instanceof Ast.NameExpr alias && !locals.containsKey(alias.name())) {
+                if (spawns != null && alias.name().equals("stdio") && !declares("stdio")
+                        && qualified.member().equals("stdout") && member.member().equals("write")
+                        && call.arguments().size() == 1) {
+                    Value argument = expression(call.arguments().getFirst(), false, depth + 1);
+                    if (!scalar(argument.type)) throw unsupported("stdout requires a scalar");
+                    return copy(VOID, "host.write(String.valueOf(" + argument.code + "))");
+                }
                 Module imported = importedModule(callable.module, alias.name());
                 if (imported != null) {
                     ClassId klass = classByName(imported, qualified.member(), true);
@@ -2289,8 +2319,27 @@ public final class StaticNominalAotCompiler {
             if (actorDemand != null && (value.type == SERVER || value.type == HANDLER || value.type == EXCHANGE))
                 return httpMethod(receiver, value, member.member(), call, depth);
             if (value.type.kind == Kind.ACTOR) return actorCall(value, member.member(), call, depth);
-            if (value.type.kind == Kind.ACTOR_SELF)
+            if (value.type.kind == Kind.OUTPUT_STREAM && member.member().equals("next")) {
+                exactArguments(call, depth);
+                return new Value(future(new Type(Kind.OUTPUT_STEP, null, value.type.element)),
+                        "await(" + value.code + ".next())", ValueMode.OWNER);
+            }
+            if (value.type.kind == Kind.ACTOR_SELF) {
+                if (spawns != null && member.member().equals("end")) {
+                    exactArguments(call, depth);
+                    return copy(VOID, "host.end()");
+                }
+                if (spawns != null && member.member().equals("send")) {
+                    // The compiled ActorRef ABI has one scalar type. Reject a different
+                    // output type at the producer, including in replacement code.
+                    var receive = value.type.nominal.ast.methods().stream()
+                            .filter(m -> m.name().equals("receive")).findFirst().orElseThrow();
+                    Type mail = type(value.type.nominal.module, receive.parameters().getFirst().type());
+                    Value output = exactArguments(call, depth, mail.element).getFirst();
+                    return copy(VOID, "host.emit(" + output.code + ")");
+                }
                 return invoke(method(value.type.nominal, member.member(), call.arguments().size(), false), value, call.arguments(), tail, depth);
+            }
             if (value.type.kind == Kind.INTERFACE) {
                 InterfaceSlot slot = interfaceLayout(value.type.contract).methods.get(member.member() + "/" + call.arguments().size());
                 if (slot == null) throw unsupported("unknown checked interface method");
@@ -2392,7 +2441,7 @@ public final class StaticNominalAotCompiler {
         private Value actorOperation(Ast.RuntimeCallExpr op, int depth) {
             if (op.operation().equals("spawn")) {
                 var selection = dev.oreslang.runtime.ActorStartupProfile.selection(op);
-                if (selection.workers() || selection.init() != null) throw unsupported("spawn options");
+                if (selection.init() != null) throw unsupported("named startup fields");
                 Spawned actor = spawns.register(callable.module, selection.target().type().name());
                 List<Ast.Expr> given = selection.target().arguments();
                 if (given.size() != actor.arguments.size()) throw unsupported("spawn arity mismatch");
@@ -2402,8 +2451,10 @@ public final class StaticNominalAotCompiler {
                     require(actor.arguments.get(index), value.type);
                     values.add(value);
                 }
-                return copy(actor(actor.message), "host.spawn(" + StaticJavaAotSupport.quote(actor.key)
-                        + (values.isEmpty() ? "" : ", " + join(values)) + ")");
+                String name = StaticJavaAotSupport.quote(actor.key);
+                String start = selection.workers() ? "host.spawnWorker(" + name + ", " + selection.mailboxCapacity()
+                        : "host.spawn(" + name;
+                return copy(actor(actor.message), start + (values.isEmpty() ? "" : ", " + join(values)) + ")");
             }
             if (op.operation().equals("$actor_graceful_stop") && op.arguments().size() == 1) {
                 Value target = expression(op.arguments().getFirst(), false, depth + 1);
