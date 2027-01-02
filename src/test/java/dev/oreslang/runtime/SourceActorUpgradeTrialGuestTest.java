@@ -269,7 +269,9 @@ final class SourceActorUpgradeTrialGuestTest {
         toV2();
         var sent = new java.util.concurrent.CountDownLatch(1);
         var commit = new java.util.concurrent.CountDownLatch(1);
-        var sender = actors.spawnProgramActor(ActorRuntime.ActorKind.SHARED, new Code("sender", v1) {
+        // This host-controlled sender deliberately blocks before committing. Give it a
+        // separate dispatcher so the upgrading actor can process failures even on one shared lane.
+        var sender = actors.spawnProgramActor(ActorRuntime.ActorKind.PRIVATE, new Code("sender", v1) {
             @Override public void receiveActor(String type, ActorRuntime.ActorOwnedGuestState state,
                     ActorRuntime.ActorInboxMail<Object> mail, ActorRuntime.ActorContext<Object> on) throws Exception {
                 ref.send("late");
@@ -328,11 +330,13 @@ final class SourceActorUpgradeTrialGuestTest {
                 V2.replace("let int count: 0", field).replace(adds, adds + " s.text = \"" + "y".repeat(5_000) + "\";"));
         assertEquals(5, answer(5L));
         toV2();
-        // Another actor takes all memory but a little.
+        // Leave enough room to admit the scalar request, but too little to allocate
+        // the new 5,000-character field. The pressure must reach the actor heap.
+        final int mailboxRoom = 1024;
         OresFuture<Integer> taken = new OresFuture<>();
         IsolatePolicy policy = new IsolatePolicy(java.util.Set.of(IsolatePolicy.Capability.SHARED_MEMORY), limit, 16, Duration.ofSeconds(20), false);
         var other = actors.<String>spawnSharedTrusted(policy, factory -> (mail, on) -> {
-            int bytes = (int) (limit - actors.actorMemoryBytes());
+            int bytes = Math.toIntExact(limit - actors.actorMemoryBytes() - mailboxRoom);
             while (true) {
                 try { on.heap().region(bytes); break; }
                 catch (IllegalStateException full) { bytes -= 512; }
@@ -341,6 +345,8 @@ final class SourceActorUpgradeTrialGuestTest {
         });
         other.send("take");
         taken.get(10, TimeUnit.SECONDS);
+        long free = limit - actors.actorMemoryBytes();
+        assertTrue(free >= mailboxRoom && free < 5_000, "remaining bytes before send: " + free);
         assertEquals(1006, answer(1L));
         assertEquals(List.of("v2 keeps v1", "v2 keeps nothing", "v2 has no memory for it"), told);
         assertFalse(failed, "no message has failed for it");
