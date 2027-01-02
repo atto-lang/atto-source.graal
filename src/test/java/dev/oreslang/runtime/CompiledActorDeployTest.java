@@ -199,8 +199,9 @@ final class CompiledActorDeployTest {
     @Test void aVersionThatFailsIsTakenBack() throws Exception {
         Running running = start(PROGRAM.replace("ROUNDS", "20000"));
         var operator = running.operator("Cart");
-        // It waits first, so its message fails in a later step of the receive.
-        Image broken = image(PROGRAM.replace("return;\n  }", "if total > 3 do throw! new Error(\"too many\"); fi\n    return;\n  }")
+        // It waits first, so its message fails in a later step of the receive. Each 64th does:
+        // an actor that fails four times before the canary notices would end.
+        Image broken = image(PROGRAM.replace("return;\n  }", "let int k = mail.value; while k > 63 do set k <- k - 64; done if k eq 0 do throw! new Error(\"too many\"); fi\n    return;\n  }")
                 .replace(" v1 ", " v2 "), "Cart");
         operator.operate(0, "stage", stage(broken));
         operator.operate(1, "canary", "--steps", "50,100", "--samples", "1000000", "--step-timeout", "30");
