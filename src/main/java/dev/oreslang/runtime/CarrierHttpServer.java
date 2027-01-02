@@ -113,14 +113,14 @@ final class CarrierHttpServer {
             if (!retired) keepTransport();
         }
         if (retired) { denied.run(); return; }
-        var turn = new LocalityCarrierPool.DiscardableTurn() {
+        var turn = new LocalityCarrierPool.TransportTurn() {
             @Override public void run() {
                 CarrierHttpServer previous = CURRENT_TRANSPORT.get();
                 CURRENT_TRANSPORT.set(CarrierHttpServer.this);
                 try { work.run(); }
                 finally {
-                    if (previous == null) CURRENT_TRANSPORT.remove();
-                    else CURRENT_TRANSPORT.set(previous);
+                    // Keep the slot: removing it makes every later turn create it again.
+                    CURRENT_TRANSPORT.set(previous);
                     retireTransport();
                 }
             }
@@ -299,8 +299,9 @@ final class CarrierHttpServer {
                 closeHook = null;
                 closed = true;
                 closeRequested = true;
-                if (watch != null) watch.cancel(false);
+                if (watch != null) watch.cancelFromRuntime();
                 try { channel.close(); } catch (IOException ignored) { }
+                ready.closed(channel);
                 fail = pending;
                 pending = null;
                 output = null;
@@ -323,7 +324,7 @@ final class CarrierHttpServer {
             synchronized (this) {
                 if (closed || closeRequested) return;
                 keepTransport();
-                interest = ready.watchDirection(channel, op, expires);
+                interest = ready.watchKept(channel, op, expires);
                 watch = interest;
             }
             interest.whenCompleteRuntime((mask, failure) -> {
