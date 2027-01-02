@@ -13919,6 +13919,8 @@ public final class ActorRuntime implements AutoCloseable {
         private boolean finalized;
         private boolean finalizationReady;
         private boolean finalizationPublished;
+        /** Runs the step that sourceSchedulerClosing or finalizationPublished stands for. Guarded by lifecycleLock. */
+        private Thread endingThread;
         private boolean finalizationDeferred;
         private ActorOwnedGuestState retiringState;
         // Guarded by lifecycleLock. Even rolled-back admission excludes leaf proof.
@@ -15100,7 +15102,7 @@ public final class ActorRuntime implements AutoCloseable {
                     sourceSchedulerClosing = true;
                     try {
                         Runnable cleanup = () -> closeSourceSchedulerOutsideLock(scheduler);
-                        Thread.ofVirtual().name("ores-actor-" + ref.id() + "-scheduler-close")
+                        endingThread = Thread.ofVirtual().name("ores-actor-" + ref.id() + "-scheduler-close")
                                 .start(topologyReceipt == null ? cleanup : topologyReceipt.auxiliary("actor_scheduler_close_virtual", cleanup));
                     } catch (VirtualMachineError | ThreadDeath fatal) {
                         sourceSchedulerClosing = false;
@@ -15232,6 +15234,7 @@ public final class ActorRuntime implements AutoCloseable {
             synchronized (lifecycleLock) {
                 if (!finalizationReady || finalizationPublished) return;
                 finalizationPublished = true;
+                endingThread = Thread.currentThread();
                 state = retiringState;
                 retiringState = null;
                 leases = List.copyOf(shardLeases);
@@ -15551,11 +15554,17 @@ public final class ActorRuntime implements AutoCloseable {
             }
         }
 
-        /** No turn, child, open resource or missing receipt keeps this stopped actor: its next step waits for a thread. */
+        /** No turn, callback, child, open resource or missing receipt keeps this stopped actor: its next step waits for a thread. */
         private boolean needsOnlyAThreadToEnd() {
             List<ActorCell<?>> waitsFor;
             synchronized (lifecycleLock) {
-                if (finalizationReady || sourceSchedulerClosing) return true;
+                if (finalizationPublished || sourceSchedulerClosing) {
+                    return switch (endingThread.getState()) {
+                        case BLOCKED, WAITING, TIMED_WAITING -> false; // such as a callback that waits
+                        case NEW, RUNNABLE, TERMINATED -> true;
+                    };
+                }
+                if (finalizationReady) return true;
                 if (activeTurns != 0) return false;
                 if (scheduled.get()) return true;
                 waitsFor = List.copyOf(children);
