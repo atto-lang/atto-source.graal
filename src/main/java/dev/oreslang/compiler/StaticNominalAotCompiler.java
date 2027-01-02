@@ -144,13 +144,15 @@ public final class StaticNominalAotCompiler {
     }
     enum Kind { TEXT, INT, BOOL, VOID, NOMINAL, ARRAY, OPTION, RESULT, SHARED, SERVER, HANDLER, EXCHANGE, FUTURE, ERROR, INTERFACE,
         /** An ActorRef, the mail of a receive, and {@code self} in an actor's own methods. */
-        ACTOR, MAIL, ACTOR_SELF }
+        ACTOR, MAIL, ACTOR_SELF,
+        /** A fresh child returned to an immediately awaiting caller. */
+        TASK }
     record Type(Kind kind, ClassId nominal, Type element, Type error, InterfaceId contract) {
         Type(Kind kind, ClassId nominal, Type element) { this(kind, nominal, element, null, null); }
         Type(Kind kind, ClassId nominal, Type element, Type error) { this(kind, nominal, element, error, null); }
         boolean reference() {
             return kind == Kind.NOMINAL || kind == Kind.ARRAY || kind == Kind.INTERFACE
-                    || kind == Kind.SERVER || kind == Kind.HANDLER || kind == Kind.EXCHANGE || kind == Kind.FUTURE
+                    || kind == Kind.SERVER || kind == Kind.HANDLER || kind == Kind.EXCHANGE || kind == Kind.FUTURE || kind == Kind.TASK
                     || kind == Kind.OPTION && element.reference()
                     || kind == Kind.RESULT && (element.reference() || error.reference());
         }
@@ -757,6 +759,7 @@ public final class StaticNominalAotCompiler {
             case HANDLER -> "NativeHttp.Handler";
             case EXCHANGE -> "NativeHttp.Exchange";
             case FUTURE -> "OresFuture<Object>";
+            case TASK -> "TaskHandle<Object>";
             case ERROR -> "dev.oreslang.runtime.GuestErrorValue";
             case INTERFACE -> interfaceLayout(type.contract).name;
             case ACTOR -> "ActorRuntime.ActorRef<Object>";
@@ -798,7 +801,14 @@ public final class StaticNominalAotCompiler {
         if (borrowedResult && !(namedSelector ? checkedNamedSelector(callable) : checkedFieldProjection(callable)))
             throw unsupported("borrowed result requires a checked returning loan contract");
         if (namedSelector && !borrowedResult) throw unsupported("named lifetime selector must return a loan");
-        Type result = callable.constructor != null ? nominal(callable.owner)
+        Type result;
+        if (spawns != null && callable.function != null && resultRef != null
+                && resultRef.name().equals("Future") && resultRef.arguments().size() == 1
+                && namedType(callable.module, "Future") == null) {
+            Type payload = type(callable.module, resultRef.arguments().getFirst());
+            if (!scalar(payload)) throw unsupported("returned task needs a scalar payload");
+            result = new Type(Kind.TASK, null, payload);
+        } else result = callable.constructor != null ? nominal(callable.owner)
                 : type(callable.module, borrowedResult ? resultRef.borrowedTarget() : resultRef);
         if (callable.owner != null && !ownsState(callable.owner)) layout(callable.owner);
         Code code = new Code("call" + callables.size(), result, params,
@@ -1585,7 +1595,7 @@ public final class StaticNominalAotCompiler {
         /** Waits for the operand, which then is in {@code in}. */
         private Type await(Ast.AwaitExpr await, int depth) {
             if (await.coreAdapter()) throw unsupported("unsupported core await adapter");
-            Value value = expression(settled(await.expression(), depth), false, depth);
+            Value value = expression(settled(await.expression(), depth), false, depth, null, true);
             // `await spawn A()` goes on once the actor has started.
             if (value.type.kind == Kind.ACTOR) value = new Value(future(value.type), "await(" + value.code + ".readyRef())", ValueMode.OWNER);
             if (value.type.kind != Kind.FUTURE) throw unsupported("await of a value");
@@ -1599,6 +1609,12 @@ public final class StaticNominalAotCompiler {
             return value instanceof Ast.RuntimeCallExpr op && op.operation().equals("$binding_transfer") ? op.arguments().getFirst() : value;
         }
         private void returned(Ast.Expr result, int depth) {
+            if (function.result.kind == Kind.TASK) {
+                if (guarded != 0 || !(result instanceof Ast.TaskExpr task))
+                    throw unsupported("expected a directly returned task outside cleanup");
+                line("return " + returnedTask(task, depth) + ";");
+                return;
+            }
             if (result instanceof Ast.MatchExpr choice) {
                 // Each arm returns, so a call in an arm is a tail call like any other.
                 match(choice.subject(), valueArms(choice), depth, arm -> {
@@ -1612,6 +1628,41 @@ public final class StaticNominalAotCompiler {
             if (fields == null && emitSelfTail(result, depth)) return;
             line("return " + result(result, depth).code + ";");
         }
+        /** Only capture plain values or an explicit transfer. A call, field
+         * access or other computation belongs to the child, so evaluating
+         * such an expression while building its frame would change timing. */
+        private String returnedTask(Ast.TaskExpr task, int depth) {
+            if (task.domain() != Ast.ExecutionDomain.CPU || task.legacyNb()
+                    || task.typedDefaultSelectI64() || task.typedCountedSelectI64()
+                    || task.body().size() != 1 || !(task.body().getFirst() instanceof Ast.ReturnStmt ret)
+                    || !(ret.value() instanceof Ast.CallExpr call) || call.origin() != Ast.CallOrigin.DIRECT
+                    || call.typeArgumentsPresent() || !(call.callee() instanceof Ast.NameExpr name)
+                    || locals.containsKey(name.name())) throw unsupported("task needs one direct call");
+            Callable target = function(callable.module, name.name(), call.arguments().size(), false);
+            if (!target.function.suspends()) throw unsupported("task requires a suspending child");
+            Code code = lowerWaiting(target);
+            require(function.result.element, code.result);
+            if (task.payloadType() != null) require(code.result, type(callable.module, task.payloadType()));
+            List<Value> captures = new ArrayList<>();
+            for (int i = 0; i < code.params.size(); i++) {
+                Ast.Expr capture = call.arguments().get(i);
+                boolean transfer = capture instanceof Ast.RuntimeCallExpr op && op.operation().equals("take")
+                        && op.arguments().size() == 1 && op.arguments().getFirst() instanceof Ast.NameExpr;
+                if (!transfer && !(capture instanceof Ast.NameExpr || capture instanceof Ast.LiteralExpr))
+                    throw unsupported("task needs a simple capture");
+                Type expected = code.params.get(i);
+                Value value = expression(capture, false, depth + 1, expected);
+                require(expected, value.type);
+                if (target.parameters().get(i).type().isBorrow()
+                        || !scalar(expected) && !(transfer && value.mode == ValueMode.OWNER && expected.kind == Kind.NOMINAL))
+                    throw unsupported("task capture requires a scalar or a transferred owner");
+                captures.add(value);
+            }
+            // Java evaluates every constructor argument (including Slot.take)
+            // before startTask can publish the frame to another carrier.
+            return "host.startTask(" + frameCode(code, join(captures)) + ")";
+        }
+
         private Value result(Ast.Expr result, int depth) {
             // `return x` hands an owned x over, like `return take! x`.
             Value value = function.resultMode == ValueMode.OWNER && ownedName(result)
@@ -1935,6 +1986,10 @@ public final class StaticNominalAotCompiler {
         }
 
         private Value expression(Ast.Expr expr, boolean tail, int depth, Type expected) {
+            return expression(expr, tail, depth, expected, false);
+        }
+
+        private Value expression(Ast.Expr expr, boolean tail, int depth, Type expected, boolean directlyAwaited) {
             if (depth > MAX_DEPTH) throw unsupported("expression nesting budget");
             if (expr instanceof Ast.NameExpr n) {
                 if (n.name().equals("None") && !locals.containsKey("None") && expected != null
@@ -2086,7 +2141,7 @@ public final class StaticNominalAotCompiler {
                                 + (success ? "ok" : "err");
                     return new Value(expected, constructor + "(" + value.code + ")", mode(expected));
                 }
-                return call(call, tail, depth);
+                return call(call, tail, depth, directlyAwaited);
             }
             throw unsupported("unsupported expression " + expr.getClass().getSimpleName());
         }
@@ -2129,7 +2184,7 @@ public final class StaticNominalAotCompiler {
                 default -> throw unsupported("unsupported binary operator " + b.operator());
             };
         }
-        private Value call(Ast.CallExpr call, boolean tail, int depth) {
+        private Value call(Ast.CallExpr call, boolean tail, int depth, boolean directlyAwaited) {
             if (call.callee() instanceof Ast.NameExpr name) {
                 if (locals.containsKey(name.name())) throw unsupported("dynamic callable");
                 if (spawns != null && name.name().equals("sleep") && call.arguments().size() == 1 && !declares("sleep")) return sleep(call, depth);
@@ -2138,13 +2193,15 @@ public final class StaticNominalAotCompiler {
                     if (!scalar(value.type)) throw unsupported("to_string of an object");
                     return copy(TEXT, "String.valueOf(" + value.code + ")");
                 }
-                return invoke(function(callable.module, name.name(), call.arguments().size(), false), null, call.arguments(), tail, depth);
+                return invoke(function(callable.module, name.name(), call.arguments().size(), false),
+                        null, call.arguments(), tail, depth, directlyAwaited);
             }
             if (!(call.callee() instanceof Ast.MemberExpr member)) throw unsupported("dynamic call target");
             Ast.Expr receiver = member.receiver();
             if (receiver instanceof Ast.NameExpr name && !locals.containsKey(name.name())) {
                 Module imported = importedModule(callable.module, name.name());
-                if (imported != null) return invoke(function(imported, member.member(), call.arguments().size(), true), null, call.arguments(), tail, depth);
+                if (imported != null) return invoke(function(imported, member.member(), call.arguments().size(), true),
+                        null, call.arguments(), tail, depth, directlyAwaited);
                 if (actorDemand != null && name.name().equals("http")) {
                     if (member.member().equals("handler") && call.arguments().size() == 1
                             && call.arguments().getFirst() instanceof Ast.LiteralExpr literal
@@ -2470,6 +2527,10 @@ public final class StaticNominalAotCompiler {
             return found.getFirst();
         }
         private Value invoke(Callable target, Value receiver, List<Ast.Expr> args, boolean tail, int depth) {
+            return invoke(target, receiver, args, tail, depth, false);
+        }
+        private Value invoke(Callable target, Value receiver, List<Ast.Expr> args, boolean tail, int depth,
+                             boolean directlyAwaited) {
             boolean recursiveEdge = active.contains(target); // never for a function that can wait: its calls are on the heap
             if (recursiveEdge && !target.equals(callable))
                 throw unsupported("mutually recursive callable requires a trampoline");
@@ -2498,6 +2559,11 @@ public final class StaticNominalAotCompiler {
                 arguments.add(value);
             }
             if (waits) return new Value(future(code.result), "call(" + frameCode(code, join(arguments)) + ")", ValueMode.OWNER);
+            if (code.result.kind == Kind.TASK) {
+                if (!directlyAwaited) throw unsupported("returned task needs an immediate await");
+                return new Value(future(code.result.element),
+                        "awaitTask(" + callCode(code, true, join(arguments)) + ")", ValueMode.OWNER);
+            }
             return new Value(code.result, callCode(code, !tail, join(arguments)), code.resultMode);
         }
     }
