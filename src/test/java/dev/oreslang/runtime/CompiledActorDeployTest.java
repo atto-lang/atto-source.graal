@@ -355,6 +355,39 @@ final class CompiledActorDeployTest {
         assertEquals(3000, running.lines().stream().map(line -> line.replaceAll(" v[12] ", " ")).distinct().count());
     }
 
+    /** One is nearly always being started, so each command meets one. */
+    @Test void actorsThatAreJustStartingHoldNothingUp() throws Exception {
+        String program = """
+                define actor Heavy as
+                  state { let int seen = 0; }
+                  init(int first): void using state.write {
+                    let int n = 0;
+                    for (let int i = 0; i < 3000000; set i <- i + 1) { set n <- i - n; }
+                    val int all = n + first;
+                    self.handle_state(critical-write |s| -> { set s.seen <- all; });
+                  }
+                  receive(ActorMail<int> mail): void { stdio.println("v1 " + to_string(mail.value)); return; }
+                end
+                pub susp fnc main(): int {
+                  for (let int i = 0; i < 20000; set i <- i + 1) {
+                    val heavy = spawn Heavy(i);
+                    heavy.send(i);
+                    stop! heavy;
+                    await sleep(1ms);
+                  }
+                  return 0;
+                }
+                """;
+        Running running = start(program);
+        var operator = running.operator("Heavy");
+        await(() -> running.lines().size() > 3);
+        for (int round = 0; round < 5; round++) {
+            operator.operate(0, "stage", stage(image(program.replace("v1 ", "v" + (round + 2) + " "), "Heavy")));
+            operator.operate(0, "canary", "--steps", "100", "--samples", "1", "--step-timeout", "20");
+        }
+        await(() -> running.lines().getLast().startsWith("v6 "));
+    }
+
     @Test void aRestartedProgramRunsWhatWasPromoted() throws Exception {
         Path store = Files.createDirectory(root.resolve("store"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
         Image next = image(PROGRAM.replace(" v1 ", " v2 "), "Cart");

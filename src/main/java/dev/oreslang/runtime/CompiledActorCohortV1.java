@@ -209,10 +209,10 @@ final class CompiledActorCohortV1 implements AttoRestartDeployTargetV1 {
         member.retryAt = now() + RETRY_MILLISECONDS;
     }
 
-    /** No actor is on its way, or has work of the old version that it will finish. */
+    /** No actor is on its way, or has work of the old version that it will finish. One that is being started may have the right version already. */
     private synchronized boolean settled() {
         for (Member member : members) {
-            if (member.ref == null || member.next != null) return false;
+            if (member.next != null) return false;
             Version to = chosen(member);
             if (member.installed.version != to && (member.refused != to || member.busy)) return false;
         }
