@@ -2642,11 +2642,17 @@ public final class OresEvalRootNode extends RootNode {
                 case SHARED -> ActorRuntime.ActorKind.SHARED;
                 case UNTRUSTED -> ActorRuntime.ActorKind.UNTRUSTED;
             };
+            Integer capacity = target.actor().actorConcurrency().mailboxCapacity();
+            if (selection.mailboxCapacity() != null) {
+                if (capacity != null && selection.mailboxCapacity() > capacity)
+                    throw new IllegalArgumentException("E_MAILBOX: spawn cannot widen declared mailbox capacity");
+                capacity = selection.mailboxCapacity();
+            }
             if (selection.workers()) {
                 return context.actors().spawnWorkersCodeActor(kind, target.owner(), target.runtimeName(),
-                        arguments, inputs, selection.mailboxCapacity());
+                        arguments, inputs, capacity);
             }
-            return context.actors().spawnProgramActor(kind, target.owner(), target.runtimeName(), arguments, inputs);
+            return context.actors().spawnProgramActor(kind, target.owner(), target.runtimeName(), arguments, inputs, capacity);
         }
 
         private static Map<String, Long> namedStartup(dev.oreslang.runtime.ActorStartupProfile.Selection selection,
@@ -10455,7 +10461,7 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private static boolean sourceRequestCall(Ast.CallExpr call) {
-            return call.callee() instanceof Ast.MemberExpr member && member.member().equals("request")
+            return call.callee() instanceof Ast.MemberExpr member && (member.member().equals("request") || member.member().equals("ask"))
                     && member.receiver() instanceof Ast.NameExpr;
         }
 
@@ -10470,13 +10476,13 @@ public final class OresEvalRootNode extends RootNode {
             private final SourceCleanupFrame cleanup;
             private boolean retired;
 
-            PendingSourceRequest(SourceTask task, Env scope, ActorRuntime.ActorRef<Object> actor, OresObject request) {
+            PendingSourceRequest(SourceTask task, Env scope, ActorRuntime.ActorRef<Object> actor, OresObject request, Long timeoutMs) {
                 this.task = task;
                 this.scope = scope;
                 domain = Objects.requireNonNull(OresScheduler.currentTaskDomain(), "request requires source task domain");
                 resultLayout = request.owner.requestLayout(sourceRequestReplyType(request.klass), new LinkedHashSet<>());
                 OresFuture<ActorRuntime.SourceRequestOutcome> admitted;
-                try { admitted = context.actors().sourceRequest(actor, packSourceRequest(request)); }
+                try { admitted = context.actors().sourceRequest(actor, packSourceRequest(request), timeoutMs); }
                 catch (RequestWireQuotaException quota) {
                     admitted = OresFuture.completed(new ActorRuntime.SourceRequestOutcome(false, null,
                             new ActorRuntime.SourceRequestError(true, quota.getMessage())));
@@ -10595,10 +10601,10 @@ public final class OresEvalRootNode extends RootNode {
                         if (failure != null) { continuation.accept(owner, null, failure); return; }
                         OresFuture<?> pending;
                         try {
-                            requireOne(args, "ActorRef.request");
+                            Long timeoutMs = args.size() == 2 ? ((Number) args.getLast()).longValue() : null;
                             if (!(args.getFirst() instanceof OresObject request))
                                 throw new IllegalArgumentException("E_TYPED_REQUEST: owned nominal request required");
-                            pending = new PendingSourceRequest(owner, env, ref, request).future;
+                            pending = new PendingSourceRequest(owner, env, ref, request, timeoutMs).future;
                         } catch (RuntimeException | Error error) { continuation.accept(owner, null, error); return; }
                         continuation.accept(owner, pending, null);
                     });
@@ -15952,7 +15958,7 @@ public final class OresEvalRootNode extends RootNode {
             if (receiver instanceof ActorRuntime.ActorInboxMail<?> mail) {
                 return switch (name) {
                     case "value" -> mail.value();
-                    case "respond_with" -> (Invokable) args -> {
+                    case "respond_with", "reply" -> (Invokable) args -> {
                         requireOne(args, "ActorMail.respond_with");
                         if (mail.sourceReply() == null || !(mail.value() instanceof OresObject request))
                             throw new IllegalArgumentException("E_TYPED_REQUEST: reply layout mismatch");
@@ -17583,6 +17589,11 @@ public final class OresEvalRootNode extends RootNode {
                 if (!name.equals("new")) throw new IllegalArgumentException("unknown mutex factory member " + name);
                 return (Invokable) factory::create;
             }
+            if (receiver instanceof ActorRuntime.SendAck ack && name.equals("sequence")) return ack.sequence();
+            if (receiver instanceof ActorRuntime.SendFailure refused) {
+                if (name.equals("code")) return refused.code();
+                if (name.equals("message")) return refused.message();
+            }
             if (receiver instanceof ActorRuntime.ActorRef<?> actorRef) {
                 @SuppressWarnings("unchecked")
                 ActorRuntime.ActorRef<Object> typedRef =
@@ -17604,6 +17615,12 @@ public final class OresEvalRootNode extends RootNode {
                         typedRef.send(packMail(args.getFirst()));
                         return null;
                     };
+                    case "try_send_result" -> (Invokable) args -> {
+                        requireOne(args, "ActorRef.try_send_result");
+                        var admission = context.actors().trySendResult(typedRef, packMail(args.getFirst()));
+                        return admission.error() == null ? new ResultValue(true, admission.ack())
+                                : new ResultValue(false, admission.error());
+                    };
                     case "try_send" -> (Invokable) args -> {
                         requireOne(args, "ActorRef.try_send");
                         return typedRef.trySend(packMail(args.getFirst()));
@@ -17613,7 +17630,7 @@ public final class OresEvalRootNode extends RootNode {
                         return context.actors().ownCurrentActorFuture(
                                 typedRef.sendAsync(packMail(args.getFirst())));
                     };
-                    case "request" -> throw new IllegalStateException("E_TYPED_REQUEST: request requires checked source continuation");
+                    case "request", "ask" -> throw new IllegalStateException("E_TYPED_REQUEST: request requires checked source continuation");
                     case "stop" -> (Invokable) args -> {
                         requireZero(args, "ActorRef.stop");
                         actorRef.stop();
@@ -21281,6 +21298,9 @@ public final class OresEvalRootNode extends RootNode {
             Objects.requireNonNull(object, "object");
         }
 
+        @Override public boolean terminalRequestFailure() {
+            return dev.oreslang.ast.ProtocolActor.isSession(object.klass);
+        }
         @Override public boolean serialReceive() {
             return object.klass.actorConcurrency().serialReceive();
         }
