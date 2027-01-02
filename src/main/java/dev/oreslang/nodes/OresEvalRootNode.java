@@ -4474,6 +4474,7 @@ public final class OresEvalRootNode extends RootNode {
             private void finishSourceFlow(
                     SourceTask task,
                     SourceFlow flow) {
+                noteActorPanic(flow);
                 if (blockBody != null) {
                     switch (flow.kind()) {
                         case NORMAL -> done(null);
@@ -7554,6 +7555,7 @@ public final class OresEvalRootNode extends RootNode {
                 boolean supervise,
                 boolean functionBody,
                 SourceFlowCont continuation) {
+            noteActorPanic(flow);
             boolean cancellingForUnwind =
                     functionBody || flow.kind() == SourceFlowKind.THROW;
             SourceFlow pending = flow;
@@ -12312,6 +12314,14 @@ public final class OresEvalRootNode extends RootNode {
         private boolean isTrappableFailure(RuntimeException failure) {
             return !(failure instanceof GuestRaise) && dev.oreslang.runtime.TrapFailurePolicy.isTrappable(
                     failure, OresPanic.class);
+        }
+
+        /** Before the panic cancels other tasks: they too end without guest cleanup. */
+        private void noteActorPanic(SourceFlow flow) {
+            if (skipsGuestCleanup(flow)
+                    && !(flow.failure() instanceof java.util.concurrent.CancellationException)) {
+                context.actors().noteCurrentActorPanic(flow.failure());
+            }
         }
 
         /**
