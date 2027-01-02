@@ -1754,7 +1754,10 @@ public final class TypeChecker {
             for (String name : ImportRules.exposedBindings(imported)) {
                 // An explicit import alias may not redirect a compiler-owned
                 // ADT constructor/type to a user package or host interop symbol.
-                if (CoreTypeRegistry.protectedIdentity(name)) {
+                // A module called decimal leaves the type decimal alone.
+                boolean moduleBesideScalar = imported.kind() == Ast.ImportKind.MODULE
+                        && CoreTypeRegistry.scalarType(name);
+                if (CoreTypeRegistry.protectedIdentity(name) && !moduleBesideScalar) {
                     throw new IllegalArgumentException("E_PRELUDE_SPOOF: explicit import cannot "
                             + "rebind compiler-owned prelude identity '" + name + "'");
                 }
@@ -1770,6 +1773,7 @@ public final class TypeChecker {
                         && dev.oreslang.stdlib.CoreLibrarySources.isStdImport(imported.path())
                         && imported.names().contains(name);
                 if (localNames.contains(name) && !stdModuleShadowsBuiltin
+                        && !(moduleBesideScalar && !userDeclaredNames.contains(name))
                         && !(imported.kind() == Ast.ImportKind.FUNCTION
                                 && !imported.wildcard()
                                 // An explicit alias is a declaration of that name.
