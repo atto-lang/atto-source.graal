@@ -250,4 +250,27 @@ final class ProgramEndTest {
                 """, List.of()));
         assertTrue(refused.toString().contains("E_SUSP_REQUIRED"), refused.toString());
     }
+
+    /** A host that embeds a program may call it again in the same context. */
+    @Test
+    void aCallAfterAFailedOneRunsToItsEnd() throws Exception {
+        var source = org.graalvm.polyglot.Source.newBuilder("ores", """
+                pub susp fnc work(int n): int {
+                  if n == 0 do throw! new Error("first"); fi
+                  await process.sleep_async(20);
+                  return n;
+                }
+                """, "again.atto").build();
+        try (var context = org.graalvm.polyglot.Context.newBuilder("ores").allowAllAccess(false).build()) {
+            var unit = context.parse(source);
+            unit.execute(dev.oreslang.nodes.OresEvalRootNode.LINK_ONLY_COMMAND);
+            unit.execute(dev.oreslang.nodes.OresEvalRootNode.INIT_ONLY_COMMAND);
+            for (int round = 0; round < 2; round++) {
+                var failure = assertThrows(RuntimeException.class,
+                        () -> unit.execute(dev.oreslang.nodes.OresEvalRootNode.INVOKE_ROOT_PUBLIC_COMMAND, "work", 0));
+                assertTrue(failure.getMessage().contains("first"), failure.getMessage());
+                assertEquals(42, unit.execute(dev.oreslang.nodes.OresEvalRootNode.INVOKE_ROOT_PUBLIC_COMMAND, "work", 42).asInt());
+            }
+        }
+    }
 }

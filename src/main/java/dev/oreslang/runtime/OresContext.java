@@ -667,8 +667,13 @@ public final class OresContext implements AutoCloseable {
                         "root main scheduler task resumed after terminal state");
             }
         }, physicallyRetired::countDown);
+        if (!stopping) {
+            // A host may run main again in this context after one that failed.
+            mainFailure = null;
+            endDeadline = 0;
+        }
         rootTask = task;
-        if (endDeadline != 0) vm.rootScheduler().cancelProgramTasks();
+        if (stopping) vm.rootScheduler().cancelProgramTasks();
         try {
             if (isolatedRootTurns != null) {
                 while (!task.isDone()) {
@@ -752,9 +757,12 @@ public final class OresContext implements AutoCloseable {
     private volatile Throwable mainFailure;
     /** Set once main has failed or has to stop: all cleanup of the program is over by then. */
     private volatile long endDeadline;
+    /** The process was told to stop, so a main that only starts now is cancelled too. */
+    private volatile boolean stopping;
 
     /** From any thread: main is cancelled where it waits and cleans up. */
     void stopProgram() {
+        stopping = true;
         if (endDeadline == 0) endDeadline = System.nanoTime() + ProgramStop.LIMIT_NANOS;
         if (rootTask != null) vm.rootScheduler().cancelProgramTasks();
         nativeThreads.stopWaiting();
