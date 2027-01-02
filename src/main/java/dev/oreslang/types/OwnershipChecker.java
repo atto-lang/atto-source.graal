@@ -5165,6 +5165,9 @@ public final class OwnershipChecker {
                                 false),
                         ValueKind.MOVE_ONLY, null);
             }
+            if (runtime.operation().equals(dev.oreslang.compiler.FileConstants.ENVIRONMENT)) {
+                return new ValueInfo(Ast.TypeRef.simple("String"), ValueKind.COPY, null);
+            }
             if (runtime.operation().equals("cooperate")) {
                 checkExplicitSuspension(scope, "cooperate");
                 if (!runtime.arguments().isEmpty()) {

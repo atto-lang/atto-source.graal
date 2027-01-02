@@ -136,7 +136,12 @@ class FileConstantTest {
         "E_UNBOUND | int a = missing;", "E_DUPLICATE | int a = 1; define const int a = 2;",
         "E_DUPLICATE | int a = 1; fnc a(): int { return 2; }",
         "E_DUPLICATE | int A = 1; define class A as val int x = 1; end", "E_GLOBAL_MUTABLE | mut int a = 1;",
-        "expected | int a;", "E_CONST | String a = std.env.read_env(\"A\");"})
+        "expected | int a;",
+        "E_CONST | String a = std.env.other(\"A\");", "E_CONST: read_env takes | String a = std.env.read_env();",
+        "E_CONST_TYPE | String a = std.env.read_env(7);", "E_CONST_TYPE | int a = std.env.read_env(\"PORT\");",
+        "E_CONST: read_env can only be | String a = \"x\" + os.read_env(\"A\");",
+        "E_CONST: a has its value when | String a = os.read_env(\"A\"); define const String b = a + \"x\";",
+        "E_CONST | String a = os.read_env(\"A\"); define module os as pub fnc read_env(String n): String { return n; } end"})
     void aWrongConstantIsRefused(String code, String declared) {
         refused(code, "define const " + declared + END);
     }

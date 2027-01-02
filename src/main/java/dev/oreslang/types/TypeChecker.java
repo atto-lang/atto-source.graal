@@ -3364,6 +3364,8 @@ public final class TypeChecker {
                 || expr instanceof Ast.DynamicSelectExpr
                 || expr instanceof Ast.SelectExpr
                 || expr instanceof Ast.AssignExpr) return true;
+        if (expr instanceof Ast.RuntimeCallExpr read
+                && read.operation().equals(dev.oreslang.compiler.FileConstants.ENVIRONMENT)) return false;
         if (expr instanceof Ast.RuntimeCallExpr) {
             // All runtime intrinsics carry semantics beyond an ordinary
             // scalar expression. In particular rt fail may unwind after
@@ -6879,6 +6881,9 @@ public final class TypeChecker {
                 // Runtime validates all 15 scalar fields and sends the result
                 // through a VM-owned Future; exact nominal types follow later.
                 return new Named("Future", List.of(new ListType(Unknown.INSTANCE)));
+            }
+            if (runtime.operation().equals(dev.oreslang.compiler.FileConstants.ENVIRONMENT)) {
+                return typeOf(new Ast.LiteralExpr(""), env, generics, self);
             }
             if (runtime.operation().equals("cooperate")) {
                 if (!runtime.arguments().isEmpty()) {

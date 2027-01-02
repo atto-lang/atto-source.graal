@@ -2102,6 +2102,9 @@ public final class StaticNominalAotCompiler {
                 if (value instanceof Boolean b) return copy(BOOL, b.toString());
             }
             if (expr instanceof Ast.RuntimeCallExpr op && op.arguments().size() == 1) {
+                // A compiled program has no list of permitted names yet, so it may not read one.
+                if (op.operation().equals(FileConstants.ENVIRONMENT))
+                    throw unsupported("a constant that reads the environment");
                 // `set a <- b`. What the arrow does with b follows from its type.
                 if (op.operation().equals("$binding_transfer"))
                     return expression(op.arguments().getFirst(), false, depth + 1, expected);

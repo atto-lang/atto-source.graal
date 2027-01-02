@@ -26,6 +26,8 @@ import java.util.TreeMap;
 public final class FileConstants {
     /** The most characters that the text of a constant may have. */
     private static final int MAX_TEXT = 64 * 1024;
+    /** The operation that reads the variable of a constant such as {@code std.env.read_env("HOST")}. */
+    public static final String ENVIRONMENT = "$environment";
     private static final Set<String> RESERVED = Set.of("main", "self", "state", "stdio", "None");
     /** The parts of a node that run before the names it binds exist. */
     private static final Set<String> BEFORE_BINDING =
@@ -34,6 +36,9 @@ public final class FileConstants {
 
     /** A constant of {@code unit}; {@code module} is null for one of the file itself. */
     private record Key(String unit, String module, String name) { }
+
+    /** The value of a constant that the program reads when it starts. */
+    private record Variable(String name) { }
 
     /** What a name before a dot stands for: a file, or a module in it. */
     private record Home(String unit, String module) { }
@@ -289,7 +294,9 @@ public final class FileConstants {
             throw refused("E_CONST: " + key.name() + " is a constant, so borrow! mut cannot be used on it");
         }
         if (target(node, bound) instanceof Key key) {
-            replacements.put(node, new Ast.LiteralExpr(used(key)));
+            replacements.put(node, used(key) instanceof Variable variable
+                    ? new Ast.RuntimeCallExpr(ENVIRONMENT, List.of(new Ast.LiteralExpr(variable.name())))
+                    : new Ast.LiteralExpr(used(key)));
             return;
         }
         if (node instanceof Ast.TryStmt attempt) {
@@ -496,6 +503,9 @@ public final class FileConstants {
         if (constant.type() != null && type == null) {
             throw refused("E_CONST_TYPE: " + constant.name() + " must be an int, a double, a bool or a String");
         }
+        if (environment(constant.value()) instanceof List<?> arguments) {
+            return atStart(constant.name(), type, arguments);
+        }
         Object value = fold(constant.value(), true);
         if (type != null && !type.isInstance(value)) {
             throw refused("E_CONST_TYPE: " + constant.name() + " is declared " + kind(type)
@@ -505,6 +515,32 @@ public final class FileConstants {
             throw refused("E_CONST: the text of " + constant.name() + " is too long");
         }
         return value;
+    }
+
+    /** What {@code std.env.read_env} or {@code os.read_env} is given, or null if it is another expression. */
+    private List<Ast.Expr> environment(Ast.Expr expression) {
+        if (!(expression instanceof Ast.CallExpr call) || !(call.callee() instanceof Ast.MemberExpr member)
+                || !member.member().equals("read_env")) return null;
+        String root = member.receiver() instanceof Ast.NameExpr name && name.name().equals("os") ? "os"
+                : member.receiver() instanceof Ast.MemberExpr inner && inner.member().equals("env")
+                && inner.receiver() instanceof Ast.NameExpr name && name.name().equals("std") ? "std" : null;
+        // A module, a class or an import of this name is something else.
+        boolean own = root == null || homes.get(unit).containsKey(root) || declares(unit, null, root)
+                || programs.get(unit).imports().stream().anyMatch(each -> bindsName(each, root))
+                || target(new Ast.NameExpr(root), Set.of()) != null;
+        return own ? null : call.arguments();
+    }
+
+    private Variable atStart(String constant, Class<?> type, List<?> arguments) {
+        if (type != null && type != String.class) {
+            throw refused("E_CONST_TYPE: " + constant + " is declared " + kind(type)
+                    + ", but an environment variable is a String");
+        }
+        if (arguments.size() != 1) {
+            throw refused("E_CONST: read_env takes the name of one environment variable");
+        }
+        if (fold((Ast.Expr) arguments.getFirst(), true) instanceof String name) return new Variable(name);
+        throw refused("E_CONST_TYPE: the name of an environment variable is a String");
     }
 
     private Class<?> primitive(Ast.TypeRef type, Set<String> seen) {
@@ -526,7 +562,10 @@ public final class FileConstants {
 
     /** A part that does not run gives some value of the right type, so only the part that runs can overflow. */
     private Object fold(Ast.Expr expression, boolean runs) {
-        Object value = target(expression, Set.of()) instanceof Key key ? used(key)
+        if (environment(expression) != null) {
+            throw refused("E_CONST: read_env can only be the whole value of a constant");
+        }
+        Object value = target(expression, Set.of()) instanceof Key key ? known(key)
                 : switch (expression) {
             case Ast.LiteralExpr literal when PRIMITIVES.containsValue(
                     literal.value() == null ? null : literal.value().getClass()) -> literal.value();
@@ -556,6 +595,15 @@ public final class FileConstants {
                     "E_CONST: the value of a constant is made of literals, other constants and operators");
         };
         return runs ? value : sample(value);
+    }
+
+    private Object known(Key key) {
+        Object value = used(key);
+        if (value instanceof Variable) {
+            throw refused("E_CONST: " + key.name()
+                    + " has its value when the program starts, so no other constant can use it");
+        }
+        return value;
     }
 
     private static Object sample(Object value) {
