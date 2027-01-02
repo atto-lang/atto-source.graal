@@ -4059,44 +4059,11 @@ public final class ActorRuntime implements AutoCloseable {
         private boolean answeredByStop;
         private long started;
         private long budget;
-        private boolean abandoned;
-        private boolean attempted;
-
-        private void arm(long millis) {
-            if (millis < 0 || millis > Integer.MAX_VALUE) {
-                failSend("Invalid request timeout_ms");
-                return;
-            }
-            if (millis == 0) {
-                failReply("Request timed out");
-                return;
-            }
-            budget = millis * 1_000_000L;
-            started = System.nanoTime();
-            var driver = MonotonicTimerDriver.shared();
-            long handle = driver.armAfter(budget, () -> failReply("Request timed out"));
-            result.whenCompleteRuntime((ignored, failure) -> {
-                driver.cancel(handle);
-                if (result.isCancelled()) abandon();
-            });
-        }
         private SourceReplyPacket value;
 
-        private synchronized void abandon() {
-            abandoned = true;
-            if (value != null) value.close();
-            value = null;
-        }
-
+        /** True also when the caller has given up: then nobody hears this answer. */
         private synchronized boolean stage(SourceReplyPacket reply) {
-            if (attempted) return false;
-            attempted = true;
-            // A lost caller cannot make an otherwise valid reply crash the actor.
-            if (abandoned || result.isCancelled()) {
-                reply.close();
-                return true;
-            }
-            if (settled || result.isDone()) return false;
+            if (settled || value != null) return false;
             value = Objects.requireNonNull(reply, "source reply");
             return true;
         }
@@ -4105,8 +4072,8 @@ public final class ActorRuntime implements AutoCloseable {
             if (settled) return null;
             settled = true;
             SourceRequestOutcome outcome;
+            // The timer can be late. The caller has still been promised this limit.
             if (budget != 0 && System.nanoTime() - started >= budget) {
-                abandoned = true;
                 commit = send = false;
                 diagnostic = "Request timed out";
             }
@@ -4124,7 +4091,7 @@ public final class ActorRuntime implements AutoCloseable {
                 outcome.value().close();
         }
         private synchronized void retainReceive() {
-            if (retainedReceive || (settled && !abandoned)) throw new IllegalStateException("invalid source reply retention");
+            if (retainedReceive || settled) throw new IllegalStateException("invalid source reply retention");
             retainedReceive = true;
         }
         private void retireEnvelope() {
@@ -4143,25 +4110,45 @@ public final class ActorRuntime implements AutoCloseable {
             }
             publish(outcome);
         }
+        private synchronized boolean isSettled() { return settled; }
         private synchronized boolean leaveToStop() {
             if (settled) return false;
             return answeredByStop = true;
         }
         private void failReply(String diagnostic) { publish(claim(false, false, diagnostic)); }
         private void failSend(String diagnostic) { publish(claim(false, true, diagnostic)); }
+
+        /** The caller stops waiting. The receive goes on, and may still answer. */
+        private void expire() {
+            result.completeFromRuntime(new SourceRequestOutcome(false, null, new SourceRequestError(false, "Request timed out")));
+        }
+
+        /** Before the message is sent, so that no answer can come first. */
+        private void expireAfter(long milliseconds) {
+            budget = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(milliseconds);
+            started = System.nanoTime();
+            long timer = MonotonicTimerDriver.shared().armAfter(budget, this::expire);
+            result.whenCompleteRuntime((ignored, failure) -> MonotonicTimerDriver.shared().cancel(timer));
+        }
     }
 
     public OresFuture<SourceRequestOutcome> sourceRequest(ActorRef<Object> ref, Object packet) {
         return sourceRequest(ref, packet, null);
     }
 
+    /** @param timeoutMs how long the caller waits, or null for no limit */
     public OresFuture<SourceRequestOutcome> sourceRequest(ActorRef<Object> ref, Object packet, Long timeoutMs) {
         SourceReplyReceipt receipt = new SourceReplyReceipt();
+        if (timeoutMs != null && (timeoutMs <= 0 || timeoutMs > Integer.MAX_VALUE)) {
+            if (timeoutMs != 0) receipt.failSend("Invalid request timeout_ms");
+            else receipt.expire();
+            return receipt.result;
+        }
         try {
-            if (timeoutMs != null) receipt.arm(timeoutMs);
-            if (receipt.result.isDone()) return ownCurrentActorFuture(receipt.result);
-            if (currentActor.get() != null && currentActor.get().ref == ref)
+            ActorCell<?> caller = currentActor.get();
+            if (caller != null && caller.ref == ref && !caller.reentrantSourceReceives)
                 throw new IllegalStateException("serial self-request cannot complete");
+            if (timeoutMs != null) receipt.expireAfter(timeoutMs);
             sendRouted(ref, packet, null, null, receipt);
         } catch (RuntimeException failure) {
             receipt.failSend("Request admission failed");
@@ -6001,6 +5988,7 @@ public final class ActorRuntime implements AutoCloseable {
             if (cell.stopped.get() || cell.finalized) throw terminated(cell.ref);
             if (cell.reentrantSourceReceives) {
                 retainedSequence = cell.retainCurrentReceiveLocked();
+                if (cell.activeMail.sourceReply() != null) cell.activeMail.sourceReply().retainReceive();
             } else {
                 if (cell.sourceReceiveSuspended) {
                     throw new IllegalStateException(
@@ -6050,7 +6038,9 @@ public final class ActorRuntime implements AutoCloseable {
         if (!enqueueContinuation(cell, fence, () -> {
             long completedSequence;
             SourceReplyReceipt reply;
+            boolean live; // finishReceive() may be what a graceful stop waits for, and the answer counts
             synchronized (cell.lifecycleLock) {
+                live = !cell.stopped.get() && !cell.finalized;
                 completedSequence = cell.activeMail == null ? -1L : cell.activeMail.sequence();
                 reply = cell.activeMail == null ? null : cell.activeMail.sourceReply();
                 // Keep the serial permit until terminal guest continuation and accounting succeed.
@@ -6073,7 +6063,7 @@ public final class ActorRuntime implements AutoCloseable {
                 synchronized (cell.lifecycleLock) {
                     cell.completeReceivePermitLocked();
                     if (reply != null) {
-                        boolean commit = !cancelled && !cell.stopped.get() && !cell.finalized;
+                        boolean commit = !cancelled && live;
                         outcome = reply.claim(commit, false, commit ? "Handler completed without a reply"
                                 : cancelled ? "Request cancelled by an upgrade" : "Request stopped");
                     }
@@ -6375,6 +6365,9 @@ public final class ActorRuntime implements AutoCloseable {
         public boolean cancel() {
             return ActorRuntime.this.cancel(this, CancellationMode.STRUCTURED);
         }
+
+        /** Whoever began the conversation with this actor has failed. Any thread, as part of that end. */
+        void endConversation() { stopGracefully(this); }
 
         /**
          * Force cancellation is valid only when the host configured an
@@ -11442,6 +11435,10 @@ public final class ActorRuntime implements AutoCloseable {
         if (caller != null && caller.kind == ActorKind.UNTRUSTED && !caller.ref.id().equals(ref.id())) {
             throw new SecurityException("untrusted actors cannot stop other actors");
         }
+        return stopGracefully(ref);
+    }
+
+    private OresFuture<Void> stopGracefully(ActorRef<?> ref) {
         ActorCell<?> cell = actors.get(ref.id());
         if (cell == null) return ref.done();
         final OresFuture<Void> barrier;
@@ -11609,9 +11606,8 @@ public final class ActorRuntime implements AutoCloseable {
             ActorPipelineRouteSession.verifyMailboxRecipient(pipelineFrame, ref.id());
         }
         synchronized (cell.lifecycleLock) {
-            if (sourceReply != null && (cell.kind != ActorKind.SHARED || cell.codeExecutor == null
-                    || cell.reentrantSourceReceives))
-                throw new IllegalArgumentException("source request requires a trusted serial source actor");
+            if (sourceReply != null && (cell.kind != ActorKind.SHARED || cell.codeExecutor == null))
+                throw new IllegalArgumentException("source request requires a trusted source actor");
             cell.hotRouteIngress.require(routePermit);
             if (cell.stopped.get() || cell.finalized) throw terminated(ref);
             if (cell.sealing) throw new ActorSealedException(ref.id());
@@ -15488,7 +15484,7 @@ public final class ActorRuntime implements AutoCloseable {
             }
             List<OresFuture<?>> pending;
             OresScheduler scheduler;
-            SourceReplyReceipt reply;
+            List<SourceReplyReceipt> unanswered = new ArrayList<>();
             synchronized (lifecycleLock) {
                 if (stopped.get() || finalized || forceKillFenced || closed.get() || endRequested
                         || runningUpgrade != null) return false;
@@ -15501,8 +15497,7 @@ public final class ActorRuntime implements AutoCloseable {
                 }
                 pending = List.copyOf(pendingOperations);
                 scheduler = sourceScheduler;
-                reply = crashedReply;
-                if (again) crashedReply = null;
+                if (again) takeOpenRepliesLocked(unanswered);
             }
             if (!again) {
                 codeExecutor.reportFailure(codeActorType, failure, false);
@@ -15511,7 +15506,7 @@ public final class ActorRuntime implements AutoCloseable {
             if (onTrial != null) restartTrial(onTrial);
             if (started.back) failures.clear();
             else failures.addLast(now);
-            if (reply != null) reply.failReply("Receiver failed and was restarted");
+            for (SourceReplyReceipt reply : unanswered) reply.failReply("Receiver failed and was restarted");
             return endIncarnation(started, pending, scheduler);
         }
 
@@ -15637,7 +15632,9 @@ public final class ActorRuntime implements AutoCloseable {
         /** Every receive of this actor has ended. What its cleanup wrote is there for tear_down. */
         private void holdForTearDown(PendingRestart ending) {
             commitStep();
+            List<SourceReplyReceipt> unanswered = new ArrayList<>();
             synchronized (lifecycleLock) {
+                takeOpenRepliesLocked(unanswered);
                 releaseReceivePermitLocked();
                 for (RetainedReceive<M> receive : retainedReceives.values()) receive.permit().close();
                 retainedReceives.clear();
@@ -15645,6 +15642,7 @@ public final class ActorRuntime implements AutoCloseable {
                 activeMail = null;
                 ending.holding = true;
             }
+            for (SourceReplyReceipt reply : unanswered) reply.failReply("Request stopped");
             ending.held.complete(null);
         }
 
@@ -18140,7 +18138,9 @@ public final class ActorRuntime implements AutoCloseable {
                                 SourceRequestOutcome outcome;
                                 synchronized (lifecycleLock) {
                                     boolean commit = !stopped.get() && !finalized;
-                                    outcome = sourceReceiveSuspended ? null : mail.sourceReply().claim(commit, false, commit
+                                    boolean waits = reentrantSourceReceives
+                                            ? retainedReceives.containsKey(mail.sequence()) : sourceReceiveSuspended;
+                                    outcome = waits ? null : mail.sourceReply().claim(commit, false, commit
                                             ? "Handler completed without a reply" : "Request turn did not commit");
                                 }
                                 // No completion callback runs under lifecycleLock.
@@ -18304,16 +18304,21 @@ public final class ActorRuntime implements AutoCloseable {
                     throw new IllegalStateException("source DATA completion missing retained receive");
                 }
             }
-            if (failure != null && !cancelledByUpgrade(failure)) {
+            SourceReplyReceipt reply = retained.mail().sourceReply();
+            boolean cancelled = failure != null && cancelledByUpgrade(failure);
+            if (failure != null && !cancelled) {
                 Throwable terminal = OresFuture.unwrap(failure);
                 if (terminal instanceof java.util.concurrent.CancellationException && endRequested) return;
+                answerAfterStop(reply, terminal);
                 if (terminal instanceof RuntimeException runtime) throw runtime;
                 if (terminal instanceof Error error) throw error;
                 throw new RuntimeException(terminal);
             }
             // finishReceive() may be what a graceful stop waits for. The stop runs
             // tear_down only if no receive is left, so this one must be gone first.
+            boolean commit;
             synchronized (lifecycleLock) {
+                commit = !cancelled && !stopped.get() && !finalized;
                 if (!retainedReceives.remove(sequence, retained)) {
                     throw new IllegalStateException("source DATA settlement replay");
                 }
@@ -18321,12 +18326,18 @@ public final class ActorRuntime implements AutoCloseable {
             }
             try {
                 finishReceive(sequence);
+            } catch (RuntimeException | Error failed) {
+                answerAfterStop(reply, failed);
+                if (reply != null) reply.retireContinuation(); // unless the stop answers it
+                throw failed;
             } finally {
                 synchronized (lifecycleLock) {
                     retained.permit().close();
                     lifecycleLock.notifyAll();
                 }
             }
+            if (reply != null) reply.publish(reply.claim(commit, false, commit ? "Handler completed without a reply"
+                    : cancelled ? "Request cancelled by an upgrade" : "Request stopped"));
         }
 
         /**
@@ -18366,9 +18377,23 @@ public final class ActorRuntime implements AutoCloseable {
             // A cancelled turn belongs to an actor that was already stopped.
             if (reply == null || crash instanceof ActorCancellationSignal) return;
             synchronized (lifecycleLock) {
-                if (!stopped.get() && !finalized && !reentrantSourceReceives && reply.leaveToStop())
+                if (!stopped.get() && !finalized && reply.leaveToStop())
                     crashedReply = reply;
             }
+        }
+
+        /**
+         * The senders that still wait for a receive that has begun and will not end well.
+         * The caller holds lifecycleLock.
+         */
+        private void takeOpenRepliesLocked(List<SourceReplyReceipt> into) {
+            Set<SourceReplyReceipt> open = Collections.newSetFromMap(new IdentityHashMap<>());
+            open.add(crashedReply);
+            crashedReply = null;
+            if (activeMail != null) open.add(activeMail.sourceReply());
+            for (RetainedReceive<M> receive : retainedReceives.values()) open.add(receive.mail().sourceReply());
+            open.remove(null);
+            for (SourceReplyReceipt reply : open) if (!reply.isSettled()) into.add(reply);
         }
 
         private void drainOrdinaryMailboxReservations(List<SourceReplyReceipt> retiredReplies) {
@@ -18406,16 +18431,13 @@ public final class ActorRuntime implements AutoCloseable {
                 // STOP detaches user mail but preserves SourceTask unwind.
             }
             settleUnstartedMail(unstarted, unanswered[0]);
-            SourceReplyReceipt abandoned = null;
             synchronized (lifecycleLock) {
+                takeOpenRepliesLocked(retiredReplies);
                 if (!reentrantSourceReceives) {
                     sourceReceiveSuspended = false;
-                    abandoned = activeMail == null ? crashedReply : activeMail.sourceReply();
                     activeMail = null;
-                    crashedReply = null;
                 }
             }
-            if (abandoned != null) retiredReplies.add(abandoned);
         }
 
         /** Unstarted mail waits for a successor, or is counted as abandoned. Never dropped silently. */
