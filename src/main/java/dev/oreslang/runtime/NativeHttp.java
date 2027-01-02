@@ -1637,7 +1637,7 @@ public final class NativeHttp implements AutoCloseable {
             ActorRuntime.ActorKind actorKind,
             long exchangeGeneration,
             long sequence,
-            String requestId,
+            State request,
             boolean attested, boolean unary) { }
 
     private static final Set<String> TRANSPORT_HEADERS = Set.of("content-length", "transfer-encoding",
@@ -1707,7 +1707,12 @@ public final class NativeHttp implements AutoCloseable {
         boolean transportClosed;
         String ticket;
         DispatchReceipt dispatchReceipt;
-        final String requestId = UUID.randomUUID().toString();
+        /** Made on first use: most requests are never asked for it. Guarded by this state. */
+        private String requestId;
+        synchronized String requestId() {
+            if (requestId == null) requestId = RequestTokens.next();
+            return requestId;
+        }
         final long admittedNanos = System.nanoTime();
         volatile long queuedNanos, acceptReadyNanos;
         final OresFuture<Object> completion = new OresFuture<>(() -> false, () -> { });
@@ -1759,8 +1764,9 @@ public final class NativeHttp implements AutoCloseable {
         synchronized void armDeadline(int millis) {
             long perf = CorePerf.start();
             long delay = TimeUnit.MILLISECONDS.toNanos(millis);
-            OresFuture<Void> timer = localTimers != null ? localTimers.afterNanos(delay)
-                    : context.vm().nioReadiness().afterNanos(delay);
+            OresVM vm = vm();
+            OresFuture<Void> timer = vm == null ? localTimers.afterNanos(delay)
+                    : vm.nioReadiness().afterNanos(delay);
             deadline = timer;
             timer.whenCompleteRuntime((ignored, failure) -> {
                 if (timer.isCancelled()) return;
@@ -1779,7 +1785,7 @@ public final class NativeHttp implements AutoCloseable {
         private void cancelDeadlineLocked() {
             OresFuture<Void> timer = deadline;
             deadline = null;
-            if (timer != null) timer.cancel(false);
+            if (timer != null) timer.cancelFromRuntime();
         }
         // Keep admission until final bytes have physically drained.
         volatile boolean awaitingFinalFlush;
@@ -1984,9 +1990,9 @@ public final class NativeHttp implements AutoCloseable {
                         destination.kind(),
                         state.generation,
                         sequence,
-                        state.requestId,
+                        state,
                         attested, unary);
-                String token = UUID.randomUUID().toString(); state.ticket = token;
+                String token = RequestTokens.next(); state.ticket = token;
                 Exchange moved = new Exchange(state, destination.id(), state.generation);
                 transfers.put(token, moved);
                 if (state.poolWorker == null && state.actorDoneWaiter == null) {
@@ -2023,14 +2029,14 @@ public final class NativeHttp implements AutoCloseable {
         public long queuedNanos() { synchronized (state) { checkOwner(); return state.queuedNanos; } }
         public long acceptReadyNanos() { synchronized (state) { checkOwner(); return state.acceptReadyNanos; } }
         public OresFuture<Object> completion() { synchronized (state) { checkOwner(); return state.completion; } }
-        public String requestId() { synchronized (state) { checkOwner(); return state.requestId; } }
+        public String requestId() { synchronized (state) { checkOwner(); return state.requestId(); } }
 
         private DispatchReceipt claimedDispatchReceipt() {
             checkOwner();
             DispatchReceipt receipt = state.dispatchReceipt;
             if (receipt == null || !receipt.attested() || state.ticket != null
                     || receipt.exchangeGeneration() != generation
-                    || !receipt.requestId().equals(state.requestId)) {
+                    || receipt.request() != state) {
                 throw new SecurityException("no claimed attested HTTP dispatch receipt");
             }
             return receipt;
@@ -2482,7 +2488,7 @@ public final class NativeHttp implements AutoCloseable {
                     } catch (Throwable failure) {
                         synchronized (state) { state.busy = false; }
                         state.abort(operationFailureStatus(failure, requestBodyRead));
-                        SourceBoundaryTrace.record(failure, "native:http", state.requestId, "I/O");
+                        SourceBoundaryTrace.record(failure, "native:http", state.requestId(), "I/O");
                         result.failFromRuntime(failure);
                         if (failure instanceof VirtualMachineError fatal) throw fatal;
                         if (failure instanceof ThreadDeath fatal) throw fatal;
@@ -2526,9 +2532,20 @@ public final class NativeHttp implements AutoCloseable {
         if (path.equals("/")) return List.of();
         String[] parts = path.substring(1).split("/", -1);
         if (parts.length > 128) throw new IllegalArgumentException("too many path segments");
-        return Arrays.stream(parts).map(s -> decode(s, false)).toList();
+        for (int i = 0; i < parts.length; i++) parts[i] = decode(parts[i], false);
+        return List.of(parts);
+    }
+
+    /** Whether {@link #decode} would return {@code text} itself. */
+    private static boolean plain(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < 32 || c > 126 || c == '%' || c == '+' || c == '\\') return false;
+        }
+        return true;
     }
     static String decode(String text, boolean form) {
+        if (plain(text)) return text;
         // URLDecoder preserves invalid UTF-8 by replacement; round-trip through a strict decoder instead.
         java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
         for (int i = 0; i < text.length();) {

@@ -229,7 +229,7 @@ public final class OriginClient implements AutoCloseable {
         synchronized (origin) { return new long[] {origin.live, origin.idle.size(), origin.connects, origin.reuses}; }
     }
 
-    private static final class Link {
+    private final class Link {
         final Origin origin;
         final long created = System.nanoTime();
         SocketChannel channel;
@@ -238,7 +238,7 @@ public final class OriginClient implements AutoCloseable {
 
         void close() {
             SocketChannel open = channel;
-            if (open != null) try { open.close(); } catch (IOException ignored) { }
+            if (open != null) closeKept(open);
         }
 
         /** An idle origin socket must be silent. Bytes or an EOF make it unusable. */
@@ -347,7 +347,7 @@ public final class OriginClient implements AutoCloseable {
             sweepAt = at;
             OresFuture<Void> timer = http.vm().nioReadiness().afterNanos(Math.max(0, at - System.nanoTime()));
             sweep = timer;
-            if (earlier != null) earlier.cancel(false);
+            if (earlier != null) earlier.cancelFromRuntime();
             timer.whenCompleteRuntime((ignored, failure) -> {
                 if (failure == null) execute(() -> sweep(timer), () -> { });
             });
@@ -392,6 +392,13 @@ public final class OriginClient implements AutoCloseable {
         }
     }
 
+    /** Close a socket that the reactor keeps registered between watches. */
+    private void closeKept(SocketChannel channel) {
+        try { channel.close(); } catch (IOException ignored) { }
+        try { http.vm().nioReadiness().closed(channel); }
+        catch (IllegalStateException stopped) { /* The reactor has closed its selector. */ }
+    }
+
     private interface Expiring {
         long deadline();
         void expire();
@@ -401,7 +408,7 @@ public final class OriginClient implements AutoCloseable {
     private void execute(Runnable work, Runnable denied) {
         OresVM vm = http.vm();
         if (vm == null) throw new IllegalStateException("HTTP origin client requires a VM");
-        var turn = new LocalityCarrierPool.DiscardableTurn() {
+        var turn = new LocalityCarrierPool.TransportTurn() {
             @Override public void run() { work.run(); }
             @Override public void discard() { denied.run(); }
         };
@@ -604,7 +611,7 @@ public final class OriginClient implements AutoCloseable {
         }
 
         private Runnable await(int operation, long until, Step next) {
-            OresFuture<Integer> interest = http.vm().nioReadiness().watchDirection(link.channel, operation, until);
+            OresFuture<Integer> interest = http.vm().nioReadiness().watchKept(link.channel, operation, until);
             watch = interest;
             interest.whenCompleteRuntime((mask, failure) -> {
                 if (interest.isCancelled()) return;
@@ -723,7 +730,7 @@ public final class OriginClient implements AutoCloseable {
             over = true;
             Link owned = link;
             link = null;
-            if (watch != null) watch.cancel(false);
+            if (watch != null) watch.cancelFromRuntime();
             if (buffer != null) { Buffers.give(buffer); buffer = null; }
             return () -> {
                 origin.active.remove(this);
@@ -953,7 +960,7 @@ public final class OriginClient implements AutoCloseable {
             Runnable notify;
             synchronized (this) {
                 if (failure == null) failure = cause;
-                if (watch != null) { watch.cancel(false); watch = null; }
+                if (watch != null) { watch.cancelFromRuntime(); watch = null; }
                 if (buffer != null) { Buffers.give(buffer); buffer = null; }
                 if (!released) { released = true; owned = link; link = null; }
                 notify = interrupted;
@@ -1086,7 +1093,7 @@ public final class OriginClient implements AutoCloseable {
         /** Caller holds this monitor. {@code next} runs on a carrier after the socket is readable. */
         private void awaitReadable(long until, Runnable next, java.util.function.Consumer<Throwable> failed) {
             OresFuture<Integer> interest = http.vm().nioReadiness()
-                    .watchDirection(link.channel, SelectionKey.OP_READ, until);
+                    .watchKept(link.channel, SelectionKey.OP_READ, until);
             watch = interest;
             interest.whenCompleteRuntime((mask, failure) -> {
                 if (interest.isCancelled()) return;
@@ -1475,7 +1482,7 @@ public final class OriginClient implements AutoCloseable {
 
         private void await(SocketChannel channel, int operation, Step next) {
             long until = established ? activity + idleNanos : connectBy;
-            OresFuture<Integer> interest = http.vm().nioReadiness().watchDirection(channel, operation, until);
+            OresFuture<Integer> interest = http.vm().nioReadiness().watchKept(channel, operation, until);
             watches.removeIf(OresFuture::isDone);
             watches.add(interest);
             interest.whenCompleteRuntime((mask, failure) -> {
@@ -1554,8 +1561,8 @@ public final class OriginClient implements AutoCloseable {
             synchronized (this) {
                 if (over) return false;
                 over = true;
-                for (OresFuture<Integer> watch : watches) watch.cancel(false);
-                if (origin != null) try { origin.close(); } catch (IOException ignored) { }
+                for (OresFuture<Integer> watch : watches) watch.cancelFromRuntime();
+                if (origin != null) closeKept(origin);
             }
             tunnels.remove(this);
             return true;
