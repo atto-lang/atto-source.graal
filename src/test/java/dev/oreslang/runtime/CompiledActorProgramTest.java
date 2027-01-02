@@ -215,7 +215,7 @@ final class CompiledActorProgramTest {
                     default -> { return ((TaskHandle.Success<?>) in).value(); }
                 }
             }
-        });
+        }, "");
         assertEquals(29, status);
     }
 
