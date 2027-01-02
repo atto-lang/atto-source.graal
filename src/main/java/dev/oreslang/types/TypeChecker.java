@@ -359,6 +359,9 @@ public final class TypeChecker {
                 return unknownRequestEffect("unresolved function owner " + name.name());
             }
             if (Set.of("Some", "None", "Ok", "Err").contains(name.name())) return safeRequestEffect("core sum constructor");
+            if (name.name().equals("to_string") && arity == 1
+                    && requestExpressionTypes.get(call.arguments().getFirst()) instanceof Primitive)
+                return safeRequestEffect("text of a scalar");
             String imported = Parser.IMPORTS_NAMESPACE + "." + name.name();
             if (findQualifiedFunction(imported, arity) != null)
                 return new RequestCallFact(RequestCallKind.FUNCTION, imported, arity, name.name());
@@ -4278,13 +4281,23 @@ public final class TypeChecker {
                 || target.actorKind() != Ast.ActorKind.NONE || isPreludeClass(target)) return;
         // The linker admits a class identity only after checking a unique
         // explicit cross-unit import. Never infer authority from its spelling.
-        if (linkedClassNames.containsKey(target)) return;
+        if (linkedClassNames.containsKey(target) || isDeclaredAnswer(target)) return;
         throw new IllegalArgumentException(
                 "actor '" + lexicalClassOrigin.name()
                         + "' cannot implicitly access sibling "
                         + (target.actorKind() == Ast.ActorKind.NONE ? "class '" : "actor '")
                         + target.name()
                         + "'; move the dependency to another source unit and import it explicitly");
+    }
+
+    /** A serial actor that lists its requests also makes the answers that it declares with {@code sends}. */
+    private boolean isDeclaredAnswer(Ast.ClassDecl klass) {
+        Ast.ActorMessageContract contract = lexicalClassOrigin.actorMessageContract();
+        Ast.TypeRef sends = contract.sends();
+        return sends != null && contract.receives() != null && lexicalClassOrigin.actorKind() == Ast.ActorKind.SHARED
+                && lexicalClassOrigin.actorConcurrency().serialReceive() && plainRequestRecord(klass)
+                && (sends.isUnion() ? sends.arguments() : List.of(sends)).stream()
+                        .anyMatch(answer -> findClass(answer.name()) == klass);
     }
 
     private void rejectUnimportedTypeDependency(String name) {
@@ -4303,6 +4316,7 @@ public final class TypeChecker {
                     && (receives.isUnion() ? receives.arguments() : List.of(receives)).stream()
                             .anyMatch(member -> findClass(member.name()) == localClass)
                     && unaryRequestReply(nominalClassType(localClass)) != null) return;
+            if (isDeclaredAnswer(localClass)) return;
             throw new IllegalArgumentException(
                     "actor '" + lexicalClassOrigin.name()
                             + "' cannot use same-file type '" + name
