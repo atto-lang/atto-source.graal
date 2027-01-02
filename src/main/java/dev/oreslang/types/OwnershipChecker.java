@@ -4841,6 +4841,7 @@ public final class OwnershipChecker {
     }
 
     private ValueInfo checkExpr(Ast.Expr expr, Scope scope, boolean consuming) {
+        requireNotWalkedForWriting(expr, scope);
         if (expr instanceof Ast.MatchExpr match) {
             Ast.TypeRef scrutineeType = syntacticType(match.subject(), scope);
             boolean recoverableWrite = isTryWriteResult(scrutineeType);
@@ -10886,9 +10887,10 @@ public final class OwnershipChecker {
 
     /**
      * The place that an arm reads from, which nothing may replace or move until
-     * the arm ends, or the array that a loop runs over ({@code walked} names its owner).
+     * the arm ends, or the array that a loop runs over ({@code walked} names its owner). {@code writing} is that
+     * owner if the loop lends each element for writing.
      */
-    private record LentPlace(VarState root, String path, String walked) { }
+    private record LentPlace(VarState root, String path, String walked, VarState writing) { }
     private final List<LentPlace> lentPlaces = new ArrayList<>();
     /** The fields that the guard of a taking match reads. A later arm may still need them. */
     private Set<VarState> guardedFields = Set.of();
@@ -10905,6 +10907,27 @@ public final class OwnershipChecker {
                         + "' while a loop runs over '" + lent.walked + lent.path + "'");
                 throw error(E_BORROW, "cannot " + action + " '" + root.debugName + path
                         + "' while a match reads its fields; use `match take!` to take them");
+            }
+        }
+    }
+
+    /** The receivers of places, which are read as a part of the whole place. */
+    private final Set<Ast.Expr> placeParts = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+
+    /** In a loop that lends each element for writing, the array is read only through the element. */
+    private void requireNotWalkedForWriting(Ast.Expr place, Scope scope) {
+        if (lentPlaces.isEmpty()) return;
+        if (place instanceof Ast.MemberExpr member) placeParts.add(member.receiver());
+        if (place instanceof Ast.IndexExpr indexed) placeParts.add(indexed.receiver());
+        if (placeParts.contains(place) || !(projectionBase(place) instanceof Ast.NameExpr base)) return;
+        VarState state = scope.lookup(base.name());
+        String path = placePath(place);
+        for (LentPlace lent : lentPlaces) {
+            if (state != null && lent.writing == state
+                    && ((lent.path + ".").startsWith(path + ".") || (path + ".").startsWith(lent.path + "."))) {
+                throw error(E_BORROW, "cannot read '" + base.name()
+                        + (path.length() > lent.path.length() ? lent.path : path) + "' while a loop lends the elements of '"
+                        + lent.walked + lent.path + "' for writing");
             }
         }
     }
@@ -10936,7 +10959,7 @@ public final class OwnershipChecker {
             field.kind = ValueKind.IMM_BORROW;
         }
         // A scalar or an ActorRef was copied out, so the arm no longer needs the value.
-        if (reads) lentPlaces.add(new LentPlace(ownershipRoot(source), placePath(subject), null));
+        if (reads) lentPlaces.add(new LentPlace(ownershipRoot(source), placePath(subject), null, null));
         return reads;
     }
 
@@ -12378,7 +12401,8 @@ public final class OwnershipChecker {
                 || kindOfType(element) == ValueKind.COPY
                 || !(projectionBase(loop.iterable()) instanceof Ast.NameExpr base)) return null;
         VarState state = scope.lookup(base.name());
-        return state == null ? null : new LentPlace(ownershipRoot(state), placePath(loop.iterable()), base.name());
+        return state == null ? null : new LentPlace(ownershipRoot(state), placePath(loop.iterable()), base.name(),
+                loop.mutableReferent() ? state : null);
     }
 
     private void requireUsable(VarState state, String name, boolean write) {
