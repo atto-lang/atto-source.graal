@@ -225,6 +225,16 @@ public final class TypeChecker {
     private final IdentityHashMap<Ast.Expr, Env> checkedAotBuiltinIntCallableScopes = new IdentityHashMap<>();
     // Only a fully checked value match may publish this narrow width witness.
     // The lexical environment identity prevents reuse in another checking scope.
+    /** What the last statement of each body of a try value must fit, and what it gave. */
+    private static final class TryValue {
+        private final Type expected;
+        private Type result;
+        private boolean first = true;
+        private String width;
+        private TryValue(Type expected) { this.expected = expected; }
+    }
+    private final IdentityHashMap<Ast.ExprStmt, TryValue> tryValues = new IdentityHashMap<>();
+
     private final IdentityHashMap<Ast.MatchExpr, Env> checkedIntMatchScopes =
             new IdentityHashMap<>();
     // Exact return-width evidence only after the actual linked call is checked.
@@ -846,7 +856,7 @@ public final class TypeChecker {
         program = lowerSealedActorState(program);
         rejectUnloweredCheckedEffects(program);
         NamedLifetimeSelectorProfile.check(program);
-        program = AnnotationExpander.expand(program);
+        program = AnnotationExpander.expand(dev.oreslang.compiler.FileConstants.expand(program));
         NamedLifetimeSelectorProfile.check(program);
         // Expansion can synthesize declarations; recheck before type or
         // structural projection can discard newly introduced effect rows.
@@ -978,7 +988,7 @@ public final class TypeChecker {
         rejectExtensions(program);
         rejectUnloweredCheckedEffects(program);
         NamedLifetimeSelectorProfile.check(program);
-        program = AnnotationExpander.expand(program);
+        program = AnnotationExpander.expand(dev.oreslang.compiler.FileConstants.expand(program));
         NamedLifetimeSelectorProfile.check(program);
         rejectUnloweredCheckedEffects(program);
         ReturnCleanupChecker.check(program);
@@ -1036,7 +1046,7 @@ public final class TypeChecker {
         java.util.Objects.requireNonNull(linkedFunctions, "linkedFunctions");
         rejectExtensions(source);
         rejectUnloweredCheckedEffects(source);
-        source = AnnotationExpander.expand(source);
+        source = AnnotationExpander.expand(dev.oreslang.compiler.FileConstants.expand(source));
         rejectUnloweredCheckedEffects(source);
         ReturnCleanupChecker.check(source);
         ThreadUseChecker.check(source);
@@ -1251,7 +1261,7 @@ public final class TypeChecker {
             rejectUnloweredCheckedInterfaceEffects(linked);
         }
         NamedLifetimeSelectorProfile.check(program);
-        program = AnnotationExpander.expand(program);
+        program = AnnotationExpander.expand(dev.oreslang.compiler.FileConstants.expand(program));
         NamedLifetimeSelectorProfile.check(program);
         // Expansion can synthesize declarations; recheck before type or
         // structural projection can discard newly introduced effect rows.
@@ -3363,7 +3373,10 @@ public final class TypeChecker {
                 || expr instanceof Ast.ChannelOpExpr
                 || expr instanceof Ast.DynamicSelectExpr
                 || expr instanceof Ast.SelectExpr
+                || expr instanceof Ast.TryExpr
                 || expr instanceof Ast.AssignExpr) return true;
+        if (expr instanceof Ast.RuntimeCallExpr read
+                && read.operation().equals(dev.oreslang.compiler.FileConstants.ENVIRONMENT)) return false;
         if (expr instanceof Ast.RuntimeCallExpr) {
             // All runtime intrinsics carry semantics beyond an ordinary
             // scalar expression. In particular rt fail may unwind after
@@ -5445,6 +5458,11 @@ public final class TypeChecker {
             return;
         }
         if (stmt instanceof Ast.ExprStmt expression) {
+            TryValue tryValue = tryValues.get(expression);
+            if (tryValue != null) {
+                checkTryResult(tryValue, expression.expression(), env, generics, self);
+                return;
+            }
             if ((expression.expression() instanceof Ast.SelectExpr selection
                     && selection.select().mode() == Ast.WaitMode.NONBLOCKING)
                     || (expression.expression() instanceof Ast.TaskExpr task
@@ -5801,7 +5819,12 @@ public final class TypeChecker {
                     element, loop.mutableReferent(),
                     "for-of binding '" + loop.bindingName() + "'");
             loopEnv.define(loop.bindingName(), element, loop.bindingKind());
-            boolean provedIntElement = freshInt && iterable instanceof ListType list && list.element() == Primitive.INT
+            // `val Array<int> chunk = ...` states the element width in the source.
+            Ast.TypeRef declaredArray = closedAotNominals && !loop.asyncIteration() && !loop.mutableReferent()
+                    && loop.bindingKind() == Ast.BindingKind.CONST ? strictSourceRef(loop.iterable(), env) : null;
+            boolean declaredInt = declaredArray != null && declaredArray.name().equals("Array")
+                    && declaredArray.arguments().equals(List.of(Ast.TypeRef.simple("int")));
+            boolean provedIntElement = (freshInt || declaredInt) && iterable instanceof ListType list && list.element() == Primitive.INT
                     && element == Primitive.INT;
             if (provedIntElement) loopEnv.defineStrictSourceType(loop.bindingName(), Ast.TypeRef.simple("int"));
             checkLoopBlock(loop.body(), loopEnv, generics, expectedReturn, self);
@@ -6071,6 +6094,7 @@ public final class TypeChecker {
                     || name.name().equals("network")
                     || name.name().equals("net")
                     || name.name().equals("http")
+                    || name.name().equals(Parser.ORIGIN_CLIENT)
                     || name.name().equals("env")) {
                 return new Named(name.name(), List.of());
             }
@@ -6884,6 +6908,9 @@ public final class TypeChecker {
                 // Runtime validates all 15 scalar fields and sends the result
                 // through a VM-owned Future; exact nominal types follow later.
                 return new Named("Future", List.of(new ListType(Unknown.INSTANCE)));
+            }
+            if (runtime.operation().equals(dev.oreslang.compiler.FileConstants.ENVIRONMENT)) {
+                return typeOf(new Ast.LiteralExpr(""), env, generics, self);
             }
             if (runtime.operation().equals("cooperate")) {
                 if (!runtime.arguments().isEmpty()) {
@@ -9246,6 +9273,7 @@ public final class TypeChecker {
                 }
                 Type actualArgument = expandedCallArgumentType(
                         argument, fn.parameters().get(i), env, generics, self);
+                if (isOriginClientCall(call) && headerPairs(actualArgument)) actualArgument = fn.parameters().get(i);
                 requireReadonlyCapabilityPreserved(
                         actualArgument,
                         fn.parameters().get(i),
@@ -10416,6 +10444,7 @@ public final class TypeChecker {
                 case IMMEDIATE -> new Named("Option", List.of(element));
             };
         }
+        if (expr instanceof Ast.TryExpr tried) return typeOfTry(tried, null, env, generics, self);
         if (expr instanceof Ast.MatchExpr valueMatch) {
             checkedIntMatchScopes.remove(valueMatch);
             Type subject = deref(typeOf(valueMatch.subject(), env, generics, self));
@@ -12109,7 +12138,65 @@ public final class TypeChecker {
                         || type.name().equals("Bytes"));
     }
 
+    /** Checks the try as a statement; its last statements report their types to one {@link TryValue}. */
+    private Type typeOfTry(Ast.TryExpr tried, Type expected, Env env, Set<String> generics, Type self) {
+        TryValue value = new TryValue(expected);
+        List<Ast.ExprStmt> results = tried.results();
+        if (results.isEmpty()) throw new IllegalArgumentException("E_TRY_VALUE: no body of this try gives a value");
+        Map<Env.Binding, Set<String>> before = env.initializationSnapshot();
+        int previousLoopDepth = loopDepth;
+        Env previousTypeScope = currentTypeScope;
+        results.forEach(result -> tryValues.put(result, value));
+        loopDepth = 0;
+        try {
+            checkStatementsInExistingScope(List.of(tried.attempt()), new Env(env), generics, Primitive.VOID, self);
+        } finally {
+            results.forEach(tryValues::remove);
+            loopDepth = previousLoopDepth;
+            currentTypeScope = previousTypeScope;
+            env.restoreInitialization(before);
+        }
+        if (value.width != null) env.checkedTryWidths.put(tried, value.width);
+        else env.checkedTryWidths.remove(tried);
+        return value.result;
+    }
+
+    private void checkTryResult(TryValue value, Ast.Expr expr, Env env, Set<String> generics, Type self) {
+        Type actual = value.expected == null ? typeOf(expr, env, generics, self)
+                : typeOfAgainstExpected(expr, value.expected, env, generics, self);
+        if (actual == Primitive.VOID || actual == Unknown.INSTANCE) {
+            throw new IllegalArgumentException(
+                    "E_TRY_VALUE: a try value needs a known value, not " + actual + "; write 'do try … end' for the statement");
+        }
+        if (value.expected != null) {
+            requireReadonlyCapabilityPreserved(actual, value.expected, "try value");
+            requireAssignable(actual, value.expected, "try value");
+        }
+        String width = strictNumericSource(expr, env);
+        if (value.first) {
+            value.result = actual;
+            value.width = width;
+        } else {
+            if (value.expected != null && !actual.equals(value.result)) {
+                value.result = value.expected;
+            } else {
+                if (!actual.equals(value.result)) {
+                    actual = widenLiteralForInference(actual);
+                    value.result = widenLiteralForInference(value.result);
+                }
+                requireReadonlyCapabilityPreserved(actual, value.result, "try value");
+                requireAssignable(actual, value.result, "try value");
+                requireAssignable(value.result, actual, "try value");
+            }
+            if (width == null || !width.equals(value.width)) value.width = null;
+        }
+        value.first = false;
+    }
+
     private Type typeOfAgainstExpected(Ast.Expr expr, Type expected, Env env, Set<String> generics, Type self) {
+        if (expr instanceof Ast.TryExpr tried && expected != null && !containsUnknown(expected)) {
+            return typeOfTry(tried, expected, env, generics, self);
+        }
         if (expected != null && expr instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr member
                 && Set.of("get_ready", "cancel_task").contains(member.member())) {
             Type receiver = deref(typeOf(member.receiver(), env, generics, self));
@@ -13766,11 +13853,25 @@ public final class TypeChecker {
             case "http" -> switch (name) {
                 case "handler" -> new Function(List.of(Primitive.STRING), new Named("HttpHandler", List.of()));
                 case "listen" -> new Function(List.of(Primitive.STRING, Primitive.INT, Primitive.INT, Primitive.INT, Primitive.INT), server);
+                case "listen_proxy" -> new Function(List.of(Primitive.STRING, Primitive.INT, Primitive.INT, Primitive.INT, Primitive.INT), server);
                 case "claim" -> new Function(List.of(Primitive.STRING), exchange);
                 case "response" -> new Function(List.of(Primitive.INT, Primitive.STRING, Primitive.STRING), new Named("HttpResponse", List.of()));
                 case "response_empty" -> new Function(List.of(Primitive.INT), new Named("HttpResponse", List.of()));
                 default -> null;
             };
+            case Parser.ORIGIN_CLIENT -> {
+                Type headers = new ListType(new Tuple(List.of(Primitive.STRING, Primitive.STRING), TupleKind.TUPLE));
+                Type response = new Named("Future", List.of(new Named("HttpClientResponse", List.of())));
+                yield switch (name) {
+                    case "configure_pool" -> new Function(List.of(Primitive.STRING, Primitive.INT, Primitive.INT,
+                            Primitive.INT, Primitive.INT, Primitive.INT),
+                            new Named("Result", List.of(Primitive.VOID, new Named("Error", List.of()))));
+                    case "request" -> new Function(List.of(Primitive.STRING, Primitive.STRING, headers), response);
+                    case "forward" -> new Function(List.of(new Borrow(exchange, false), Primitive.STRING,
+                            Primitive.STRING, headers, Primitive.INT), response);
+                    default -> null;
+                };
+            }
             case "HttpHandler" -> switch (name) {
                 case "isolated" -> Primitive.BOOL;
                 case "created", "reused" -> Primitive.INT;
@@ -13853,6 +13954,11 @@ public final class TypeChecker {
                 case "respond" -> new Function(List.of(Primitive.INT, Primitive.STRING, Primitive.STRING), voidFuture);
                 case "respond_response" -> new Function(List.of(new Named("HttpResponse", List.of())), voidFuture);
                 case "start" -> new Function(List.of(Primitive.INT, Primitive.STRING), voidFuture);
+                case "relay" -> new Function(List.of(Primitive.INT, Primitive.STRING,
+                        new Named("HttpClientBody", List.of()), Primitive.INT), voidFuture);
+                case "relay_response" -> new Function(
+                        List.of(new Named("HttpClientResponse", List.of()), Primitive.INT), voidFuture);
+                case "tunnel" -> new Function(List.of(Primitive.STRING, Primitive.INT), voidFuture);
                 case "write" -> new Function(List.of(Primitive.STRING), voidFuture);
                 case "finish" -> new Function(List.of(), voidFuture);
                 case "abort" -> new Function(List.of(), Primitive.VOID);
@@ -15969,7 +16075,8 @@ public final class TypeChecker {
      */
     private static boolean hasSuspendingSumCallbackSyntax(Ast.Expr expr) {
         if (expr instanceof Ast.AwaitExpr || expr instanceof Ast.ChannelOpExpr
-                || expr instanceof Ast.DynamicSelectExpr || expr instanceof Ast.SelectExpr) return true;
+                || expr instanceof Ast.DynamicSelectExpr || expr instanceof Ast.SelectExpr
+                || expr instanceof Ast.TryExpr) return true; // its statements are not audited here
         if (expr instanceof Ast.LiteralExpr || expr instanceof Ast.NameExpr) return false;
         if (expr instanceof Ast.BinaryExpr binary)
             return hasSuspendingSumCallbackSyntax(binary.left())
@@ -17605,6 +17712,18 @@ public final class TypeChecker {
     }
 
     /** One proven sized operand is enough: both sides have the same type. */
+    /** The plain synchronous function that `module.name(...)` calls, or null. */
+    private Ast.FunctionDecl importedModuleTarget(Ast.CallExpr call, Env env) {
+        if (call.origin() != Ast.CallOrigin.DIRECT || call.typeArgumentsPresent()
+                || !(call.callee() instanceof Ast.MemberExpr member)
+                || !(member.receiver() instanceof Ast.NameExpr module)
+                || env.lookup(module.name()) != null || !modules.containsKey(module.name())) return null;
+        Ast.FunctionDecl target = findQualifiedFunction(
+                module.name() + "." + member.member(), call.arguments().size());
+        return target == null || !target.genericParameters().isEmpty() || target.async()
+                || target.generator() || target.trapped() ? null : target;
+    }
+
     private String strictNumericSource(Ast.Expr expr, Env env) {
         while (extensionCalls.containsKey(expr)) expr = extensionCalls.get(expr);
         if (closedAotNominals && expr instanceof Ast.RuntimeCallExpr transfer
@@ -17633,6 +17752,11 @@ public final class TypeChecker {
         }
         Ast.TypeRef declared = strictSourceRef(expr, env);
         if (declared != null) return strictNumericName(declared);
+        if (closedAotNominals && expr instanceof Ast.CallExpr call) {
+            // `policy.status(target)`: the imported function declares its result width.
+            Ast.FunctionDecl target = importedModuleTarget(call, env);
+            if (target != null && target.returnType() != null) return strictNumericName(target.returnType());
+        }
         if (expr instanceof Ast.UnaryExpr unary
                 && Set.of("+", "-", "~").contains(unary.operator())) {
             return strictNumericSource(unary.operand(), env);
@@ -17663,6 +17787,8 @@ public final class TypeChecker {
         // Conservative literal and direct tagged-payload match join proof. Do not consult the outer
         // environment for a name declared or shadowed by an arm pattern/prefix.
         // Explicit result annotations alone cannot prove exact numeric width.
+        // Each body proved its width where its names are known.
+        if (expr instanceof Ast.TryExpr tried) return env.checkedTryWidths.get(tried);
         if (expr instanceof Ast.MatchExpr match) {
             String checkedLocal = env.checkedLocalMatchWidths.get(match);
             if (checkedLocal != null) return checkedLocal;
@@ -21516,6 +21642,24 @@ public final class TypeChecker {
                 && iface.parents().stream().allMatch(parent -> hasOnlyMethods(findInterface(parent.name()), seen));
     }
 
+    private static boolean isOriginClientCall(Ast.CallExpr call) {
+        return call.callee() instanceof Ast.MemberExpr member && member.receiver() instanceof Ast.NameExpr owner
+                && owner.name().equals(Parser.ORIGIN_CLIENT);
+    }
+
+    /**
+     * An array of string pairs, whatever literal types its elements were inferred
+     * with. The origin client only reads its headers, and reads them before it
+     * returns, so it needs no invariant element type.
+     */
+    private static boolean headerPairs(Type type) {
+        if (!(type instanceof ListType list)) return false;
+        List<Type> options = list.element() instanceof Union union ? List.copyOf(union.options()) : List.of(list.element());
+        return options.stream().allMatch(option -> option instanceof Tuple pair && pair.kind() == TupleKind.TUPLE
+                && pair.elements().size() == 2
+                && pair.elements().stream().allMatch(text -> text == Primitive.STRING || text instanceof StringLiteral));
+    }
+
     private boolean assignable(Type actual, Type expected) {
         // Any is the open top type for owned values (borrows never widen to Any).
         if (isAnyTop(expected) && !(actual instanceof Borrow)) return true;
@@ -22249,6 +22393,7 @@ public final class TypeChecker {
         private final Map<String, Binding> bindings = new HashMap<>();
         // Successful match checks only; scoped to the exact checking environment and AST.
         private final IdentityHashMap<Ast.MatchExpr, String> checkedLocalMatchWidths = new IdentityHashMap<>();
+        private final IdentityHashMap<Ast.TryExpr, String> checkedTryWidths = new IdentityHashMap<>();
         // Strict-only source spellings, kept separate from legacy erasure types.
         private final Map<String, Ast.TypeRef> strictSourceTypes = new HashMap<>();
         private void defineStrictSourceType(String name, Ast.TypeRef source) {
