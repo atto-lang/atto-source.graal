@@ -105,6 +105,11 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
                   owner TEXT NOT NULL, epoch INTEGER NOT NULL CHECK(epoch > 0),
                   PRIMARY KEY(tenant, workflow, run, shard))""");
         execute("""
+                CREATE TABLE IF NOT EXISTS durable_actor_claims (
+                  tenant TEXT NOT NULL, workflow TEXT NOT NULL, run TEXT NOT NULL, node TEXT NOT NULL,
+                  actor_epoch INTEGER NOT NULL, shard INTEGER NOT NULL, owner TEXT NOT NULL, shard_epoch INTEGER NOT NULL,
+                  PRIMARY KEY(tenant, workflow, run, node))""");
+        execute("""
                 CREATE TABLE IF NOT EXISTS durable_state_schemas (
                   code_generation TEXT PRIMARY KEY, descriptor TEXT NOT NULL)""");
     }
@@ -251,7 +256,12 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
         return transaction(() -> {
             if (!holdsNow(a.tenantId(), a.workflowId(), a.runId(), claim))
                 throw new IllegalStateException("another process has shard " + claim.shard());
-            return activateNow(a);
+            Activation active = activateNow(a);
+            change("INSERT OR REPLACE INTO durable_actor_claims "
+                    + "(tenant,workflow,run,node,actor_epoch,shard,owner,shard_epoch) VALUES (?,?,?,?,?,?,?,?)",
+                    a.tenantId(), a.workflowId(), a.runId(), a.nodeId(), active.epoch(),
+                    (long) claim.shard(), claim.process(), claim.epoch());
+            return active;
         });
     }
 
@@ -342,6 +352,7 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
                         || !r.getString(5).equals(turn.convertedFrom() == null ? next.codeGeneration() : turn.convertedFrom()))
                     throw new IllegalStateException("snapshot migration required");
             }
+            requireShard(a, turn.epoch());
             List<Inbound> oldest = pending(a, 1);
             if (oldest.isEmpty() || !oldest.get(0).deliveryId().equals(turn.consumedDeliveryId()))
                 throw new IllegalStateException("not the oldest pending delivery: " + turn.consumedDeliveryId());
@@ -592,7 +603,22 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
         });
     }
 
+    // Bind the key epoch to its original shard claim, even before a new owner
+    // has read this key. A subsequent local activation has a different epoch.
+    // Run inside the same SQLite transaction as the guarded operation.
+    private void requireShard(Address a, long epoch) throws SQLException {
+        if (!rows("""
+                SELECT 1 FROM durable_actor_claims c
+                WHERE tenant=? AND workflow=? AND run=? AND node=? AND actor_epoch=?
+                AND NOT EXISTS (SELECT 1 FROM durable_shards s
+                  WHERE s.tenant=c.tenant AND s.workflow=c.workflow AND s.run=c.run
+                    AND s.shard=c.shard AND s.owner=c.owner AND s.epoch=c.shard_epoch)""",
+                r -> true, a.tenantId(), a.workflowId(), a.runId(), a.nodeId(), epoch).isEmpty())
+            throw stale(a, epoch);
+    }
+
     private void requireActive(Address a, long epoch) throws SQLException {
+        requireShard(a, epoch);
         try (PreparedStatement q = prepare("SELECT 1 FROM durable_actors WHERE " + KEY + " AND epoch=? AND active=1", a)) {
             q.setLong(5, epoch);
             try (ResultSet r = q.executeQuery()) {
