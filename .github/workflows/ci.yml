@@ -409,6 +409,24 @@ jobs:
           set -euo pipefail
           timeout 180s mvn -B -ntp -Dpolyglot.engine.IsolateLibrary="${{ steps.isolate.outputs.path }}" -DskipTests exec:java -Dexec.args="--strict-isolate --mode=hybrid --platform=linux examples/strict-timer.atto" | tee /tmp/ores-strict-timer.out
           grep -x "5" /tmp/ores-strict-timer.out
+      - name: Clean up after a main that fails in a strict isolate
+        run: |
+          set -euo pipefail
+          cat > /tmp/strict-main-fails.atto <<'ATTO'
+          pub susp fnc main(): int {
+            susp defer { await process.sleep_async(5); stdio.println("cleaned"); };
+            await process.sleep_async(5);
+            if 1 == 1 do throw! new Error("asked"); fi
+            return 1;
+          }
+          ATTO
+          if timeout 180s mvn -B -ntp -Dpolyglot.engine.IsolateLibrary="${{ steps.isolate.outputs.path }}" -DskipTests exec:java -Dexec.args="--strict-isolate --mode=hybrid --platform=linux /tmp/strict-main-fails.atto" >/tmp/ores-strict-main-fails.out 2>&1; then
+            echo "a failing main ended with status 0" >&2
+            exit 1
+          fi
+          cat /tmp/ores-strict-main-fails.out
+          grep -x "cleaned" /tmp/ores-strict-main-fails.out
+          grep "^oreslang: .*asked$" /tmp/ores-strict-main-fails.out
       - name: Reject JVM JIT mode inside the native polyglot isolate
         shell: bash
         run: |
