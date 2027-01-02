@@ -49,6 +49,7 @@ import dev.oreslang.runtime.SourceCooperationQuantum;
 import dev.oreslang.runtime.SourceActorPubSub;
 import dev.oreslang.runtime.OresFutures;
 import dev.oreslang.runtime.SharedCodeImageStore;
+import dev.oreslang.runtime.StepUndo;
 import dev.oreslang.runtime.GeneratorRuntime;
 import dev.oreslang.runtime.Utf8StringAbi;
 import dev.oreslang.types.NumericValueEquality;
@@ -300,7 +301,7 @@ public final class OresEvalRootNode extends RootNode {
      * columns, and reading an element gives a view of its row.</p>
      */
     private static final class NativeAttoSequence extends java.util.AbstractList<Object>
-            implements java.util.RandomAccess {
+            implements java.util.RandomAccess, StepUndo.Part {
         private final String kind;
         private final ArrayList<Object> items = new ArrayList<>();
         /** Set by the first object of an inverted class; then {@link #items} stays empty. */
@@ -308,6 +309,9 @@ public final class OresEvalRootNode extends RootNode {
         /** Says which class the rows have, and which evaluator and actor own them. */
         private OresObject rowOwner;
         private int reserved;
+        private StepUndo undo;
+        /** {@link #items} before the running step of its actor, or null if that has changed none. */
+        private StepUndo.Positions before;
         // Positive values are active read-loan counts; -1 is an active writer.
         // This is nonparking metadata admission, not a host-language lock.
         private final AtomicInteger accessState = new AtomicInteger();
@@ -374,6 +378,29 @@ public final class OresEvalRootNode extends RootNode {
             }
         }
 
+        /** Rows record their own changes. */
+        private void changing(int from, int to) {
+            if (undo == null || rows != null) return;
+            if (before == null) {
+                undo.firstChange(this);
+                before = new StepUndo.Positions(items.size());
+            }
+            before.changing(from, to, items.size(), items::get);
+        }
+
+        @Override public StepUndo undoneBy() { return undo; }
+        @Override public void undoneBy(StepUndo undo) {
+            this.undo = undo;
+            before = null;
+        }
+        @Override public Iterable<?> parts() { return rows == null ? items : List.of(rows); }
+        @Override public void commitStep() { before = null; }
+        @Override public void rollbackStep() {
+            StepUndo.restore(items, before);
+            before = null;
+            modCount++;
+        }
+
         // No comparator callbacks or backing-array replacement. Validate the
         // complete bounded domain under a single nonparking writer admission.
         private void sortSignedI64(boolean descending) {
@@ -390,6 +417,7 @@ public final class OresEvalRootNode extends RootNode {
                         throw new IllegalArgumentException("bounded sort requires signed integer elements");
                     }
                 }
+                changing(0, n);
                 for (int pass = 1; pass < n; pass++) {
                     for (int j = 0; j < n - pass; j++) {
                         Object left = items.get(j), right = items.get(j + 1);
@@ -427,6 +455,7 @@ public final class OresEvalRootNode extends RootNode {
                 rows = new dev.oreslang.runtime.InvertedRows(
                         rowOwner.klass.fields().stream().map(Ast.FieldDecl::name).toList());
                 rows.reserve(reserved);
+                if (undo != null) undo.adopt(rows);
                 rowOwner = new OresObject(rowOwner.owner, rowOwner.klass, Map.of());
             }
             if (!inverted || ((OresObject) item).klass != rowOwner.klass) throw new IllegalStateException(
@@ -462,8 +491,11 @@ public final class OresEvalRootNode extends RootNode {
             acquireWrite();
             try {
                 Map<String, Object> fields = rowFields(item);
-                if (fields == null) items.add(index, item);
-                else rows.insert(index, fields);
+                if (fields == null) {
+                    changing(index, items.size());
+                    if (undo != null) undo.adopt(item);
+                    items.add(index, item);
+                } else rows.insert(index, fields);
                 modCount++;
             } finally { releaseWrite(); }
         }
@@ -471,7 +503,12 @@ public final class OresEvalRootNode extends RootNode {
         @Override public Object set(int index, Object item) {
             acquireWrite();
             try {
-                if (rows == null) return items.set(index, item);
+                if (rows == null) {
+                    Objects.checkIndex(index, items.size());
+                    changing(index, index + 1);
+                    if (undo != null) undo.adopt(item);
+                    return items.set(index, item);
+                }
                 Object old = snapshot(index);
                 rows.replace(index, rowFields(item));
                 return old;
@@ -482,8 +519,11 @@ public final class OresEvalRootNode extends RootNode {
             acquireWrite();
             try {
                 Object old;
-                if (rows == null) old = items.remove(index);
-                else {
+                if (rows == null) {
+                    Objects.checkIndex(index, items.size());
+                    changing(index, items.size());
+                    old = items.remove(index);
+                } else {
                     old = snapshot(index);
                     rows.remove(index);
                 }
@@ -495,6 +535,7 @@ public final class OresEvalRootNode extends RootNode {
         @Override public void clear() {
             acquireWrite();
             try {
+                changing(0, items.size());
                 items.clear();
                 if (rows != null) rows.clear();
                 modCount++;
@@ -1784,26 +1825,26 @@ public final class OresEvalRootNode extends RootNode {
             return startActor(actorTypeName, actorContext, List.of(), inputs);
         }
 
-        /** The state of one incarnation between two: every value is immutable, so nothing of the old one stays reachable. */
+        /** The state of one incarnation between two. A failed step has been undone in every value that can change. */
         private record CommittedState(Map<String, Object> fields, Map<String, Object> sealed, Map<String, Object> owned) { }
 
         @Override
         public Object committedState(String actorTypeName, ActorRuntime.ActorOwnedGuestState rawState) {
-            OresObject object = ((SourceActorState) rawState).object();
+            SourceActorState state = (SourceActorState) rawState;
+            OresObject object = state.object();
             CommittedState committed = new CommittedState(new LinkedHashMap<>(object.fields),
                     object.sealed == null ? Map.of() : object.sealed.values(),
                     object.ownedState == null ? Map.of() : object.ownedState.values());
             for (Map<String, Object> part : List.of(committed.fields(), committed.owned())) {
-                // A step can change the inside of any other value, and that is not undone.
-                if (!part.values().stream().allMatch(value -> immutableStateValue(value, 0))) return null;
+                // A step can change the inside of any other value, such as a channel, and that is not undone.
+                if (!part.values().stream().allMatch(value -> state.undo().covers(value, Evaluator::immutableStateValue))) return null;
             }
             return committed;
         }
 
-        private static boolean immutableStateValue(Object value, int depth) {
+        private static boolean immutableStateValue(Object value) {
             if (value instanceof ActorRuntime.ActorRef<?>) return true;
-            if (depth < 16 && value instanceof OptionValue option)
-                return !option.present() || immutableStateValue(option.value(), depth + 1);
+            if (value instanceof StepUndo.Part) return false;
             return new ActorStateValueCodec().encode(value) != null;
         }
 
@@ -11254,7 +11295,7 @@ public final class OresEvalRootNode extends RootNode {
                                     + " does not contain statically admitted field "
                                     + staticClass.name() + "." + fieldName);
                 }
-                object.fields.put(fieldName, value);
+                object.setField(fieldName, value);
                 return value;
             }
             if (receiver instanceof MutableStructValue rawStruct) {
@@ -11327,7 +11368,7 @@ public final class OresEvalRootNode extends RootNode {
                                         + "." + member.member()
                                         + "' is immutable");
                     }
-                    object.fields.put(member.member(), value);
+                    object.setField(member.member(), value);
                     return value;
                 }
                 if (receiver instanceof MutableStructValue rawRecord) {
@@ -14866,7 +14907,7 @@ public final class OresEvalRootNode extends RootNode {
                             throw new IllegalArgumentException("field '" + object.klass.name() + "."
                                     + target.member() + "' is immutable");
                         }
-                        object.fields.put(target.member(), value);
+                        object.setField(target.member(), value);
                         return value;
                     }
                     // Concrete inferred/explicit structs use this mutable owned-map path.
@@ -20834,9 +20875,32 @@ public final class OresEvalRootNode extends RootNode {
      */
     /** Runtime tag for closed mutable struct values; never conflated with generic maps. */
     private static final class MutableStructValue
-            extends LinkedHashMap<String, Object> {
+            extends LinkedHashMap<String, Object> implements StepUndo.Part {
+        private StepUndo undo;
+        private Map<String, Object> before;
         private MutableStructValue(Map<String, Object> initial) {
             super(initial);
+        }
+        @Override public Object put(String name, Object value) {
+            if (undo != null) {
+                if (before == null) {
+                    undo.firstChange(this);
+                    before = new LinkedHashMap<>(this);
+                }
+                undo.adopt(value);
+            }
+            return super.put(name, value);
+        }
+        @Override public StepUndo undoneBy() { return undo; }
+        @Override public void undoneBy(StepUndo undo) {
+            this.undo = undo;
+            before = null;
+        }
+        @Override public Iterable<?> parts() { return values(); }
+        @Override public void commitStep() { before = null; }
+        @Override public void rollbackStep() {
+            for (var field : before.entrySet()) super.put(field.getKey(), field.getValue());
+            before = null;
         }
     }
 
@@ -20868,8 +20932,28 @@ public final class OresEvalRootNode extends RootNode {
             ActorRuntime.ActorId ownerActorId,
             String actorTypeName,
             OresObject object,
+            StepUndo undo,
             WaitingStart start)
             implements ActorRuntime.ActorOwnedGuestState {
+        private SourceActorState(ActorRuntime.ActorId ownerActorId, String actorTypeName, OresObject object) {
+            this(ownerActorId, actorTypeName, object, null);
+        }
+
+        private SourceActorState(ActorRuntime.ActorId ownerActorId, String actorTypeName, OresObject object, WaitingStart start) {
+            this(ownerActorId, actorTypeName, object, new StepUndo(SourceActorState::immutableParts), start);
+        }
+
+        private static Iterable<?> immutableParts(Object value) {
+            return switch (value) {
+                case TupleList tuple -> tuple;
+                case OptionValue option -> option.sharedStateChildren();
+                case ResultValue result -> result.sharedStateChildren();
+                case NominalEnumValue made -> made.sharedStateChildren();
+                case ReadonlyRecordValue made -> made.sharedStateChildren();
+                default -> null;
+            };
+        }
+
         private SourceActorState {
             Objects.requireNonNull(ownerActorId, "ownerActorId");
             if (actorTypeName == null || actorTypeName.isBlank()) {
@@ -20877,10 +20961,6 @@ public final class OresEvalRootNode extends RootNode {
                         "source actor type name cannot be blank");
             }
             Objects.requireNonNull(object, "object");
-        }
-
-        private SourceActorState(ActorRuntime.ActorId ownerActorId, String actorTypeName, OresObject object) {
-            this(ownerActorId, actorTypeName, object, null);
         }
 
         @Override public boolean terminalRequestFailure() {
@@ -20898,12 +20978,13 @@ public final class OresEvalRootNode extends RootNode {
         @Override public dev.oreslang.runtime.SealedOwnedState sealedOwnedState() { return object.ownedState; }
         @Override public boolean trackSteps() {
             if (object.sealed != null) object.sealed.trackSteps();
-            if (object.ownedState != null) object.ownedState.trackSteps();
-            if (object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps fields) fields.trackSteps();
+            if (object.ownedState != null) object.ownedState.trackSteps(undo);
+            if (object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps fields) fields.trackSteps(undo);
             return object.fields.isEmpty() || object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps;
         }
         @Override public boolean stepChanged() {
-            return object.sealed != null && object.sealed.stepChanged()
+            return undo.stepChanged()
+                    || object.sealed != null && object.sealed.stepChanged()
                     || object.ownedState != null && object.ownedState.stepChanged()
                     || object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps fields && fields.stepChanged();
         }
@@ -20911,11 +20992,13 @@ public final class OresEvalRootNode extends RootNode {
             if (object.sealed != null) object.sealed.commitStep();
             if (object.ownedState != null) object.ownedState.commitStep();
             if (object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps fields) fields.commitStep();
+            undo.commit();
         }
         @Override public void rollbackStep() {
             if (object.sealed != null) object.sealed.rollbackStep();
             if (object.ownedState != null) object.ownedState.rollbackStep();
             if (object.fields instanceof dev.oreslang.runtime.AttoActorStateSteps fields) fields.rollbackStep();
+            undo.rollback();
         }
         @Override public void releaseState() {
             if (object.sealed != null) object.sealed.close();
@@ -20930,7 +21013,7 @@ public final class OresEvalRootNode extends RootNode {
         private FrozenSharedOwner(OresObject payload) { this.payload = payload; }
     }
 
-    private static final class OresObject implements OresMutex.SharedState {
+    private static final class OresObject implements OresMutex.SharedState, StepUndo.Part {
         private final Evaluator owner;
         private final Object allocationActorDomain;
         private final Ast.ClassDecl klass;
@@ -20939,6 +21022,9 @@ public final class OresEvalRootNode extends RootNode {
         private dev.oreslang.runtime.SealedOwnedState ownedState;
         /** Minted only by HttpDispatchSnapshot after recursively freezing configuration. */
         private final boolean httpDispatchSnapshot;
+        private StepUndo undo;
+        /** The fields before the running step of its actor, or null if that has changed none. */
+        private Map<String, Object> before;
         private OresObject(Evaluator owner, Ast.ClassDecl klass, Map<String,Object> fields) {
             this(owner, klass, fields, false);
         }
@@ -20957,6 +21043,29 @@ public final class OresEvalRootNode extends RootNode {
             this.klass = rowOwner.klass;
             this.fields = row;
             this.httpDispatchSnapshot = false;
+        }
+        /** A change of a field after construction. */
+        private void setField(String name, Object value) {
+            if (undo == null || before != null) {
+                fields.put(name, value);
+            } else {
+                Map<String, Object> old = new LinkedHashMap<>(fields);
+                fields.put(name, value); // may refuse
+                undo.firstChange(this);
+                before = old;
+            }
+            if (undo != null) undo.adopt(value);
+        }
+        @Override public StepUndo undoneBy() { return undo; }
+        @Override public void undoneBy(StepUndo undo) {
+            this.undo = undo;
+            before = null;
+        }
+        @Override public Iterable<?> parts() { return fields.values(); }
+        @Override public void commitStep() { before = null; }
+        @Override public void rollbackStep() {
+            fields.putAll(before);
+            before = null;
         }
         private boolean inAllocationDomain(OresContext context) {
             return owner.context == context && allocationActorDomain == ActorRuntime.currentActorExecutionDomain();
