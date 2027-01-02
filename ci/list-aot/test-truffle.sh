@@ -9,7 +9,7 @@ run() {
     java --enable-native-access=ALL-UNNAMED -cp "$classes" "$@"
 }
 main=dev.oreslang.launcher.OresMain
-cases=(ci/list-aot/cases/{LC01,LC02,LC03,LC04,LC05,LC06,LC07,flags,filter,empty_flags,pairs,shadow,nested,inferred,ownership,moved_empty,reversed}.atto ci/list-aot/LC30.atto)
+cases=(ci/list-aot/cases/{LC01,LC02,LC03,LC04,LC05,LC06,LC07,flags,filter,empty_flags,pairs,shadow,nested,inferred,ownership,moved_empty,reversed}.atto ci/list-aot/LC30.atto ci/list-aot/LC31.atto)
 run dev.oreslang.parser.ListComprehensionParserV1Test
 run dev.oreslang.nodes.ListGuestFrameTest "${cases[@]}"
 run dev.oreslang.nodes.ListGuestRootTest "${cases[@]}"
@@ -36,6 +36,8 @@ reject() {
     grep -F "$2" "$dir/err"
 }
 reject ci/list-aot/LC29.atto E_LIST_EMPTY_SOURCE
+reject ci/list-aot/LC16.atto E_LIST_BORROW_ESCAPE
+reject ci/list-aot/LC32.atto E_BANG_KEYWORD_WHITESPACE
 ln -s "$PWD/ci/list-aot/cases/pairs.atto" "$dir/link.atto"
 reject "$dir/link.atto" non-symlink
 truncate -s 131073 "$dir/large.atto"
