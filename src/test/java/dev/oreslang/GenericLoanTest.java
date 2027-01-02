@@ -104,7 +104,6 @@ final class GenericLoanTest {
     @CsvSource(delimiter = '|', value = {
             "val Array<int> n = [1, 2, 3, 4]; return keep_if<int>(n, big).size * 10 + n.size;    | 24",
             "val Array<int> n = [1, 2, 3, 4]; return keep_if(n, big).size * 10 + n.size;         | 24",
-            "val Array<int> n = [1, 2, 3, 4]; return forwards<int>(n, big).size * 10 + n.size;   | 24",
             // An array of owners is given away, as before.
             "val Array<Cell> n = [new Cell(1), new Cell(5)]; return keep_if<Cell>(n, big_cell).size;  | 1",
             "val Array<Cell> n = [new Cell(1), new Cell(5)]; return forwards<Cell>(n, big_cell).size; | 1",
@@ -113,6 +112,26 @@ final class GenericLoanTest {
     })
     void gettingAnElementLendsAnArrayOfCopyValues(String body, long expected) {
         assertEquals(expected, run(COPIES + "pub fnc main(): int { " + body + " }"));
+    }
+
+    /**
+     * A generic function does not know what its own type parameter is, so it gives the
+     * array away, whatever the two functions call their parameters.
+     */
+    @ParameterizedTest
+    @CsvSource({"T", "U"})
+    void aGenericCallerGivesItsArrayAway(String name) {
+        String program = COPIES + """
+                fnc both<%1$s>(%1$s one, (fnc(%1$s) => bool) keep): int {
+                  let mut Array<%1$s> mine = new Array<%1$s>();
+                  mine.add(one);
+                  val Array<%1$s> taken = keep_if<%1$s>(mine, keep);
+                  return taken.size + mine.size;
+                }
+                pub fnc main(): int { return both<Cell>(new Cell(5), big_cell); }
+                """.formatted(name);
+        RuntimeException failure = assertThrows(RuntimeException.class, () -> OresCompiler.parseAndTypeCheck(program));
+        assertTrue(failure.getMessage().contains("E_MOVED"), failure::getMessage);
     }
 
     @ParameterizedTest

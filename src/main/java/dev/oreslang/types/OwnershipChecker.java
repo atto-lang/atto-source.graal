@@ -12194,7 +12194,7 @@ public final class OwnershipChecker {
                     // Equal-looking formals in separate functions may have different
                     // inferred ownership decisions; value fallback cannot distinguish them.
                     Ast.TypeRef type = substituteType(param.type(), bindings);
-                    if (type.equals(param.type())) return param;
+                    if (type.equals(param.type()) && !copyingLoans.contains(effectiveParam(param))) return param;
                     return specializedLoan(param, bindings, type);
                 })
                 .toList();
