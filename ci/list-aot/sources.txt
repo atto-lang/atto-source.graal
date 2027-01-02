@@ -19,7 +19,6 @@ parser/FlatMachineTable.java
 parser/GroupedSpawnOptions.java
 parser/Lexer.java
 parser/ListAot.java
-parser/LocalConstantPair.java
 parser/Parser.java
 parser/PipeTemplateText.java
 parser/PlacementSyntax.java
