@@ -1059,7 +1059,7 @@ public final class LinkedProgramRunner {
         }
     }
 
-    private static String unitId(Path path) {
+    public static String unitId(Path path) {
         return path.toAbsolutePath().normalize().toString().replace('\\', '/');
     }
 }
