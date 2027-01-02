@@ -4360,6 +4360,8 @@ public final class Parser {
                     boolean scalar = dev.oreslang.runtime.SealedOwnedState.scalar(type);
                     if (!scalar && prefix.durable())
                         throw error(previous(), "E_NON_PERSISTABLE_STATE: the state of a durable actor holds int, bool and String fields");
+                    if (type.name().equals("ProtocolHandle"))
+                        throw error(previous(), "E_PROTOCOL_HANDLE: a protocol handle cannot be stored in actor state");
                     if (!scalar && !dev.oreslang.runtime.SealedOwnedState.slotShape(type))
                         throw error(previous(), "sealed actor state requires scalar int/bool/String fields or checked owned nominal slots");
                     String fieldName = consume(IDENT, "expected sealed actor state field name").lexeme();
