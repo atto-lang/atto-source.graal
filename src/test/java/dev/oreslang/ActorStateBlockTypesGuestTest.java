@@ -304,7 +304,7 @@ final class ActorStateBlockTypesGuestTest {
                   }
                 end
                 pub fnc main(): int { return 0; }
-                """, "a synchronous tear_down");
+                """, "tear_down cannot await");
     }
 
     @Test void anArrayIsNotLentToTheState() {
