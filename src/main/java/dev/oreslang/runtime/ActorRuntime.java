@@ -4262,6 +4262,9 @@ public final class ActorRuntime implements AutoCloseable {
          */
         default boolean serialReceive() { return false; }
 
+        /** A failed unary step consumes the only continuation of this actor. */
+        default boolean terminalRequestFailure() { return false; }
+
         /** Only compiler-proven stateless or sealed-state source actors qualify. */
         default boolean reentrantSourceReceive() { return false; }
 
@@ -14873,6 +14876,14 @@ public final class ActorRuntime implements AutoCloseable {
             if (!programActor || actorFailureKind(failure) != ActorFailureKind.FAILURE
                     || refusedByProgramEnd(failure)) return false;
             if (failedInCleanup(failure)) return true;
+            // The normal fail/STOP path fences admission, discards the staged
+            // reply and settles its receipt only after stopping. Never enqueue
+            // a fresh incarnation that no longer has a live protocol handle.
+            if (codeActorState != null && codeActorState.terminalRequestFailure()) {
+                synchronized (lifecycleLock) {
+                    if (crashedReply != null) return false;
+                }
+            }
             long now = System.nanoTime();
             while (!failures.isEmpty() && now - failures.peekFirst() > RESTART_WINDOW_NANOS) failures.removeFirst();
             // A failed start is not repeated. Nor is a pipe stage: its message
