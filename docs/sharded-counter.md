@@ -1,26 +1,63 @@
-# Sharded counters on the Java backend
+# Truffle execution of shared sharded counters
 
-Use `ShardedCounter<int>` for signed 64-bit counts or `ShardedCounter<float>` for binary64 measurements that are updated frequently and read infrequently. Construction starts the counter at zero. Tasks in the same Atto context can share its handle through task capture. Creating the counter and calling its methods requires the `SHARED_MEMORY` capability.
+The [shared Atto contract](https://github.com/atto-lang/atto-common-source/blob/117434497c7410db6d7dd420029e76ea0de691b3/docs/SHARDED_COUNTER.md)
+owns construction policy, wrapping arithmetic and reduction. Truffle runs
+the pinned `atto.std/sharded_counter` and `atto.core/counter_math` modules.
+The [growth example](../tests/atto_libraries/std_sharded_counter_growth.atto)
+prints `7|7|18|8`. The [unsigned example](../tests/atto_libraries/std_sharded_counter_u64.atto)
+shows typed deltas and reduction modulo 2^64.
 
-```atto
-pub async fnc main(): void {
-  val requests = new ShardedCounter<int>(4);
-  val Future<void> worker = cpu task {
-    requests.add(42);
-    return;
-  };
-  requests.add(1);
-  await worker;
-  requests.set_parallelism(1);
-  stdio.stdout.write(requests.value());
-  return;
-}
+The no-argument constructor follows the native or locality carrier pool on
+the executing worker. Outside these pools it starts with the available
+processor count capped at 4096 and selects by thread ID. Workers can share
+a cell. An explicit resize fixes the active width and leaves all previously
+allocated cells readable. Concurrent reads can combine observations from
+different instants. Await writers for the final total.
+
+Construction and counter operations require `SHARED_MEMORY`. CPU tasks
+can capture a shared handle. Actor mailbox transport is rejected.
+
+Run the guest and routing tests with
+
+```sh
+mvn -Dores.runtime.carriers=native -Dtest=AttoLibrariesV1Test,ShardedCounterGuestTest,ShardedCounterCarrierTest test
 ```
 
-The active shard count defaults to the JVM's available processor count at construction, capped at 4096. Pass an explicit count to the constructor or use `set_parallelism` to change it later. Both take values from 1 through 4096. The executing Java thread maps to one active shard by thread ID. The JVM may schedule that thread on different physical CPUs, and threads may share a shard. Resizing publishes a layout that retains every allocated shard and its count. An update already in flight can finish on its old shard.
+The standalone JVM and Native Image compilation path lives in
+[atto-source.java](https://github.com/atto-lang/atto-source.java).
 
-`add` updates one padded atomic cell. `value` walks every shard ever allocated by the counter, including inactive shards. While writes are in flight, `value` can combine readings from different moments. After writers finish and the reader synchronizes with them, it includes all completed writes. Use task joins or another synchronization primitive to publish unrelated data.
+## Verify Truffle optimization on the JVM
 
-Integer totals wrap modulo 2⁶⁴. Floating-point updates round within each shard before the shards are summed, so operation ordering and shard placement can affect the result.
+A matching LabsJDK can load the pinned Graal compiler modules from the local
+Maven repository. This also works on a machine without a matching Oracle
+GraalVM distribution. Use a JVMCI-enabled LabsJDK (tested with
+`25.0.4.1+1-jvmci-25.3-b22`), Maven and GNU `timeout`. Set `JAVA_HOME` and
+put its `bin` directory first on `PATH`. From the repository root, run
 
-This implementation covers the Java guest evaluator and task capture. Actor mailbox transport, standalone native AOT and other compiler backends remain outside this implementation.
+```sh
+pin=$(sed -n 's/.*<graalvm.version>\([^<]*\)<\/graalvm.version>.*/\1/p' pom.xml)
+mvn dependency:get -Dartifact=org.graalvm.compiler:compiler:"$pin"
+mvn -DskipTests compile dependency:build-classpath -Dmdep.includeScope=runtime \
+    -Dmdep.outputFile=target/counter-truffle-classpath.txt
+scripts/verify-sharded-counter-truffle.sh
+scripts/verify-sharded-counter-truffle.sh --host-jit
+```
+
+If Maven uses a custom local repository, set `MAVEN_REPO_LOCAL` to that
+directory. The script leaves JVMCI version checks enabled.
+
+The first command running the verifier launches the five positive counter
+fixtures twice each with native carriers. It checks exact output against
+each fixture in both modes. One process disables Truffle compilation, and
+the other requests immediate synchronous compilation and must report a
+completed Tier 2 compilation of `OresEvalRootNode`. A trace of a polyglot
+wrapper alone fails this check.
+
+The evaluator enters `executeBoundary` through `@TruffleBoundary`. The
+root trace therefore establishes compilation of the entry point only.
+The separate `--host-jit` probe runs the resize fixture with Truffle
+compilation disabled and JVMCI compiling only the host method
+`ShardedCounter.addLong`. It requires a compilation log entry for that
+method and the expected output. These probes exercise different compiler
+boundaries. Neither measures steady-state throughput or establishes
+whole-program compilation.
