@@ -38,8 +38,9 @@ Source code in OTel PR #5 was fixed to set `ended=true` only after
 successful async queue admission. Admission is **not** physical durability;
 a writer can still fail after enqueuing.
 
-The `guardrails.sh` helper is identical to Java OTel PR #2876's SHA
-`f0ff0cd1c8068f44603bef556381a56f4835fd19`.
+The `guardrails.sh` helper was copied from Java OTel PR #2876, SHA
+`f0ff0cd1c8068f44603bef556381a56f4835fd19`. It now also prints the error
+output of a guest that fails.
 The location-adapted Bash negative suite
 `test-guardrails.sh` Git blob is
 `5a4b551986033ec8b33042db404d95a594654e9b`.
