@@ -617,13 +617,22 @@ public final class OresEvalRootNode extends RootNode {
         // after tail-transfer to a fnc, until that entire invocation returns.
         // Never retain this across unrelated actor turns or carrier reuse.
         private static final class RoutineFrameState {
-            private final IdentityHashMap<Ast.FunctionDecl, Boolean> active =
-                    new IdentityHashMap<>();
+            /** Null until a routine is entered: ordinary calls never need it. */
+            private IdentityHashMap<Ast.FunctionDecl, Boolean> active;
             private int nestedInvocations;
+
+            private boolean isActive(Ast.FunctionDecl routine) {
+                return active != null && active.containsKey(routine);
+            }
+
+            private void enter(Ast.FunctionDecl routine) {
+                if (active == null) active = new IdentityHashMap<>();
+                active.put(routine, Boolean.TRUE);
+            }
 
             private static RoutineFrameState inheriting(Set<Ast.FunctionDecl> ancestry) {
                 RoutineFrameState state = new RoutineFrameState();
-                for (Ast.FunctionDecl routine : ancestry) state.active.put(routine, Boolean.TRUE);
+                for (Ast.FunctionDecl routine : ancestry) state.enter(routine);
                 // The owning turn, not a nested invoke, retires this state.
                 state.nestedInvocations = 1;
                 return state;
@@ -2535,7 +2544,7 @@ public final class OresEvalRootNode extends RootNode {
             // Preserve routine ancestry across trampoline hops. A nested invoke
             // sees that ancestry, but releases only its own entries in finally.
             // Ordinary fnc/method recursion never adds entries to this map.
-            ArrayDeque<Ast.FunctionDecl> entered = new ArrayDeque<>();
+            ArrayDeque<Ast.FunctionDecl> entered = null;
             try {
                 Invocation current = initial;
                 int tailHops = 0;
@@ -2544,10 +2553,11 @@ public final class OresEvalRootNode extends RootNode {
                             || current.kind() == InvocationKind.FUNCTION_BODY)
                             && current.target() instanceof Ast.FunctionDecl fn
                             && fn.kind() == Ast.CallableKind.ROUTINE) {
-                        if (routineState.active.containsKey(fn)) {
+                        if (routineState.isActive(fn)) {
                             throw new dev.oreslang.runtime.RoutineReentryException(fn.name());
                         }
-                        routineState.active.put(fn, Boolean.TRUE);
+                        routineState.enter(fn);
+                        if (entered == null) entered = new ArrayDeque<>();
                         entered.push(fn);
                     }
                     Object result = current.owner().executeRaw(current, acceptsBody);
@@ -2559,8 +2569,8 @@ public final class OresEvalRootNode extends RootNode {
                     }
                 }
             } finally {
-                while (!entered.isEmpty()) routineState.active.remove(entered.pop());
-                if (--routineState.nestedInvocations == 0) ACTIVE_ROUTINES.remove();
+                while (entered != null && !entered.isEmpty()) routineState.active.remove(entered.pop());
+                if (--routineState.nestedInvocations == 0) ACTIVE_ROUTINES.set(null);
                 dev.oreslang.runtime.LogicalStackQuota.popFrame();
             }
         }
@@ -3613,7 +3623,7 @@ public final class OresEvalRootNode extends RootNode {
                 dev.oreslang.runtime.LogicalStackQuota.HeapTurn heapTurn =
                         dev.oreslang.runtime.LogicalStackQuota.enterHeapTurn(logicalDepth, logicalQuota);
                 RoutineFrameState previousRoutines = ACTIVE_ROUTINES.get();
-                if (routineAncestry.isEmpty()) ACTIVE_ROUTINES.remove();
+                if (routineAncestry.isEmpty()) ACTIVE_ROUTINES.set(null);
                 else ACTIVE_ROUTINES.set(RoutineFrameState.inheriting(routineAncestry));
                 // A task resumed on this thread has its own continuation.
                 int[] syncDepth = SYNC_LAMBDA_DEPTH.get();
@@ -3623,8 +3633,7 @@ public final class OresEvalRootNode extends RootNode {
                     return resumeTurn(resume);
                 } finally {
                     syncDepth[0] = previousSyncDepth;
-                    if (previousRoutines == null) ACTIVE_ROUTINES.remove();
-                    else ACTIVE_ROUTINES.set(previousRoutines);
+                    ACTIVE_ROUTINES.set(previousRoutines);
                     dev.oreslang.runtime.LogicalStackQuota.exitHeapTurn(heapTurn);
                     // Bindings entered/exited during this turn stay with the task.
                     taskContext = dev.oreslang.runtime.TaskContext.current();
@@ -4231,7 +4240,7 @@ public final class OresEvalRootNode extends RootNode {
             boolean detached = task.function != null ? task.function.async()
                     : task.method != null && task.method.async();
             RoutineFrameState callers = ACTIVE_ROUTINES.get();
-            if (!detached && callers != null && !callers.active.isEmpty()) {
+            if (!detached && callers != null && callers.active != null && !callers.active.isEmpty()) {
                 Set<Ast.FunctionDecl> ancestry =
                         java.util.Collections.newSetFromMap(new IdentityHashMap<>());
                 ancestry.addAll(callers.active.keySet());
@@ -8062,10 +8071,7 @@ public final class OresEvalRootNode extends RootNode {
                     final ArrayList<dev.oreslang.runtime.TaskHandle<Object>> callees =
                             awaited.expression() instanceof Ast.CallExpr call
                                     && callablesOwnTheirTasks()
-                                    && call.arguments().stream().noneMatch(argument ->
-                                            expressionContainsPotentialSuspension(
-                                                    argument, java.util.Collections.newSetFromMap(
-                                                            new java.util.IdentityHashMap<>())))
+                                    && call.arguments().stream().noneMatch(this::expressionMaySuspend)
                                     ? new ArrayList<>() : null;
                     java.util.function.Consumer<dev.oreslang.runtime.TaskHandle<Object>> previousSink =
                             OWNED_CALLEE_SINK.get();
@@ -8074,7 +8080,7 @@ public final class OresEvalRootNode extends RootNode {
                         task.pendingOwnedCall = (Ast.CallExpr) awaited.expression();
                         task.pendingOwnedSink = callees::add;
                     }
-                    else if (previousSink != null) OWNED_CALLEE_SINK.remove();
+                    else if (previousSink != null) OWNED_CALLEE_SINK.set(null);
                     final long beforeCall = TaskHandle.startMark();
                     try {
                         evalSuspendableExpr(
@@ -8083,7 +8089,7 @@ public final class OresEvalRootNode extends RootNode {
                                 env,
                                 (t, value, failure) -> {
                                     if (OWNED_CALLEE_SINK.get() != null && callees != null) {
-                                        OWNED_CALLEE_SINK.remove();
+                                        OWNED_CALLEE_SINK.set(null);
                                     }
                                     if (callees != null) ownReturnedTask(value, beforeCall, callees::add);
                                     if (failure != null) {
@@ -8105,7 +8111,7 @@ public final class OresEvalRootNode extends RootNode {
                     } finally {
                         task.pendingOwnedCall = null;
                         task.pendingOwnedSink = null;
-                        if (previousSink == null) OWNED_CALLEE_SINK.remove();
+                        if (previousSink == null) OWNED_CALLEE_SINK.set(null);
                         else OWNED_CALLEE_SINK.set(previousSink);
                     }
                     return;
@@ -10708,7 +10714,7 @@ public final class OresEvalRootNode extends RootNode {
                 task.dispatchImmediateSourceCallback(() -> continuation.accept(task, null, failure));
                 return;
             } finally {
-                if (previous == null) OWNED_CALLEE_SINK.remove();
+                if (previous == null) OWNED_CALLEE_SINK.set(null);
                 else OWNED_CALLEE_SINK.set(previous);
             }
             if (result instanceof CallableBody body) {
@@ -10776,7 +10782,7 @@ public final class OresEvalRootNode extends RootNode {
             try {
                 completeSourceInvocation(task, invocation, declaredFuture, env, continuation, tail);
             } finally {
-                if (previous == null) OWNED_CALLEE_SINK.remove();
+                if (previous == null) OWNED_CALLEE_SINK.set(null);
                 else OWNED_CALLEE_SINK.set(previous);
             }
         }
@@ -10824,7 +10830,7 @@ public final class OresEvalRootNode extends RootNode {
                     result = invoke(invocation, !hasLiveMutexGuards(env));
                 } finally {
                     if (callee != null) {
-                        if (previousSink == null) OWNED_CALLEE_SINK.remove();
+                        if (previousSink == null) OWNED_CALLEE_SINK.set(null);
                         else OWNED_CALLEE_SINK.set(previousSink);
                     }
                     if (tail) dev.oreslang.runtime.LogicalStackQuota.clearTailCall();
