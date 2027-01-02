@@ -70,9 +70,10 @@ public final class ActorRuntime implements AutoCloseable {
     private static final int MAX_SUPPRESSED_CLEANUP_FAILURES = 64;
     private static final long CLOSE_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
     /**
-     * How long close() waits for carrier threads once every actor has ended.
-     * No guest code can hold them any more, but on a busy machine the operating
-     * system may take longer than {@link #CLOSE_WAIT_NANOS} to run them out.
+     * How long close() waits for carrier threads once every actor has ended, and
+     * stop() for an actor that only needs a thread to end. Nothing holds them any
+     * more, but on a busy machine the operating system may take longer than
+     * {@link #CLOSE_WAIT_NANOS} to run them.
      */
     private static final long CARRIER_EXIT_WAIT_NANOS = TimeUnit.SECONDS.toNanos(5);
     private static final long MAILMAN_MAX_BATCH_NANOS = TimeUnit.MILLISECONDS.toNanos(2);
@@ -10873,7 +10874,7 @@ public final class ActorRuntime implements AutoCloseable {
         if (currentActor.get() != null || finalizingActor.get() != null) return;
 
         try {
-            cell.awaitFinalized(CLOSE_WAIT_NANOS);
+            cell.awaitFinalizedUnlessHeld();
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(
@@ -14198,6 +14199,8 @@ public final class ActorRuntime implements AutoCloseable {
         private boolean finalized;
         private boolean finalizationReady;
         private boolean finalizationPublished;
+        /** Runs the step that sourceSchedulerClosing or finalizationPublished stands for. Guarded by lifecycleLock. */
+        private Thread endingThread;
         private boolean finalizationDeferred;
         private ActorOwnedGuestState retiringState;
         // Guarded by lifecycleLock. Even rolled-back admission excludes leaf proof.
@@ -15949,7 +15952,7 @@ public final class ActorRuntime implements AutoCloseable {
                     sourceSchedulerClosing = true;
                     try {
                         Runnable cleanup = () -> closeSourceSchedulerOutsideLock(scheduler);
-                        Thread.ofVirtual().name("ores-actor-" + ref.id() + "-scheduler-close")
+                        endingThread = Thread.ofVirtual().name("ores-actor-" + ref.id() + "-scheduler-close")
                                 .start(topologyReceipt == null ? cleanup : topologyReceipt.auxiliary("actor_scheduler_close_virtual", cleanup));
                     } catch (VirtualMachineError | ThreadDeath fatal) {
                         sourceSchedulerClosing = false;
@@ -16081,6 +16084,7 @@ public final class ActorRuntime implements AutoCloseable {
             synchronized (lifecycleLock) {
                 if (!finalizationReady || finalizationPublished) return;
                 finalizationPublished = true;
+                endingThread = Thread.currentThread();
                 state = retiringState;
                 retiringState = null;
                 leases = List.copyOf(shardLeases);
@@ -16382,6 +16386,42 @@ public final class ActorRuntime implements AutoCloseable {
                             Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(1)));
                 }
             }
+        }
+
+        /**
+         * Waits until this actor has ended, or something has held it for
+         * {@link #CLOSE_WAIT_NANOS}. Time in which it only needs a thread does not
+         * count, up to {@link #CARRIER_EXIT_WAIT_NANOS} in all.
+         */
+        private void awaitFinalizedUnlessHeld() throws InterruptedException {
+            long begun = System.nanoTime();
+            long free = begun;
+            while (true) {
+                awaitFinalized(TimeUnit.MILLISECONDS.toNanos(25));
+                long now = System.nanoTime();
+                if (retirementFinished() || now - begun >= CARRIER_EXIT_WAIT_NANOS) return;
+                if (needsOnlyAThreadToEnd()) free = now;
+                else if (now - free >= CLOSE_WAIT_NANOS) return;
+            }
+        }
+
+        /** No turn, callback, child, open resource or missing receipt keeps this stopped actor: its next step waits for a thread. */
+        private boolean needsOnlyAThreadToEnd() {
+            List<ActorCell<?>> waitsFor;
+            synchronized (lifecycleLock) {
+                if (finalizationPublished || sourceSchedulerClosing) {
+                    return switch (endingThread.getState()) {
+                        case BLOCKED, WAITING, TIMED_WAITING -> false; // such as a callback that waits
+                        case NEW, RUNNABLE, TERMINATED -> true;
+                    };
+                }
+                if (finalizationReady) return true;
+                if (activeTurns != 0) return false;
+                if (scheduled.get()) return true;
+                waitsFor = List.copyOf(children);
+            }
+            for (ActorCell<?> child : waitsFor) if (!child.needsOnlyAThreadToEnd()) return false;
+            return !waitsFor.isEmpty();
         }
 
         private void cancelQueuedScheduleOnShutdown() {
