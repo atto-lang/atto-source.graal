@@ -199,12 +199,17 @@ final class ScalarNodes {
         private final boolean checked;
         final boolean floats;
         final boolean divides;
+        final boolean mixes;
 
         Arithmetic(Semantics semantics, String operator, boolean checked) {
             this.semantics = semantics;
             this.operator = operator;
             this.checked = checked;
             this.divides = operator.equals("/");
+            this.mixes = switch (operator) {
+                case "+", "-", "*", "/" -> true;
+                default -> false;
+            };
             this.floats = switch (operator) {
                 case "+", "-", "*", "/", "%" -> true;
                 default -> false;
@@ -220,7 +225,14 @@ final class ScalarNodes {
         @Specialization(guards = "floats")
         double doubles(double left, double right) { return floating(operator, left, right); }
 
-        @Specialization(replaces = {"quotients", "longs", "doubles"})
+        /** An int next to a double converts to the nearest double. */
+        @Specialization(guards = "mixes")
+        double longAndDouble(long left, double right) { return floating(operator, left, right); }
+
+        @Specialization(guards = "mixes")
+        double doubleAndLong(double left, long right) { return floating(operator, left, right); }
+
+        @Specialization(replaces = {"quotients", "longs", "doubles", "longAndDouble", "doubleAndLong"})
         Object any(Object left, Object right) {
             if (left instanceof Long a && right instanceof Long b) {
                 if (divides) return quotient(a, b);
@@ -232,6 +244,10 @@ final class ScalarNodes {
                 }
             } else if (floats && left instanceof Double a && right instanceof Double b) {
                 return doubles(a, b);
+            } else if (mixes && left instanceof Long a && right instanceof Double b) {
+                return longAndDouble(a, b);
+            } else if (mixes && left instanceof Double a && right instanceof Long b) {
+                return doubleAndLong(a, b);
             }
             return semantics.binary(operator, left, right);
         }

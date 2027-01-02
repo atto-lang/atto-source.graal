@@ -15,12 +15,13 @@ public abstract class CompiledFrame {
     /** Where the next {@link #turn} goes on. */
     protected int pc;
     private CompiledFrame called;
+    private TaskHandle<Object> child;
     private OresScheduler.Step<Object> step;
 
     /** Runs until the function returns its result or has to wait. {@code in} is the result of what it waited for. */
     protected abstract Object turn(Object in) throws Exception;
 
-    /** What was waited for has failed. Without a {@code try} around the wait, so does this call. */
+    /** What was waited for has failed, or this call is cancelled. Without a {@code try} around the wait, so does this call. */
     protected Object failed(Throwable failure) throws Exception { throw raise(failure); }
 
     /** Waits for the result of another compiled function. */
@@ -30,6 +31,13 @@ public abstract class CompiledFrame {
     }
 
     protected final Object await(OresFuture<?> future) { return suspend(OresScheduler.await(future)); }
+
+    /** Only a task started by this call is owned. Awaiting an existing
+     * future must never cancel somebody else's work. */
+    protected final Object awaitTask(TaskHandle<Object> task) {
+        child = Objects.requireNonNull(task);
+        return await(child.getDone());
+    }
 
     protected final Object cooperate() { return suspend(OresScheduler.cooperate()); }
 
@@ -45,7 +53,13 @@ public abstract class CompiledFrame {
         };
     }
 
-    private static Exception raise(Throwable failure) {
+    /** What goes on when {@code cleanup} fails in a {@code finally} that runs because of {@code pending}, if that is set. */
+    protected static Throwable combined(Throwable pending, Throwable cleanup) {
+        try { throw GuestFinally.failed(pending, cleanup); }
+        catch (RuntimeException | Error failure) { return failure; }
+    }
+
+    protected static Exception raise(Throwable failure) {
         if (failure instanceof Error error) throw error;
         return failure instanceof Exception exception ? exception : new IllegalStateException(failure);
     }
@@ -56,6 +70,8 @@ public abstract class CompiledFrame {
         private final ActorRuntime runtime;
         private final int quota = LogicalStackQuota.heapCallQuota(), depth = LogicalStackQuota.chargeHeapCall();
         private final TaskContext context = TaskContext.current();
+        private Throwable cancelled;
+        private boolean drainingChild;
 
         Driver(ActorRuntime runtime, CompiledFrame first) {
             this.runtime = Objects.requireNonNull(runtime);
@@ -63,17 +79,17 @@ public abstract class CompiledFrame {
         }
 
         @Override public OresScheduler.Step<Object> resume(OresScheduler.Resume resume) throws Exception {
-            if (OresScheduler.cancellationCleanupTurn()) {
-                frames.clear();
-                return OresScheduler.done(null);
-            }
+            boolean cleans = OresScheduler.cancellationCleanupTurn(), cancels = cleans && cancelled == null;
+            if (cancels) cancelled = resume.failure();
             if (frames.isEmpty()) throw new IllegalStateException("a finished function was resumed");
             TaskContext previous = TaskContext.install(context);
             var turn = LogicalStackQuota.enterHeapTurn(depth, quota);
             try {
-                return run(resume);
+                return run(resume, cancels);
             } catch (Exception | Error failure) {
                 frames.clear();
+                // The scheduler reports the cancellation itself, once every `finally` has run.
+                if (cleans && failure == cancelled) return OresScheduler.done(null);
                 throw failure;
             } finally {
                 LogicalStackQuota.exitHeapTurn(turn);
@@ -81,11 +97,33 @@ public abstract class CompiledFrame {
             }
         }
 
-        private OresScheduler.Step<Object> run(OresScheduler.Resume resume) throws Exception {
+        private OresScheduler.Step<Object> run(OresScheduler.Resume resume, boolean cancels) throws Exception {
             Object value = resume.value();
             Throwable failure = resume.failure() == null ? null : OresFuture.unwrap(resume.failure());
-            // The cancellation of this task itself never arrives here, but in a cleanup turn.
-            if (failure != null && failure.getClass() == java.util.concurrent.CancellationException.class)
+            CompiledFrame owner = frames.peek();
+            if (owner.child != null) {
+                if (cancels) {
+                    // Cancellation interrupts the original wait. Rejoin the
+                    // physical retirement barrier in a shielded cleanup turn.
+                    owner.child.cancel("awaiting caller cancelled");
+                    drainingChild = true;
+                    return OresScheduler.await(owner.child.getDone());
+                }
+                owner.child = null;
+                if (drainingChild) {
+                    drainingChild = false;
+                    cancels = true;
+                } else if (failure == null) {
+                    switch ((TaskHandle.TaskOutcome<?>) value) {
+                        case TaskHandle.Success<?> success -> value = success.value();
+                        case TaskHandle.Failed<?> failed -> failure = failed.failure();
+                        case TaskHandle.Cancelled<?> ignored -> failure = OresScheduler.taskCancelled();
+                    }
+                }
+            }
+            // The cancellation of this task itself arrives in a cleanup turn, and only a `finally` sees it.
+            if (cancels) failure = cancelled;
+            if (!cancels && failure != null && failure.getClass() == java.util.concurrent.CancellationException.class)
                 failure = OresScheduler.taskCancelled();
             while (true) {
                 CompiledFrame frame = frames.peek();
@@ -108,9 +146,10 @@ public abstract class CompiledFrame {
                     value = out;
                 } else if (frame.called != null) {
                     runtime.commitCurrentActorStep();
-                    if (depth + frames.size() >= quota) throw new LogicalStackOverflowException("calls that wait", depth + frames.size(), quota, false);
-                    frames.push(frame.called);
+                    CompiledFrame next = frame.called;
                     frame.called = null;
+                    if (depth + frames.size() < quota) frames.push(next);
+                    else failure = new LogicalStackOverflowException("calls that wait", depth + frames.size(), quota, false);
                 } else {
                     OresScheduler.Step<Object> next = frame.step;
                     frame.step = null;

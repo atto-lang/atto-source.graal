@@ -10,6 +10,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -19,13 +20,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.locks.LockSupport;
 
 import org.sqlite.BusyHandler;
+import org.sqlite.SQLiteErrorCode;
 
 /**
- * {@link DurableActorStore} in one SQLite file. Every operation is one
- * {@code BEGIN IMMEDIATE} transaction, so owners in different processes that
+ * {@link DurableActorStore} in one SQLite file. Every operation runs in a
+ * {@code BEGIN IMMEDIATE} transaction, which several that wait at once share, so owners in different processes that
  * use the same file are fenced from each other by the stored epoch.
  *
  * <p>An accepted message keeps its payload until its turn commits, and an
@@ -40,6 +43,7 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
     private static final String KEY = "tenant=? AND workflow=? AND run=? AND node=?";
     private static final String TYPE = "tenant=? AND workflow=? AND run=?";
     private static final byte[] PRUNED = new byte[0];
+    private static final int WAITS = 25_000;
 
     private final Connection db;
 
@@ -50,12 +54,12 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
         // others would hardly ever get it. This gives up after about 30 seconds.
         BusyHandler.setHandler(db, new BusyHandler() {
             @Override protected int callback(int times) {
-                if (times >= 25_000) return 0;
+                if (times >= WAITS) return 0;
                 LockSupport.parkNanos(1_000_000);
                 return 1;
             }
         });
-        execute("PRAGMA journal_mode=WAL");
+        useLog();
         execute("PRAGMA synchronous=FULL");
         execute("PRAGMA fullfsync=ON"); // macOS: a plain fsync may stay in the drive's cache
         execute("PRAGMA foreign_keys=ON");
@@ -114,6 +118,22 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
                   code_generation TEXT PRIMARY KEY, descriptor TEXT NOT NULL)""");
     }
 
+    /**
+     * A new file gets its write-ahead log. While another process does the same, SQLite says that the file is
+     * locked and does not ask the busy handler, so this tries again for as long.
+     */
+    private void useLog() throws SQLException {
+        for (int times = 0; ; times++) {
+            try {
+                execute("PRAGMA journal_mode=WAL");
+                return;
+            } catch (SQLException failure) {
+                if ((failure.getErrorCode() & 0xff) != SQLiteErrorCode.SQLITE_BUSY.code || times >= WAITS) throw failure;
+                LockSupport.parkNanos(1_000_000);
+            }
+        }
+    }
+
     /** The host chooses the file; a guest must never be able to. */
     public static SqliteDurableActorStore open(Path file) throws SQLException {
         Connection db = DriverManager.getConnection("jdbc:sqlite:" + Objects.requireNonNull(file, "file").toAbsolutePath());
@@ -169,7 +189,26 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
         }
     }
 
-    @Override public synchronized void convert(Address a, long epoch, Snapshot next, String convertedFrom) {
+    @Override public synchronized Backlog backlog(String tenantId, String workflowId, String runId) {
+        long[] waiting = new long[2];
+        String of = " WHERE tenant=? AND workflow=? AND run=? AND ";
+        try (PreparedStatement q = db.prepareStatement("SELECT (SELECT count(*) FROM durable_inbox" + of + "consumed=0), "
+                + "(SELECT count(*) FROM durable_outbox" + of + "receipt_id IS NULL)")) {
+            for (int i = 0; i < 6; i += 3) {
+                q.setString(i + 1, tenantId);
+                q.setString(i + 2, workflowId);
+                q.setString(i + 3, runId);
+            }
+            try (ResultSet r = q.executeQuery()) {
+                r.next();
+                return new Backlog(r.getLong(1), r.getLong(2));
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("SQLite durable actor summary failed", failure);
+        }
+    }
+
+    @Override public void convert(Address a, long epoch, Snapshot next, String convertedFrom) {
         byte[] state = checked(next.encodedState());
         transaction(() -> {
             requireActive(a, epoch);
@@ -191,7 +230,7 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
         });
     }
 
-    @Override public synchronized void describeState(String codeGeneration, String descriptor) {
+    @Override public void describeState(String codeGeneration, String descriptor) {
         transaction(() -> {
             try (PreparedStatement q = db.prepareStatement(
                     "INSERT OR IGNORE INTO durable_state_schemas (code_generation,descriptor) VALUES (?,?)")) {
@@ -230,7 +269,7 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
         }
     }
 
-    @Override public synchronized boolean bootstrap(Address a, Snapshot initial) {
+    @Override public boolean bootstrap(Address a, Snapshot initial) {
         if (initial.stateVersion() != 0) throw new IllegalArgumentException("initial state version must be zero");
         byte[] state = checked(initial.encodedState());
         return transaction(() -> {
@@ -248,11 +287,11 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
         });
     }
 
-    @Override public synchronized Activation activate(Address a) {
+    @Override public Activation activate(Address a) {
         return transaction(() -> activateNow(a));
     }
 
-    @Override public synchronized Activation activate(Address a, ShardClaim claim) {
+    @Override public Activation activate(Address a, ShardClaim claim) {
         return transaction(() -> {
             if (!holdsNow(a.tenantId(), a.workflowId(), a.runId(), claim))
                 throw new IllegalStateException("another process has shard " + claim.shard());
@@ -293,7 +332,7 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
         return new Activation(epoch, snapshot, inbox, outbox);
     }
 
-    @Override public synchronized List<Inbound> pullPending(Address a, long epoch, int limit) {
+    @Override public List<Inbound> pullPending(Address a, long epoch, int limit) {
         if (limit < 1 || limit > MAX_PULL_BATCH) throw new IllegalArgumentException("pull limit " + limit);
         return transaction(() -> {
             requireActive(a, epoch);
@@ -312,7 +351,7 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
     }
 
     /** False for a repeat. The same ID with other contents is an error, also after the first was consumed. */
-    @Override public synchronized boolean enqueue(Address a, Inbound message) {
+    @Override public boolean enqueue(Address a, Inbound message) {
         byte[] payload = checked(message.payload());
         String digest = digest(payload);
         return transaction(() -> {
@@ -335,7 +374,7 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
         });
     }
 
-    @Override public synchronized long commitTurn(Turn turn) {
+    @Override public long commitTurn(Turn turn) {
         Address a = turn.address();
         Snapshot next = turn.nextSnapshot();
         byte[] state = checked(next.encodedState());
@@ -386,7 +425,7 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
         });
     }
 
-    @Override public synchronized ReceiptPass beginReceiptPass(long now, long acceptedUntil) {
+    @Override public ReceiptPass beginReceiptPass(long now, long acceptedUntil) {
         return transaction(() -> {
             try (PreparedStatement u = db.prepareStatement("""
                     INSERT OR REPLACE INTO durable_inbox_times (at_ms,sequence)
@@ -402,7 +441,7 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
 
     private record Held(String owner, long epoch) { }
 
-    @Override public synchronized Shares share(String tenantId, String workflowId, String runId, String process,
+    @Override public Shares share(String tenantId, String workflowId, String runId, String process,
                                                int shards, Duration lease, List<Integer> give) {
         return transaction(() -> {
             long now = System.currentTimeMillis(), time = lease.toMillis();
@@ -411,9 +450,10 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
                     tenantId, workflowId, runId, now, now);
             // Revoke every expired process, including shards outside a smaller
             // replacement layout. Keep epoch rows so later growth cannot replay a claim.
+            // This process keeps what nobody took while it was late, so its keys go on without a new start.
             change("UPDATE durable_shards SET owner='' WHERE " + TYPE
-                    + " AND owner<>'' AND owner NOT IN (SELECT process FROM durable_processes WHERE " + TYPE + ")",
-                    tenantId, workflowId, runId, tenantId, workflowId, runId);
+                    + " AND owner<>'' AND owner NOT IN (SELECT process FROM durable_processes WHERE " + TYPE + ") AND NOT (owner=? AND shard<?)",
+                    tenantId, workflowId, runId, tenantId, workflowId, runId, process, (long) shards);
             change("""
                     INSERT OR REPLACE INTO durable_processes (tenant,workflow,run,process,shards,until_ms,lease_ms)
                     VALUES (?,?,?,?,?,?,?)""", tenantId, workflowId, runId, process, (long) shards, now + time, time);
@@ -451,7 +491,7 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
         });
     }
 
-    @Override public synchronized void leave(String tenantId, String workflowId, String runId, String process) {
+    @Override public void leave(String tenantId, String workflowId, String runId, String process) {
         transaction(() -> {
             change("UPDATE durable_shards SET owner='' WHERE " + TYPE + " AND owner=?", tenantId, workflowId, runId, process);
             return change("DELETE FROM durable_processes WHERE " + TYPE + " AND process=?", tenantId, workflowId, runId, process);
@@ -521,7 +561,7 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
 
     private record Old(long sequence, String key, String id) { }
 
-    @Override public synchronized ReceiptPass forgetReceipts(String tenantId, String workflowId, String runId,
+    @Override public ReceiptPass forgetReceipts(String tenantId, String workflowId, String runId,
                                                              ReceiptPass pass, int limit) {
         return transaction(() -> {
             long seen = number("""
@@ -577,7 +617,7 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
         }
     }
 
-    @Override public synchronized void hibernate(Address a, long epoch) {
+    @Override public void hibernate(Address a, long epoch) {
         transaction(() -> {
             requireActive(a, epoch);
             try (PreparedStatement u = prepare("UPDATE durable_actors SET active=0 WHERE " + KEY, a)) {
@@ -586,7 +626,7 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
         });
     }
 
-    @Override public synchronized boolean acknowledge(Address a, long epoch, String intentId, String receiptId) {
+    @Override public boolean acknowledge(Address a, long epoch, String intentId, String receiptId) {
         if (receiptId == null || receiptId.isBlank()) throw new IllegalArgumentException("receiptId must not be blank");
         return transaction(() -> {
             requireActive(a, epoch);
@@ -638,21 +678,95 @@ public final class SqliteDurableActorStore implements SharedDurableActorStore, A
 
     private interface Operation<T> { T run() throws SQLException; }
 
-    /** A failure from COMMIT itself leaves the outcome unknown; activating again shows it. */
+    private static final class Work<T> {
+        final Operation<T> operation;
+        T value;
+        RuntimeException failure;
+        boolean done;
+        final Semaphore turn = new Semaphore(0); // it is done, or it has to run the next group
+
+        Work(Operation<T> operation) { this.operation = operation; }
+
+        void run() throws SQLException { value = operation.run(); }
+    }
+
+    private static final int MOST_WORKS_AT_ONCE = 64;
+    private final ArrayDeque<Work<?>> works = new ArrayDeque<>();
+    private boolean working;
+
+    /**
+     * Runs the operation in a transaction and returns when the drive has it. Callers that wait for each
+     * other share one transaction, since each commit takes as long as the drive needs, whatever is in
+     * it: while one thread commits, others queue here, and then the first of them runs all. An operation
+     * that fails is undone without the others. If the commit fails, all of them fail. Then the outcome
+     * is unknown; activating again shows it.
+     *
+     * <p>Do not call it with the store's lock: then nobody could queue.</p>
+     */
     private <T> T transaction(Operation<T> operation) {
+        Work<T> mine = new Work<>(operation);
+        boolean first;
+        synchronized (works) {
+            works.add(mine);
+            first = !working;
+            working = true;
+        }
+        if (!first) mine.turn.acquireUninterruptibly();
+        if (!mine.done) runWaiting();
+        if (mine.failure != null) throw mine.failure;
+        return mine.value;
+    }
+
+    private void runWaiting() {
+        List<Work<?>> group = new ArrayList<>();
+        synchronized (works) {
+            while (group.size() < MOST_WORKS_AT_ONCE && !works.isEmpty()) group.add(works.poll());
+        }
+        try {
+            synchronized (this) { run(group); }
+        } finally {
+            for (Work<?> work : group) {
+                work.done = true;
+                work.turn.release();
+            }
+            synchronized (works) {
+                if (works.isEmpty()) working = false;
+                else works.peek().turn.release();
+            }
+        }
+    }
+
+    private void run(List<Work<?>> group) {
+        boolean alone = group.size() == 1, committed = false;
         try {
             execute("BEGIN IMMEDIATE");
-            try {
-                T value = operation.run();
-                execute("COMMIT");
-                return value;
-            } catch (SQLException | RuntimeException failure) {
-                try { execute("ROLLBACK"); } catch (SQLException rollback) { failure.addSuppressed(rollback); }
-                throw failure;
+            for (Work<?> work : group) {
+                if (!alone) execute("SAVEPOINT one");
+                try {
+                    work.run();
+                } catch (SQLException | RuntimeException failure) {
+                    work.failure = failed(failure);
+                    if (alone) throw failure;
+                    try { execute("ROLLBACK TO one"); }
+                    catch (SQLException ended) { throw failure; } // the failure, such as a full disk, ended the whole transaction
+                }
+                if (!alone) execute("RELEASE one");
             }
-        } catch (SQLException failure) {
-            throw new IllegalStateException("SQLite durable actor transaction failed", failure);
+            execute("COMMIT");
+            committed = true;
+        } catch (SQLException | RuntimeException failure) {
+            for (Work<?> work : group) if (work.failure == null) work.failure = alone ? failed(failure) : failed(new SQLException(failure));
+        } finally {
+            if (!committed) try { execute("ROLLBACK"); } catch (SQLException ended) { } // some failures end it themselves
+            for (Work<?> work : group) {
+                if (!committed && work.failure == null) work.failure = new IllegalStateException("SQLite durable actor transaction was not committed");
+            }
         }
+    }
+
+    private static RuntimeException failed(Exception failure) {
+        return failure instanceof RuntimeException refused ? refused
+                : new IllegalStateException("SQLite durable actor transaction failed", failure);
     }
 
     private void execute(String sql) throws SQLException {
