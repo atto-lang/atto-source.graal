@@ -92,6 +92,22 @@
         "options": {
           "captureCallState": true
         }
+      },
+      {
+        "returnType": "int",
+        "parameterTypes": [
+          "void*",
+          "long long",
+          "int"
+        ]
+      },
+      {
+        "returnType": "int",
+        "parameterTypes": [
+          "void*",
+          "int",
+          "int"
+        ]
       }
     ]
   },
