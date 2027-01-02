@@ -452,6 +452,8 @@ public final class Parser {
      * clause a guard is lowered in place by SealedActorState.
      */
     private boolean declaresStateAuthority;
+    private boolean serialScalarActor;
+    private SerialValueGuard serialGuard;
 
     /** Plain fields of the actor being parsed. With them, {@code using} only limits the guards of its hook. */
     private List<Ast.FieldDecl> plainActorFields = List.of();
@@ -494,11 +496,11 @@ public final class Parser {
         dev.oreslang.ast.SealedActorState.Guard guard = new dev.oreslang.ast.SealedActorState.Guard(binder, writes);
         try {
             if (!statementPosition) {
-                if (writes || check(LBRACE)) {
+                if (writes && !check(LBRACE)) {
                     throw error(open, "ACTOR_STATE_GUARD: only critical-read |" + binder
-                            + "| -> expression yields a value");
+                            + "| -> expression, or a block that ends with return, yields a value");
                 }
-                Ast.Expr value = guard.value(parseExpression());
+                Ast.Expr value = check(LBRACE) ? guard.valueBlock(parseBlock()) : guard.value(parseExpression());
                 consume(RPAREN, "expected ')' after handle_state callback");
                 return value;
             }
@@ -4590,34 +4592,17 @@ public final class Parser {
             // silently treated as ordinary actor methods before runtime
             // teardown dispatch and typed exceptional-effect lowering exist.
             if (check(IDENT) && peek().lexeme().equals("tear_down")) {
-                int lifecycleStartToken = current;
                 Ast.MethodDecl teardown = parseMethod(annotations, mods);
-                // Fail closed at admission, not after state has already been
-                // mutated during shutdown. Nested lambda/defer awaits are also
-                // disallowed in this first synchronous lifecycle slice.
-                for (int i = lifecycleStartToken; i < current; i++) {
-                    Token token = tokens.get(i);
-                    if (token.type() == AWAIT
-                            || (token.type() == RT
-                                    && i + 1 < current
-                                    && tokens.get(i + 1).lexeme().equals("cooperate"))) {
-                        throw error(token,
-                                "actor tear_down cannot await or cooperate until "
-                                        + "scheduler-owned async teardown lowering exists");
-                    }
-                }
                 // tear_down is a runtime-only lifecycle entry point, not an
-                // ordinary user-invokable actor method. The first executable
-                // slice is synchronous; suspend/async awaits require a pinned
-                // teardown continuation and are rejected until implemented.
-                if (teardown.isStatic() || teardown.async() || teardown.suspends()
+                // ordinary user-invokable actor method. One that waits is a susp method.
+                if (teardown.isStatic() || teardown.async()
                         || teardown.arity() != 0
                         || !teardown.genericParameters().isEmpty()
                         || !teardown.returnType().name().equals("void")
                         || !teardown.returnType().arguments().isEmpty()) {
                     throw error(previous(),
-                            "actor tear_down must be a synchronous, nonstatic, "
-                                    + "zero-argument, nongeneric void lifecycle method");
+                            "actor tear_down must be a nonstatic, zero-argument, "
+                                    + "nongeneric void lifecycle method");
                 }
                 if (methods.stream().anyMatch(m -> m.name().equals("tear_down"))) {
                     throw error(previous(), "actor tear_down may be declared only once");
@@ -4693,7 +4678,11 @@ public final class Parser {
                         + "compiler-enforced exhaustiveness and CONTROL dispatch; "
                         + "source handlers are not yet enabled");
             }
-            methods.add(parseMethod(annotations, mods, isAbstract, false));
+            serialScalarActor = prefix.serial() && prefix.transport() == Ast.ActorTransport.GENERIC
+                    && actorKind != Ast.ActorKind.UNTRUSTED && !sealedStateFields.isEmpty()
+                    && sealedStateFields.stream().allMatch(field -> dev.oreslang.runtime.SealedOwnedState.scalar(field.type()));
+            try { methods.add(parseMethod(annotations, mods, isAbstract, false)); }
+            finally { serialScalarActor = false; serialGuard = null; }
         }
 
         consume(terminator, braceStyle
@@ -5546,6 +5535,8 @@ public final class Parser {
                 : validateReturnFirstType(prefixReturnType, annotations);
         Ast.EffectSpec effects = parseCheckedEffects();
         declaresStateAuthority = matchContextualIdentifier("using");
+        serialGuard = serialScalarActor && !declaresStateAuthority && !mods.isStatic && name.equals("receive")
+                ? SerialValueGuard.forMail(params) : null;
         declaredGuards = null;
         if (declaresStateAuthority) {
             annotations = new ArrayList<>(annotations);
@@ -5606,6 +5597,11 @@ public final class Parser {
             body = parseUntil(END);
             consume(END, "expected 'end' after v2 statement method body");
         } else body = parseBlock();
+        if (serialGuard != null && serialGuard.used()) {
+            body = serialGuard.lower(body);
+            annotations = new ArrayList<>(annotations);
+            annotations.add(new Ast.Annotation(dev.oreslang.runtime.SealedScalarState.WRITE_AUTHORITY, List.of()));
+        }
         if (inlineReceiver && !mutableReceiver) {
             // Explicit read-only `self` receiver: field-mutation inference must not upgrade it.
             annotations = new ArrayList<>(annotations);
@@ -8286,6 +8282,19 @@ public final class Parser {
                             ? "yield* statement should end with ';'"
                             : "yield statement should end with ';'");
             return new Ast.YieldStmt(value, delegated);
+        }
+        if (check(SUSPENDS) && checkNext(DEFER)) {
+            // The block may wait. It runs in place, as a part of this function.
+            advance();
+            advance();
+            if (match(PIPE)) {
+                consume(PIPE, "a deferred cleanup takes no parameters");
+                consume(ARROW, "expected '->' after '||'");
+            }
+            if (!check(LBRACE)) throw error(peek(), "susp defer takes a block, such as susp defer { await close(); };");
+            List<Ast.Stmt> cleanup = parseDeferNullaryBlock().blockBody();
+            consumeStatementTerminator("defer statement should end with ';'");
+            return new Ast.DeferStmt(new Ast.LambdaExpr(List.of(), null, cleanup, false, null, true));
         }
         if (match(DEFER)) {
             Ast.Expr expression;
@@ -14081,6 +14090,11 @@ public final class Parser {
     // factory denial, prelude product lowering or direct-call provenance.
     private Ast.Expr parseOrdinaryCall(Ast.Expr callee, Token.Type terminator, Token callSite) {
         rejectUnsupportedActorFactory(callee);
+        if (serialGuard != null && callee instanceof Ast.NameExpr name && name.name().equals("handle_state")
+                && actorGuardAt(current - 1) && guardWrites(current - 1)) {
+            current += 3; // critical-write
+            return serialGuard.write(parsePipeLambda(false));
+        }
         if (callee instanceof Ast.MemberExpr member && member.receiver() instanceof Ast.NameExpr owner
                 && owner.name().equals("self") && member.member().equals("handle_state")
                 && declaresStateAuthority && matchContextualIdentifier("critical")) {
@@ -14159,7 +14173,7 @@ public final class Parser {
         Token first = tokens.get(last + 1);
         if (!java.util.Set.of(INT, FLOAT, STRING, TRUE, FALSE).contains(first.type())
                 || (first.line() == head.line()
-                    && first.column() <= head.column() + head.lexeme().length())) return parseExpression();
+                    && first.column() <= head.column() + head.sourceLength())) return parseExpression();
         Ast.Expr callee = parsePostfix();
         if (current != last + 1 || !(callee instanceof Ast.NameExpr || callee instanceof Ast.MemberExpr))
             throw error(peek(), "E_BARE_CALL_CALLEE: unsupported unparenthesized callee");
@@ -15350,7 +15364,7 @@ public final class Parser {
 
     private QuantityTerm checkedVerifiedCast(QuantityTerm term, Token name, boolean legacyUnit) {
         if (legacyUnit && units.containsKey(name.lexeme())) return attachVerifiedUnit(term, name);
-        var target = name.lexeme().equals("i64") ? RefinedQuantity.SCALAR : readRefinedType(name);
+        var target = readRefinedType(name);
         if (target.unit().equals(VerifiedQuantityUnit.SCALAR) && !term.unit().equals(VerifiedQuantityUnit.SCALAR))
             throw error(name, "E_UNIT_ERASURE: scalar cast cannot erase units");
         target.unit().requireCompatible(term.unit());
@@ -17170,7 +17184,7 @@ public final class Parser {
     private boolean checkNext(Token.Type type) { return current + 1 < tokens.size() && tokens.get(current + 1).type() == type; }
 
     private boolean adjacent(Token left, Token right) {
-        return left.line() == right.line() && right.column() == left.column() + left.lexeme().length();
+        return left.line() == right.line() && right.column() == left.column() + left.sourceLength();
     }
 
     private boolean checkAdjacentPair(Token.Type type) {

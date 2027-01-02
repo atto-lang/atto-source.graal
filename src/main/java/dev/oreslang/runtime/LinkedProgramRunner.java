@@ -665,7 +665,8 @@ public final class LinkedProgramRunner {
                     @Override public void close() { /* host retains ownership */ }
                 });
 
-                try (GuestProcessArguments.Scope guestScope = guestArguments.isEmpty()
+                try (ProgramStop.Running running = ProgramStop.enter();
+                     GuestProcessArguments.Scope guestScope = guestArguments.isEmpty()
                             ? () -> {} : GuestProcessArguments.provision(guestArguments);
                      Context context = builder.build()) {
                     // Provision only the intended Oreslang context, before any
@@ -709,9 +710,29 @@ public final class LinkedProgramRunner {
                         } else {
                             Value entryPoint = parsedUnits.get(entryId);
                             if (entryPoint == null) throw new IllegalStateException("entry unit was not linked: " + entryId);
-                            exitStatus = requireExitStatus(entryPoint.execute(OresEvalRootNode.MAIN_ONLY_COMMAND));
+                            OresContext program;
+                            context.enter();
+                            try { program = OresContext.get(null); }
+                            finally { context.leave(); }
+                            running.stopWith(program::stopProgram);
+                            Value mainResult;
+                            try {
+                                mainResult = entryPoint.execute(OresEvalRootNode.MAIN_ONLY_COMMAND);
+                            } catch (RuntimeException failure) {
+                                try {
+                                    entryPoint.execute(OresEvalRootNode.FAILED_EXIT_COMMAND);
+                                } catch (RuntimeException cleanup) {
+                                    failure.addSuppressed(cleanup);
+                                }
+                                program.writeOutput();
+                                running.cleaned();
+                                throw failure;
+                            }
+                            exitStatus = requireExitStatus(mainResult);
                             boolean workerFailure = entryPoint.execute(OresEvalRootNode.LINKED_EXIT_COMMAND).asBoolean();
                             if (workerFailure && exitStatus == 0) exitStatus = 2;
+                            program.writeOutput();
+                            running.cleaned();
                         }
                     }
                 }

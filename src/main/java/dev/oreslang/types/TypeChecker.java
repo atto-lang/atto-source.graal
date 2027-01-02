@@ -3888,10 +3888,10 @@ public final class TypeChecker {
                     throw new IllegalArgumentException(
                             "actor lifecycle hook '" + klass.name() + ".on_start' must have an implementation");
                 }
-                if (method.async() || method.suspends()) {
+                if (method.async() || method.suspends() && positionalActorInit) {
                     throw new IllegalArgumentException(
-                            "actor lifecycle hook '" + klass.name() + ".on_start' must be synchronous; "
-                                    + "readiness settles only after startup completes on the actor execution domain");
+                            "actor lifecycle hook '" + klass.name() + "." + method.name() + "' must be synchronous; "
+                                    + "a start that waits is 'susp on_start(): void'");
                 }
                 if (!method.genericParameters().isEmpty()) {
                     throw new IllegalArgumentException(
@@ -4115,7 +4115,23 @@ public final class TypeChecker {
                     String migrated = dev.oreslang.ast.ActorMigration.describe(method.name());
                     try {
                         if (migrated != null) requireEnumCases(method);
-                        checkBlock(body, env, generics, returns, callableSelf);
+                        if (actorStartupHook && ConstructorValInitialization.checksActorInit(klass, method)) {
+                            // Guard lowering has already confined these hidden fields to self.
+                            // Keep the constructor write exception local to this one hook.
+                            Ast.ClassDecl savedOwner = currentConstructorOwner;
+                            Set<String> savedWrites = constructorFixedFieldWrites;
+                            currentConstructorOwner = klass;
+                            constructorFixedFieldWrites = new HashSet<>();
+                            try {
+                                checkBlock(body, env, generics, returns, callableSelf);
+                                ConstructorValInitialization.checkActorInit(klass, body);
+                            } finally {
+                                currentConstructorOwner = savedOwner;
+                                constructorFixedFieldWrites = savedWrites;
+                            }
+                        } else {
+                            checkBlock(body, env, generics, returns, callableSelf);
+                        }
                     } catch (IllegalArgumentException refused) {
                         if (migrated == null) throw refused;
                         throw new IllegalArgumentException(migrated + ": " + refused.getMessage(), refused);
@@ -4304,8 +4320,8 @@ public final class TypeChecker {
     /**
      * Ordinary modules/classes retain normal same-source-unit visibility.
      * Actor classes are the hard executable dependency boundary: actor code may
-     * use only actor-owned declarations, the functions of its file, explicit
-     * cross-unit imports and compiler/runtime intrinsics admitted by policy.
+     * use only actor-owned declarations, the functions and classes of its file,
+     * explicit cross-unit imports and compiler/runtime intrinsics admitted by policy.
      */
     private boolean insideActorLexicalBoundary() {
         return lexicalClassOrigin != null
@@ -4342,55 +4358,10 @@ public final class TypeChecker {
         return isPreludeClass(klass) && klass.fields().size() == 2 && klass.genericParameters().size() == 1;
     }
 
-    private void rejectUnimportedClassNamespace(Ast.ClassDecl target) {
-        if (!insideActorLexicalBoundary() || lexicalClassOrigin == target
-                // A same-file sibling ACTOR may be spawned/messaged: spawning creates an
-                // isolated mailbox and shares no state (ACTOR_SPAWN still gates it).
-                // Compiler prelude products are builtins, not sibling dependencies.
-                || target.actorKind() != Ast.ActorKind.NONE || isPreludeClass(target)) return;
-        // The linker admits a class identity only after checking a unique
-        // explicit cross-unit import. Never infer authority from its spelling.
-        if (linkedClassNames.containsKey(target) || isDeclaredAnswer(target)) return;
-        throw new IllegalArgumentException(
-                "actor '" + lexicalClassOrigin.name()
-                        + "' cannot implicitly access sibling "
-                        + (target.actorKind() == Ast.ActorKind.NONE ? "class '" : "actor '")
-                        + target.name()
-                        + "'; move the dependency to another source unit and import it explicitly");
-    }
-
-    /** A serial actor that lists its requests also makes the answers that it declares with {@code sends}. */
-    private boolean isDeclaredAnswer(Ast.ClassDecl klass) {
-        Ast.ActorMessageContract contract = lexicalClassOrigin.actorMessageContract();
-        Ast.TypeRef sends = contract.sends();
-        return sends != null && contract.receives() != null && lexicalClassOrigin.actorKind() == Ast.ActorKind.SHARED
-                && lexicalClassOrigin.actorConcurrency().serialReceive() && plainRequestRecord(klass)
-                && (sends.isUnion() ? sends.arguments() : List.of(sends)).stream()
-                        .anyMatch(answer -> findClass(answer.name()) == klass);
-    }
-
     private void rejectUnimportedTypeDependency(String name) {
         if (!insideActorLexicalBoundary() || checkingRequestLayout) return;
 
-        Ast.ClassDecl localClass = findClass(name);
-        if (localClass != null) {
-            if (localClass == lexicalClassOrigin || isExplicitActorParent(localClass)
-                    || localClass.actorKind() != Ast.ActorKind.NONE || isPreludeClass(localClass)) return;
-            if (linkedClassNames.containsKey(localClass)) return;
-            // An explicitly declared receive family grants only the exact nominal
-            // request layout, just as an immutable enum receives contract does.
-            Ast.TypeRef receives = lexicalClassOrigin.actorMessageContract().receives();
-            if (receives != null && lexicalClassOrigin.actorKind() == Ast.ActorKind.SHARED
-                    && lexicalClassOrigin.actorConcurrency().serialReceive()
-                    && (receives.isUnion() ? receives.arguments() : List.of(receives)).stream()
-                            .anyMatch(member -> findClass(member.name()) == localClass)
-                    && unaryRequestReply(nominalClassType(localClass)) != null) return;
-            if (isDeclaredAnswer(localClass)) return;
-            throw new IllegalArgumentException(
-                    "actor '" + lexicalClassOrigin.name()
-                            + "' cannot use same-file type '" + name
-                            + "'; move the type to another source unit and import it explicitly");
-        }
+        if (findClass(name) != null) return;
 
         Ast.InterfaceDecl localInterface = findInterface(name);
         if (localInterface != null) {
@@ -4718,23 +4689,6 @@ public final class TypeChecker {
         if (target.isBorrow() || target.inferArguments() || !target.arguments().isEmpty()) return false;
         Ast.ClassDecl actor = findClass(target.name());
         return actor != null && actor.actorKind() != Ast.ActorKind.NONE;
-    }
-
-    /**
-     * An extends clause is a declaration-time dependency edge, not an ambient
-     * lexical lookup. Permit the directly named parent so actor inheritance can
-     * be typechecked, then let the actor-kind/inheritance rules below reject
-     * unsafe cross-domain inheritance.
-     */
-    private boolean isExplicitActorParent(Ast.ClassDecl candidate) {
-        if (!insideActorLexicalBoundary() || candidate == null) return false;
-        for (Ast.TypeRef parent : lexicalClassOrigin.parents()) {
-            if (parent.name().equals(candidate.name())
-                    || parent.name().equals(qualifiedClassName(candidate))) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private Env moduleBindingEnv(String moduleName) {
@@ -5521,6 +5475,10 @@ public final class TypeChecker {
                     // Inferring Unknown for a multi-statement block could
                     // otherwise hide a nested value-return from deferred
                     // cleanup, and defer must not publish any result.
+                    if (defer.waits()) {
+                        requireAwaitContext();
+                        suspendingValue = lambda;
+                    }
                     validateLambdaAgainstExpected(lambda,
                             new Function(List.of(), Primitive.VOID), env, generics, self);
                 } else {
@@ -6108,7 +6066,6 @@ public final class TypeChecker {
                         && linkedClassNames.containsKey(classNamespace)) {
                     throw new IllegalArgumentException("unknown name '" + name.name() + "'");
                 }
-                rejectUnimportedClassNamespace(classNamespace);
                 return new ClassNamespace(qualifiedClassName(classNamespace));
             }
             // File-root callable identity wins when an imported fnc has the
@@ -6812,7 +6769,6 @@ public final class TypeChecker {
                             "spawn target '" + created.type().name()
                                     + "' is not a source actor visible to this compilation unit");
                 }
-                rejectUnimportedClassNamespace(actorClass);
                 if (actorClass.actorKind() == Ast.ActorKind.NONE) {
                     throw new IllegalArgumentException(
                             "spawn requires an actor class; '" + actorClass.name()
@@ -10109,7 +10065,6 @@ public final class TypeChecker {
                 return constructed;
             }
             checkStructConstruction(created, klass);
-            rejectUnimportedClassNamespace(klass);
             if (klass.isAbstract()) {
                 throw new IllegalArgumentException("cannot instantiate abstract class '" + klass.name() + "'");
             }
@@ -13930,28 +13885,31 @@ public final class TypeChecker {
                         // for fields declared without an initializer. A field
                         // initialized in its declaration is NEVER writable
                         // through that exception (including new 'final' fields).
+                        String sourceField = dev.oreslang.ast.SealedActorState.sourceName(field.field().name());
                         boolean initializingInConstructor =
                                 currentConstructorOwner == klass
+                                && (klass.actorKind() == Ast.ActorKind.NONE
+                                        || dev.oreslang.ast.SealedActorState.isHidden(field.field().name()))
                                 && field.field().initializer() == null
                                 && member.receiver() instanceof Ast.NameExpr root
                                 && root.name().equals("self");
                         if (!initializingInConstructor) {
                             throw new IllegalArgumentException(
                                     (strictAttoEquality ? "E_IMMUTABLE: " : "")
-                                            + "field '" + field.owner().name() + "." + field.field().name()
+                                            + "field '" + field.owner().name() + "." + sourceField
                                             + "' is immutable/final; cannot reassign fixed class field");
                         }
                         // A single syntactic write may execute repeatedly at a loop backedge.
                         // Until constructor CFG initialization is checked, do not admit it.
                         if (loopDepth > 0 || repeatedConstructorExpressionDepth > 0) {
                             throw new IllegalArgumentException(
-                                    "field '" + field.owner().name() + "." + field.field().name()
+                                    "field '" + field.owner().name() + "." + sourceField
                                             + "' is immutable/final; constructor initialization in a loop body requires a single-execution proof");
                         }
                         if (constructorFixedFieldWrites == null
                                 || !constructorFixedFieldWrites.add(field.field().name())) {
                             throw new IllegalArgumentException(
-                                    "field '" + field.owner().name() + "." + field.field().name()
+                                    "field '" + field.owner().name() + "." + sourceField
                                             + "' is immutable/final; constructor must initialize it at most once");
                         }
                     }
