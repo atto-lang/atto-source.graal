@@ -4304,8 +4304,8 @@ public final class TypeChecker {
     /**
      * Ordinary modules/classes retain normal same-source-unit visibility.
      * Actor classes are the hard executable dependency boundary: actor code may
-     * use only actor-owned declarations, the functions of its file, explicit
-     * cross-unit imports and compiler/runtime intrinsics admitted by policy.
+     * use only actor-owned declarations, the functions and classes of its file,
+     * explicit cross-unit imports and compiler/runtime intrinsics admitted by policy.
      */
     private boolean insideActorLexicalBoundary() {
         return lexicalClassOrigin != null
@@ -4342,55 +4342,10 @@ public final class TypeChecker {
         return isPreludeClass(klass) && klass.fields().size() == 2 && klass.genericParameters().size() == 1;
     }
 
-    private void rejectUnimportedClassNamespace(Ast.ClassDecl target) {
-        if (!insideActorLexicalBoundary() || lexicalClassOrigin == target
-                // A same-file sibling ACTOR may be spawned/messaged: spawning creates an
-                // isolated mailbox and shares no state (ACTOR_SPAWN still gates it).
-                // Compiler prelude products are builtins, not sibling dependencies.
-                || target.actorKind() != Ast.ActorKind.NONE || isPreludeClass(target)) return;
-        // The linker admits a class identity only after checking a unique
-        // explicit cross-unit import. Never infer authority from its spelling.
-        if (linkedClassNames.containsKey(target) || isDeclaredAnswer(target)) return;
-        throw new IllegalArgumentException(
-                "actor '" + lexicalClassOrigin.name()
-                        + "' cannot implicitly access sibling "
-                        + (target.actorKind() == Ast.ActorKind.NONE ? "class '" : "actor '")
-                        + target.name()
-                        + "'; move the dependency to another source unit and import it explicitly");
-    }
-
-    /** A serial actor that lists its requests also makes the answers that it declares with {@code sends}. */
-    private boolean isDeclaredAnswer(Ast.ClassDecl klass) {
-        Ast.ActorMessageContract contract = lexicalClassOrigin.actorMessageContract();
-        Ast.TypeRef sends = contract.sends();
-        return sends != null && contract.receives() != null && lexicalClassOrigin.actorKind() == Ast.ActorKind.SHARED
-                && lexicalClassOrigin.actorConcurrency().serialReceive() && plainRequestRecord(klass)
-                && (sends.isUnion() ? sends.arguments() : List.of(sends)).stream()
-                        .anyMatch(answer -> findClass(answer.name()) == klass);
-    }
-
     private void rejectUnimportedTypeDependency(String name) {
         if (!insideActorLexicalBoundary() || checkingRequestLayout) return;
 
-        Ast.ClassDecl localClass = findClass(name);
-        if (localClass != null) {
-            if (localClass == lexicalClassOrigin || isExplicitActorParent(localClass)
-                    || localClass.actorKind() != Ast.ActorKind.NONE || isPreludeClass(localClass)) return;
-            if (linkedClassNames.containsKey(localClass)) return;
-            // An explicitly declared receive family grants only the exact nominal
-            // request layout, just as an immutable enum receives contract does.
-            Ast.TypeRef receives = lexicalClassOrigin.actorMessageContract().receives();
-            if (receives != null && lexicalClassOrigin.actorKind() == Ast.ActorKind.SHARED
-                    && lexicalClassOrigin.actorConcurrency().serialReceive()
-                    && (receives.isUnion() ? receives.arguments() : List.of(receives)).stream()
-                            .anyMatch(member -> findClass(member.name()) == localClass)
-                    && unaryRequestReply(nominalClassType(localClass)) != null) return;
-            if (isDeclaredAnswer(localClass)) return;
-            throw new IllegalArgumentException(
-                    "actor '" + lexicalClassOrigin.name()
-                            + "' cannot use same-file type '" + name
-                            + "'; move the type to another source unit and import it explicitly");
-        }
+        if (findClass(name) != null) return;
 
         Ast.InterfaceDecl localInterface = findInterface(name);
         if (localInterface != null) {
@@ -4718,23 +4673,6 @@ public final class TypeChecker {
         if (target.isBorrow() || target.inferArguments() || !target.arguments().isEmpty()) return false;
         Ast.ClassDecl actor = findClass(target.name());
         return actor != null && actor.actorKind() != Ast.ActorKind.NONE;
-    }
-
-    /**
-     * An extends clause is a declaration-time dependency edge, not an ambient
-     * lexical lookup. Permit the directly named parent so actor inheritance can
-     * be typechecked, then let the actor-kind/inheritance rules below reject
-     * unsafe cross-domain inheritance.
-     */
-    private boolean isExplicitActorParent(Ast.ClassDecl candidate) {
-        if (!insideActorLexicalBoundary() || candidate == null) return false;
-        for (Ast.TypeRef parent : lexicalClassOrigin.parents()) {
-            if (parent.name().equals(candidate.name())
-                    || parent.name().equals(qualifiedClassName(candidate))) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private Env moduleBindingEnv(String moduleName) {
@@ -6102,7 +6040,6 @@ public final class TypeChecker {
                         && linkedClassNames.containsKey(classNamespace)) {
                     throw new IllegalArgumentException("unknown name '" + name.name() + "'");
                 }
-                rejectUnimportedClassNamespace(classNamespace);
                 return new ClassNamespace(qualifiedClassName(classNamespace));
             }
             // File-root callable identity wins when an imported fnc has the
@@ -6806,7 +6743,6 @@ public final class TypeChecker {
                             "spawn target '" + created.type().name()
                                     + "' is not a source actor visible to this compilation unit");
                 }
-                rejectUnimportedClassNamespace(actorClass);
                 if (actorClass.actorKind() == Ast.ActorKind.NONE) {
                     throw new IllegalArgumentException(
                             "spawn requires an actor class; '" + actorClass.name()
@@ -10102,7 +10038,6 @@ public final class TypeChecker {
                 return constructed;
             }
             checkStructConstruction(created, klass);
-            rejectUnimportedClassNamespace(klass);
             if (klass.isAbstract()) {
                 throw new IllegalArgumentException("cannot instantiate abstract class '" + klass.name() + "'");
             }
