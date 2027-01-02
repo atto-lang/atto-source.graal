@@ -123,7 +123,7 @@ public final class CompiledHttpGuest {
         RuntimePermissions.Builder connect = new RuntimePermissions.Builder();
         for (String argument : arguments) {
             if (argument.startsWith("--allow-net-connect=")) allowConnect(connect, argument);
-            else (CompiledControl.isOption(argument) && !CompiledControl.isDrainOption(argument) ? control : grants).add(argument);
+            else (CompiledControl.isOption(argument) && !CompiledControl.isOrdinaryOption(argument) ? control : grants).add(argument);
         }
         RuntimePermissions permissions = listenerPermissions(grants.toArray(String[]::new));
         // The closed source root can use stdout, spawn its compiled actors
