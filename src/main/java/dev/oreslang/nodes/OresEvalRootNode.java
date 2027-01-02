@@ -15059,6 +15059,10 @@ public final class OresEvalRootNode extends RootNode {
                     for (Ast.Expr operand : selection.operands()) values.add(eval(operand, env));
                     return spawnActorEvaluated(selection, values);
                 }
+                if (runtime.operation().equals(dev.oreslang.compiler.FileConstants.ENVIRONMENT)) {
+                    return NativeIo.environmentConstant(context,
+                            (String) ((Ast.LiteralExpr) runtime.arguments().getFirst()).value());
+                }
                 if (runtime.operation().equals("cooperate")) {
                     if (!runtime.arguments().isEmpty()) {
                         throw new IllegalArgumentException("rt cooperate takes no arguments");
@@ -18677,7 +18681,7 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     yield new ClassFacade(this, klass);
                 }
-                case ACTOR, INTERFACE, CONTRACT, TRAIT, TYPE, TYPES ->
+                case ACTOR, INTERFACE, CONTRACT, TRAIT, TYPE, TYPES, CONST ->
                         throw new IllegalArgumentException(
                                 "import " + kind.name().toLowerCase()
                                         + " is a type-only selector and cannot be evaluated as a runtime value");

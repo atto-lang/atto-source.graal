@@ -5230,6 +5230,9 @@ public final class OwnershipChecker {
                                 false),
                         ValueKind.MOVE_ONLY, null);
             }
+            if (runtime.operation().equals(dev.oreslang.compiler.FileConstants.ENVIRONMENT)) {
+                return new ValueInfo(Ast.TypeRef.simple("String"), ValueKind.COPY, null);
+            }
             if (runtime.operation().equals("cooperate")) {
                 checkExplicitSuspension(scope, "cooperate");
                 if (!runtime.arguments().isEmpty()) {
@@ -8491,6 +8494,27 @@ public final class OwnershipChecker {
         return new ValueInfo(result, kindOfType(result), null);
     }
 
+    private static final Set<String> HANDING_SUM_METHODS =
+            Set.of("map", "map_err", "and_then", "filter", "ok_or_else");
+
+    /** Whether the receiver is an Option or a Result, with an owner in it, that has a name or a place. */
+    private boolean handsOverOwnedSum(Ast.MemberExpr member, Scope scope) {
+        if (!(member.receiver() instanceof Ast.NameExpr || member.receiver() instanceof Ast.MemberExpr
+                || member.receiver() instanceof Ast.IndexExpr)) return false;
+        Ast.TypeRef type = receiverType(member.receiver(), scope);
+        if (type == null) return false;
+        Ast.TypeRef sum = type.isBorrow() ? type.borrowedTarget() : type;
+        return CoreTypeRegistry.coreSumCarrier(sum.name(), sum.arguments().size()) && !isCopyType(sum);
+    }
+
+    /** Whether this is the Option or Result that such a method gave back, as in {@code held.map(f)}. */
+    private boolean sumOfHandedOwner(Ast.Expr receiver, Scope scope) {
+        return receiver instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr member
+                && (HANDING_SUM_METHODS.contains(member.member())
+                        || Set.of("or_else", "ok_or", "flatten", "transpose").contains(member.member()))
+                && (handsOverOwnedSum(member, scope) || sumOfHandedOwner(member.receiver(), scope));
+    }
+
     private ValueInfo checkBuiltinSumCall(Ast.MemberExpr member, List<Ast.Expr> arguments, Scope scope) {
         boolean query = member.member().equals("is_some") || member.member().equals("is_none")
                 || member.member().equals("is_ok") || member.member().equals("is_err");
@@ -8500,7 +8524,18 @@ public final class OwnershipChecker {
                 || member.member().equals("unwrap_or_else")
                 || member.member().equals("or_else") || member.member().equals("ok_or")
                 || member.member().equals("transpose");
-        if (!query && !extracting) return null;
+        // These hand what the sum holds to a function, so they use up the sum like unwrap does.
+        boolean handing = HANDING_SUM_METHODS.contains(member.member());
+        if (!query && !extracting && !handing) return null;
+        if (sumOfHandedOwner(member.receiver(), scope)) {
+            // The type of this receiver is not known here. Check it now and only now: the ordinary
+            // path would check it again, and use up the owner at its root twice.
+            checkExpr(member.receiver(), scope, false);
+            for (Ast.Expr argument : arguments) checkExpr(argument, scope, true);
+            return query ? new ValueInfo(Ast.TypeRef.simple("bool"), ValueKind.COPY, null)
+                    : new ValueInfo(Ast.TypeRef.inferred(), ValueKind.MOVE_ONLY, null);
+        }
+        if (handing && !handsOverOwnedSum(member, scope)) return null;
         if ((member.member().equals("transpose") || member.member().equals("flatten"))
                 && !arguments.isEmpty()) {
             throw error(E_ARITY, member.member() + " requires zero arguments");
@@ -8550,7 +8585,7 @@ public final class OwnershipChecker {
             // compiler-owned owner/loan identity; never bypass this gate.
             boolean borrowedSum = CoreTypeRegistry.coreSumCarrier(
                     target.name(), target.arguments().size());
-            if (borrowedSum && extracting && !isCopyType(target)) {
+            if (borrowedSum && (extracting || handing) && !isCopyType(target)) {
                 throw error(E_BORROW, member.member()
                         + " cannot consume an affine Option/Result through a borrow");
             }
@@ -8612,6 +8647,12 @@ public final class OwnershipChecker {
         if (member.receiver() instanceof Ast.NameExpr receiverName) {
             VarState state = scope.lookup(receiverName.name());
             if (state != null && state.kind == ValueKind.MOVE_ONLY) move(state, receiverName.name());
+        }
+
+        if (handing) {
+            for (Ast.Expr argument : arguments) checkExpr(argument, scope, true);
+            Ast.TypeRef produced = member.member().equals("filter") ? receiverType : Ast.TypeRef.inferred();
+            return new ValueInfo(produced, ValueKind.MOVE_ONLY, null);
         }
 
         Ast.TypeRef okType = option ? receiverType.arguments().getFirst() : receiverType.arguments().get(0);
@@ -8944,19 +8985,22 @@ public final class OwnershipChecker {
     }
 
     /**
-     * A field path passed to a shared implicitly borrowed formal lends the
-     * field (implicit-argument-borrow-v1). The loan is held on the path's named
+     * A path of fields and elements, such as {@code a.b} or {@code rows[i]}, passed
+     * to a shared implicitly borrowed formal lends that place, as {@code borrow!}
+     * does (implicit-argument-borrow-v1). The loan is held on the path's named
      * root for the whole call. Exclusive formals and mutex-protected roots keep
      * the by-value rules.
      */
     private boolean isImplicitProjectedLoan(Ast.Expr argument, Ast.Param param, Scope scope) {
         if (argument instanceof Ast.IndexExpr && isEnum(param.type()) && isImplicitBorrowParam(param)
                 && readonlyInvocationRoot(argument, scope) != null) return true;
-        if (!(argument instanceof Ast.MemberExpr) || !param.type().isBorrow()
+        if (!(argument instanceof Ast.MemberExpr || argument instanceof Ast.IndexExpr) || !param.type().isBorrow()
                 || param.type().mutableBorrow() || !isImplicitBorrowParam(param)
                 || implicitBorrowOwnedByOverride.contains(param)) return false;
-        for (Ast.Expr at = argument; !(at instanceof Ast.NameExpr); at = ((Ast.MemberExpr) at).receiver()) {
-            if (!(at instanceof Ast.MemberExpr)) return false;
+        for (Ast.Expr at = argument; !(at instanceof Ast.NameExpr name && !name.name().equals("arguments")); ) {
+            if (at instanceof Ast.MemberExpr field) at = field.receiver();
+            else if (at instanceof Ast.IndexExpr element) at = element.receiver();
+            else return false;
         }
         VarState root = readonlyInvocationRoot(argument, scope);
         return root != null && !isScopedMutexReceiver(root);
