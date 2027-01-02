@@ -13,7 +13,7 @@ public final class GuestFinally {
     /** A panic inside an actor runs no guest cleanup. */
     public static boolean skipped(Throwable pending) {
         return pending != null && ActorRuntime.currentActorId().isPresent()
-                && TrapFailurePolicy.isPanic(pending, LogicalStackOverflowException.class);
+                && TrapFailurePolicy.isPanic(pending, CompiledPanic.class);
     }
 
     /**
@@ -24,9 +24,9 @@ public final class GuestFinally {
     public static RuntimeException failed(Throwable pending, Throwable cleanup) {
         if (pending == null || pending == cleanup) throw raise(cleanup);
         boolean ordinary = pending instanceof RuntimeException failure
-                && TrapFailurePolicy.isTrappable(failure, LogicalStackOverflowException.class);
+                && TrapFailurePolicy.isTrappable(failure, CompiledPanic.class);
         if (ordinary && ActorRuntime.currentActorId().isPresent() && cleanup instanceof RuntimeException second
-                && TrapFailurePolicy.isTrappable(second, LogicalStackOverflowException.class)) {
+                && TrapFailurePolicy.isTrappable(second, CompiledPanic.class)) {
             throw new CleanupPanic(pending, second);
         }
         Throwable primary = ordinary ? cleanup : pending;
@@ -37,7 +37,7 @@ public final class GuestFinally {
     /** Whether a guest {@code catch} may take {@code failure}. Two failures at once are not an ordinary error. */
     public static boolean catches(GuestOrdinaryThrow failure) {
         return failure.getSuppressed().length == 0
-                || TrapFailurePolicy.isGuestCatchable(failure, LogicalStackOverflowException.class);
+                || TrapFailurePolicy.isGuestCatchable(failure, CompiledPanic.class);
     }
 
     /** Ends the actor: a {@code finally} failed while another error was on its way. */

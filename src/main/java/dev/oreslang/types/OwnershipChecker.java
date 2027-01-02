@@ -2222,7 +2222,10 @@ public final class OwnershipChecker {
         }
     }
 
-    /** A literal, None, or a variant built from these: making it runs no code that could stop or look. */
+    /**
+     * A literal, None, a new empty array, a local that is given away, or a variant built from
+     * these: making it runs no code that could stop or look.
+     */
     private boolean cannotFail(Ast.Expr written) {
         Ast.Expr source = arrowOperand(written);
         Ast.Expr value = source == null ? written : source;
@@ -2231,6 +2234,13 @@ public final class OwnershipChecker {
                 || value instanceof Ast.MemberExpr && nominalEnums.caseOrNull(value) != null
                 || value instanceof Ast.CallExpr call && nominalEnums.caseOrNull(call.callee()) != null
                         && call.arguments().stream().allMatch(this::cannotFail)
+                || value instanceof Ast.CallExpr sum && sum.callee() instanceof Ast.NameExpr variant
+                        && Set.of("Some", "Ok", "Err").contains(variant.name()) && sum.arguments().size() == 1
+                        && cannotFail(sum.arguments().getFirst())
+                || value instanceof Ast.RuntimeCallExpr given && given.operation().equals("take")
+                        && given.arguments().size() == 1 && given.arguments().getFirst() instanceof Ast.NameExpr
+                || value instanceof Ast.NewExpr made && made.type().name().equals("Array")
+                        && made.arguments().isEmpty() && classes.get("Array") == null
                 || value instanceof Ast.ObjectExpr fields && fields.fields().stream()
                         .allMatch(field -> !field.spread() && cannotFail(field.value()));
     }
@@ -3634,7 +3644,8 @@ public final class OwnershipChecker {
      * lent. Returns null when the place is a value or is not a place.
      */
     private BorrowPlace arrowLoan(Ast.Expr source, Scope scope) {
-        if (!(projectionBase(source) instanceof Ast.NameExpr root) || scope.lookup(root.name()) == null) {
+        if (!(projectionBase(source) instanceof Ast.NameExpr root) || scope.lookup(root.name()) == null
+                || Ast.CheckedArrowValue.isValue(source)) {
             return null;
         }
         ValueInfo read = checkExpr(source, scope, false);
@@ -5108,6 +5119,10 @@ public final class OwnershipChecker {
                         throw error(E_COPY_FORBIDDEN, "rt copy of @NoCopy class '" + sourceClass.name() + "'");
                     }
                     ValueInfo copied = null;
+                    if (runtime.operation().equals("$binding_transfer") && !(argument instanceof Ast.NameExpr)
+                            && Ast.CheckedArrowValue.isValue(argument)) {
+                        yield new ValueInfo(source.type, ValueKind.COPY, null);
+                    }
                     if (source.kind == ValueKind.COPY) {
                         if (isCopyType(source.type)
                                 || runtime.operation().equals("$binding_transfer") && operatorValue(argument, scope)) {

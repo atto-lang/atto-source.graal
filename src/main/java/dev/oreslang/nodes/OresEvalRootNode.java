@@ -4647,15 +4647,18 @@ public final class OresEvalRootNode extends RootNode {
                     : context.vm().rootScheduler()).start(task);
         }
 
-        /** Ends an await: a plain value is the result, anything else may suspend. */
+        /**
+         * Ends an await: a plain value is the result, anything else may suspend.
+         * Commits first, also when the result is there already (atto-spec S-67).
+         */
         private void completeAwait(
                 SourceTask task,
                 Object value,
                 boolean ready,
                 Env env,
                 SourceValueCont continuation) {
+            context.actors().commitCurrentActorStep();
             if (ready) {
-                context.actors().commitCurrentActorStep();
                 continuation.accept(task, value, null);
             } else suspendOnAwaitable(task, value, env, (t, result, failure) -> continuation.accept(t, result,
                     // The cancellation of this task itself never arrives here, but in a cleanup turn.
@@ -6783,6 +6786,7 @@ public final class OresEvalRootNode extends RootNode {
                 runSelectedArmSuspendable(t, select, chosen, env, continuation);
             };
             if (drained.isDone()) {
+                context.actors().commitCurrentActorStep();
                 Throwable failure = null;
                 try { drained.join(); }
                 catch (RuntimeException | Error failed) { failure = failed; }
@@ -7779,6 +7783,7 @@ public final class OresEvalRootNode extends RootNode {
                         return;
                     }
                     if (future.isDone()) {
+                        context.actors().commitCurrentActorStep();
                         Object chosen;
                         try {
                             chosen = future.join();
@@ -7850,6 +7855,7 @@ public final class OresEvalRootNode extends RootNode {
                                         return;
                                     }
                                     if (future.isDone()) {
+                                        context.actors().commitCurrentActorStep();
                                         continuation.accept(
                                                 t,
                                                 new OptionValue(
@@ -8959,6 +8965,7 @@ public final class OresEvalRootNode extends RootNode {
                             }
 
                             if (future.isDone()) {
+                                context.actors().commitCurrentActorStep();
                                 try {
                                     continuation.accept(
                                             t,
@@ -9073,6 +9080,7 @@ public final class OresEvalRootNode extends RootNode {
                                     }
 
                                     if (future.isDone()) {
+                                        context.actors().commitCurrentActorStep();
                                         try {
                                             future.join();
                                             continuation.accept(
@@ -12635,6 +12643,7 @@ public final class OresEvalRootNode extends RootNode {
                     finish(task, winner, null, error);
                     return;
                 }
+                context.actors().commitCurrentActorStep();
                 finish(task, winner, chosen, null);
             }
 

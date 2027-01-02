@@ -69,6 +69,12 @@ public final class ActorRuntime implements AutoCloseable {
     private static final int MAX_EVENT_TOPICS_PER_GROUP = 1_024;
     private static final int MAX_SUPPRESSED_CLEANUP_FAILURES = 64;
     private static final long CLOSE_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
+    /**
+     * How long close() waits for carrier threads once every actor has ended.
+     * No guest code can hold them any more, but on a busy machine the operating
+     * system may take longer than {@link #CLOSE_WAIT_NANOS} to run them out.
+     */
+    private static final long CARRIER_EXIT_WAIT_NANOS = TimeUnit.SECONDS.toNanos(5);
     private static final long MAILMAN_MAX_BATCH_NANOS = TimeUnit.MILLISECONDS.toNanos(2);
     private static final int INTERNAL_CONTINUATION_SLOTS = 1_024;
     private static final int REENTRANT_SOURCE_RECEIVES = 32;
@@ -4763,6 +4769,7 @@ public final class ActorRuntime implements AutoCloseable {
         volatile java.util.concurrent.ScheduledFuture<?> deadline;
         // Guarded by the cell's lifecycleLock.
         boolean cancelIssued;
+        private long cancelledWork;
         /** Queued messages that generation N still takes: up to the last one that only it can read. */
         long oldMail;
         /** What CANCEL left of it, at the head of the queue. Under ROLL_BACK there is none at the switch. */
@@ -4780,7 +4787,7 @@ public final class ActorRuntime implements AutoCloseable {
 
         void settle(ActorUpgrade.Outcome outcome, long installedGeneration, boolean migrated, String failureType) {
             result.completeFromRuntime(new ActorUpgrade.Result(
-                    outcome, installedGeneration, rejected, migrated, failureType));
+                    outcome, installedGeneration, rejected, migrated, failureType, cancelledWork));
         }
 
         void settleCommitted() {
@@ -13260,6 +13267,51 @@ public final class ActorRuntime implements AutoCloseable {
     }
 
     /**
+     * Returns once every actor has handled all its messages and none was sent
+     * meanwhile, so that no actor has anything left to do. Actors may still
+     * send and start others during this. There is no time limit.
+     *
+     * @param meanwhile called every few milliseconds by this thread, or null
+     */
+    void awaitProgramQuiet(Runnable meanwhile) throws InterruptedException {
+        requireSupervisorContext("wait for program actors");
+        requireBlockingHostContext("wait for program actors");
+        while (true) {
+            List<ActorCell<?>> cells;
+            synchronized (runtimeLifecycleLock) { cells = List.copyOf(actors.values()); }
+            long before = acceptedMessages(cells);
+            for (ActorCell<?> cell : cells) {
+                awaitQuiet(cell.ref.ready(), meanwhile);
+                awaitQuiet(cell.drainAcceptedMessages(true), meanwhile);
+            }
+            // All were idle at the same moment if nothing was accepted and no actor appeared since the start.
+            synchronized (runtimeLifecycleLock) {
+                if (cells.containsAll(actors.values()) && acceptedMessages(cells) == before) return;
+            }
+        }
+    }
+
+    private static long acceptedMessages(List<ActorCell<?>> cells) {
+        long accepted = 0;
+        for (ActorCell<?> cell : cells) synchronized (cell.lifecycleLock) { accepted += cell.nextUserMessageSequence; }
+        return accepted;
+    }
+
+    private static void awaitQuiet(OresFuture<?> settled, Runnable meanwhile) throws InterruptedException {
+        while (!settled.isDone()) {
+            try {
+                if (meanwhile == null) settled.get();
+                else settled.get(20, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException running) {
+                // Below.
+            } catch (ExecutionException | java.util.concurrent.CancellationException ended) {
+                return; // it ended by itself, and its failure is reported elsewhere
+            }
+            if (meanwhile != null) meanwhile.run();
+        }
+    }
+
+    /**
      * Finite linked-process mailbox drain, not the embedder's general close.
      * All callbacks/waits run outside admission locks. One deadline bounds
      * the cohort. A failed drain must not become a successful process exit.
@@ -13418,6 +13470,11 @@ public final class ActorRuntime implements AutoCloseable {
                 }
             }
             if (!cell.retirementFinished()) stillRunning.add(cell.ref.id());
+        }
+        // An actor that is still running may never end, so that is reported
+        // within the short limit. Carriers without actors only have to exit.
+        if (stillRunning.isEmpty() && !interrupted) {
+            deadline = System.nanoTime() + CARRIER_EXIT_WAIT_NANOS;
         }
 
         boolean dispatchersTerminated = true;
@@ -14223,6 +14280,7 @@ public final class ActorRuntime implements AutoCloseable {
                     pending.leftMail = pending.oldMail; // rejected after the switch, and counted
                     pending.oldMail = 0;
                     toCancel = new ArrayList<>(pendingOperations);
+                    pending.cancelledWork = toCancel.size();
                 } else {
                     pendingUpgrade = null;
                 }
