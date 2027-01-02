@@ -6164,6 +6164,10 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 return false;
             }
+            if (expr instanceof Ast.TryExpr tried) {
+                return containsSourceLoop(tried.attempt())
+                        || statementContainsPotentialSuspension(tried.attempt(), seen);
+            }
             if (expr instanceof Ast.MatchExpr matched) {
                 // Value matches are expressions, but canonical arms may own
                 // lexical statement blocks. Scan every statement so an await
@@ -8585,6 +8589,10 @@ public final class OresEvalRootNode extends RootNode {
                 downstream.accept(resumedTask, value, failure);
             };
             try {
+                if (expr instanceof Ast.TryExpr tried) {
+                    evalSuspendableValueBlock(task, List.of(tried.returning()), new Env(env), continuation);
+                    return;
+                }
                 if (expr instanceof Ast.MatchExpr matched) {
                     // Evaluate the subject once on the SourceTask. In
                     // particular, an awaited subject must not be replayed
@@ -9447,10 +9455,19 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.MatchValueArm arm,
                 Env armEnv,
                 SourceValueCont continuation) {
+            evalSuspendableValueBlock(task, arm.loweringBody(), armEnv, continuation);
+        }
+
+        /** Runs statements whose return gives the value of an expression, such as an arm or a try. */
+        private void evalSuspendableValueBlock(
+                SourceTask task,
+                List<Ast.Stmt> body,
+                Env bodyEnv,
+                SourceValueCont continuation) {
             runBlock(
                     task,
-                    arm.loweringBody(),
-                    armEnv,
+                    body,
+                    bodyEnv,
                     (t, flow) -> {
                         switch (flow.kind()) {
                             case RETURN ->
@@ -9462,13 +9479,13 @@ public final class OresEvalRootNode extends RootNode {
                                             t,
                                             null,
                                             new IllegalStateException(
-                                                    "value match arm completed without explicit ARM_RESULT"));
+                                                    "value block completed without a result"));
                             case BREAK, CONTINUE ->
                                     continuation.accept(
                                             t,
                                             null,
                                             new IllegalStateException(
-                                                    "value match arm cannot break/continue an enclosing loop"));
+                                                    "value block cannot break/continue an enclosing loop"));
                         }
                     });
         }
@@ -15321,6 +15338,14 @@ public final class OresEvalRootNode extends RootNode {
                 return originalClass != null
                         ? new OresObject(originalClass.owner, originalClass.klass, fields)
                         : new ReadonlyRecordValue(fields);
+            }
+            if (expr instanceof Ast.TryExpr tried) {
+                try {
+                    executeBlock(List.of(tried.returning()), new Env(env), true);
+                } catch (ReturnSignal returned) {
+                    return returned.value;
+                }
+                throw new IllegalStateException("try value completed without a result");
             }
             if (expr instanceof Ast.MatchExpr valueMatch) {
                 Object subject = eval(valueMatch.subject(), env);
