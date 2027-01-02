@@ -72,17 +72,13 @@ public final class DurableCounterSourceV1 {
         if(block)c.expect("{","let","int");
         String field=c.peek();
         if(!field.equals("count")&&!field.equals("balance"))throw deny();
-        // Keep the canonical block and the two broker-v1 forms disjoint.
-        // A colon initializer requires the write effect and explicit set.
-        c.expect(field);
-        boolean explicitSet=block && c.peek().equals(":");
-        if(block)c.expect(explicitSet?":":"=","0",";","}");
-        else c.expect(":","int","=","0",";");
+        if(block)c.expect(field,":","0",";","}");
+        else c.expect(field,":","int","=","0",";");
         c.expect("receive","(","ActorMail","<","int",">");
         String mail=c.peek();
         if(!mail.equals("mail")&&!mail.equals("event"))throw deny();
         c.expect(mail,")");
-        if(explicitSet)c.expect(":","void","using","state",".","write","{");
+        if(block)c.expect(":","void","using","state",".","write","{");
         else c.expect("->","void","{");
         // One guarded update: self.handle_state(critical-write |s| -> { s.f = s.f + mail.value; });
         c.refuseDirectState(field);
@@ -92,7 +88,7 @@ public final class DurableCounterSourceV1 {
         if(!guard.matches("[A-Za-z_][A-Za-z_0-9]*")||guard.equals(mail)||guard.equals(field)||
            List.of("self","handle_state","critical","read","write","value").contains(guard))throw deny();
         c.expect(guard,"|","->","{");
-        if(explicitSet){
+        if(block){
             c.expect("set",guard,".",field);
             if(c.peek().equals("+"))c.compound("+","=");
             else {
@@ -100,7 +96,7 @@ public final class DurableCounterSourceV1 {
                 c.expect(guard,".",field,"+");
             }
         } else {
-            // Both broker-v1 profiles predate explicit set.
+            // The shared broker-v1 fixture predates block state and explicit set.
             c.expect(guard,".",field,"=",guard,".",field,"+");
         }
         c.expect(mail,".","value",";","}",")",";","}","end");
