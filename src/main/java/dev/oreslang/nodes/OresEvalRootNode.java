@@ -1092,8 +1092,7 @@ public final class OresEvalRootNode extends RootNode {
                             : "|java.initInts=" + klass.actorMessageContract().initInts())
                     + (klass.actorConcurrency().serialReceive() ? "|java.serial" : "")
                     + (klass.actorConcurrency().unaryHttp() ? "|java.unaryHttp" : "")
-                    + (klass.fields().isEmpty() && klass.parents().isEmpty()
-                            && !klass.actorConcurrency().serialReceive() ? "|java.reentrant" : "")
+                    + (dev.oreslang.ast.SealedActorState.overlapsReceives(klass) ? "|java.reentrant" : "")
                     + (teardown != null ? "|java.tear_down" : "");
             String descriptor = canonicalStateDescriptor(actorTypeName, klass);
             return new ActorRuntime.SourceUpgradeIdentity(
@@ -13629,7 +13628,7 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private String homeUnit(NominalEnumRegistry.EnumType enumeration) {
-            return enumeration.origin() == null ? codeUnitId : normalizeUnitId(enumeration.origin());
+            return enumeration.origin() == null ? codeUnitId : normalizeUnitId(enumeration.origin().unit());
         }
 
         private boolean isOfEnum(NominalEnumValue value, NominalEnumRegistry.EnumType enumeration) {
@@ -20494,8 +20493,7 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         @Override public boolean reentrantSourceReceive() {
-            return !serialReceive() && object.klass.fields().isEmpty()
-                    && object.klass.parents().isEmpty();
+            return dev.oreslang.ast.SealedActorState.overlapsReceives(object.klass);
         }
 
         @Override public dev.oreslang.runtime.SealedScalarState sealedScalarState() { return object.sealed; }
@@ -20729,11 +20727,8 @@ public final class OresEvalRootNode extends RootNode {
         private static final String TRUNCATED = "<truncated>";
 
         private static boolean isPreludeProduct(OresObject object) {
-            if (!(object.klass.name().equals("Pair") || object.klass.name().equals("Entry"))
-                    || object.fields.size() != 2) return false;
-            List<String> names = List.copyOf(object.fields.keySet());
-            return (object.klass.name().equals("Pair") && names.equals(List.of("first", "second")))
-                    || (object.klass.name().equals("Entry") && names.equals(List.of("key", "value")));
+            return (object.klass.name().equals("Pair") || object.klass.name().equals("Entry"))
+                    && List.copyOf(object.fields.keySet()).equals(List.of("key", "value"));
         }
 
         static String render(Object value) {
