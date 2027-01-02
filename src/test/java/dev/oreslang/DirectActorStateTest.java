@@ -83,9 +83,11 @@ final class DirectActorStateTest {
     @Test void aGuardMayUseItsFieldsBuiltInMapsAndLists() throws Exception {
         String actor = """
                 define serial actor Counter as
-                  let Map<string, int> totals;
-                  let mut List<int> seen;
-                  let int count = 0;
+                  state {
+                    let Map<string, int> totals;
+                    let List<int> seen;
+                    let int count = 0;
+                  }
                   on_start(): void {
                     val totals = Map.of<string, int>();
                     val List<int> seen = [];
@@ -134,8 +136,10 @@ final class DirectActorStateTest {
                   pub set(int a, int b): void { return; }
                 end
                 define actor Relay as
-                  val ActorRef<Counter> child = spawn Counter();
-                  let TYPE box = new TYPE();
+                  state {
+                    val ActorRef<Counter> child = spawn Counter();
+                    let TYPE box = new TYPE();
+                  }
                   receive(ActorMail<int> mail): void {
                     self.handle_state(critical-write |s| -> { CALL });
                     return;
@@ -263,7 +267,7 @@ final class DirectActorStateTest {
         String program = """
                 declare actor Counter;
                 define actor Counter as
-                  let int count = 0;
+                  state { let int count = 0; }
                   receive(ActorMail<int> mail): void {
                     if mail.value == 0; do self.end(); return; fi
                     self.increment(mail.value);

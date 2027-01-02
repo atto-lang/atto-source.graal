@@ -118,7 +118,7 @@ final class ActorRefInEnumOwnershipTest {
                   receive(ActorMail<Link> mail): void { return; }
                 end
                 define actor Started as
-                  let Link held = Link.Nobody;
+                  state { let Link held = Link.Nobody; }
                   init(Link first): void using state.write { self.handle_state(critical-write |s| -> { s.held = first; }); }
                   receive(ActorMail<int> mail): void { return; }
                 end

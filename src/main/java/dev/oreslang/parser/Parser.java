@@ -3863,11 +3863,12 @@ public final class Parser {
         rejectDiscardedDeclarationAnnotations(annotations, "isolated actor declarations");
         Ast.Decl declaration = parseActorClass(
                 Ast.ActorKind.PRIVATE, modifiers.visibility, ActorPrefix.DEFAULT, false);
-        if (declaration instanceof Ast.ClassDecl withFields && !withFields.fields().isEmpty()
-                && !dev.oreslang.ast.SealedActorState.holdsBlock(withFields)) {
-            throw error(head, "E_ACTOR_FIELD: isolated actor '" + withFields.name()
-                    + "' has the plain field '" + withFields.fields().getFirst().name()
-                    + "'; declare its state in state { }");
+        if (declaration instanceof Ast.ClassDecl withFields && !dev.oreslang.ast.SealedActorState.holdsBlock(withFields)) {
+            for (Ast.FieldDecl field : withFields.fields()) {
+                if (field.bindingKind() != Ast.BindingKind.CONST || field.initializer() == null)
+                    throw error(head, "E_ACTOR_FIELD: actor '" + withFields.name() + "' has the plain field '"
+                            + field.name() + "'; declare its state in state { }");
+            }
         }
         if (!(declaration instanceof Ast.ClassDecl actor)
                 || !actor.genericParameters().isEmpty() || !actor.parents().isEmpty()
@@ -4454,7 +4455,13 @@ public final class Parser {
                     throw error(peek(), "abstract actor parents must be stateless; only leaf actors own state");
                 }
                 validateActorFieldModifiers(mods);
-                fields.add(parseField(annotations, mods.visibility));
+                Token declared = peek();
+                Ast.FieldDecl field = parseField(annotations, mods.visibility);
+                // A const is not state and may stay in the body.
+                if (declared.type() != CONST)
+                    throw error(declared, "E_ACTOR_FIELD: actor '" + name + "' has the plain field '" + field.name()
+                            + "'; declare its state in state { }");
+                fields.add(field);
                 continue;
             }
             if (isContextualIdentifier("final") && checkNext(IDENT)) {

@@ -12,7 +12,7 @@ final class DeclaredStateEffectTest {
     private static String actor(String start, String receive) {
         return """
                 define serial actor Counter as
-                  let int count = 0;
+                  state { let int count = 0; }
                   on_start(): void %s {
                     self.handle_state(critical-write |s| -> { s.count = 4; });
                     return;

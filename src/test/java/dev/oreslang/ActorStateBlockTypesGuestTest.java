@@ -278,7 +278,7 @@ final class ActorStateBlockTypesGuestTest {
                   receive(ActorMail<int> mail): void { stdio.println("x"); }
                 end
                 pub fnc main(): int { return 0; }
-                """, "cannot mix ordinary actor fields");
+                """, "E_ACTOR_FIELD: actor 'Worker' has the plain field 'other'");
     }
 
     @Test void theTypeOfAStartValueIsChecked() {

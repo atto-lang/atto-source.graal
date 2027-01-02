@@ -193,15 +193,19 @@ final class AttoActorMigrationBlockTest {
             """;
     private static final String SIZE_ACTOR = MAIL_LEVEL + """
             define serial actor Counter receives Level as
-              let int size = 0;
-              let int count = 0;
+              state {
+                let int size = 0;
+                let int count = 0;
+              }
 
             """ + LEVEL_MAIL.replace("WRITE", "s.size = s.size + size;")
                     .replace("READ", "val shown = self.handle_state(critical-read |s| -> s.count * 1000 + s.size);");
     private static final String MAIL_LEVEL_ACTOR = MAIL_LEVEL + """
             define serial actor Counter receives Level as
-              let Level level = Level.Low;
-              let int count = 0;
+              state {
+                let Level level = Level.Low;
+                let int count = 0;
+              }
 
               upgrade from (int size, int count) as |old, s| -> {
                 s.level = if old.size eq 0 then Level.Low else Level.High(old.size * 2) fi;
@@ -247,8 +251,10 @@ final class AttoActorMigrationBlockTest {
             """;
     private static final String LEVEL_ACTOR = LEVELS + """
             define serial actor Counter as
-              let int count = 0;
-              let Level level = Level.Low;
+              state {
+                let int count = 0;
+                let Level level = Level.Low;
+              }
 
               receive(ActorMail<int> mail): void {
                 val next = Level.High { by: mail.value, why: "up", unit: Unit.Foot };
@@ -272,8 +278,10 @@ final class AttoActorMigrationBlockTest {
     private static final String MOOD_ACTOR = LEVELS + """
             define enum Mood { Calm, Loud { by: int }, Odd { level: Level } }
             define serial actor Counter as
-              let Mood mood = Mood.Calm;
-              let int count = 0;
+              state {
+                let Mood mood = Mood.Calm;
+                let int count = 0;
+              }
 
               upgrade from (Level level, int count) as |old, s| -> {
                 s.mood = match old.level over
@@ -399,7 +407,7 @@ final class AttoActorMigrationBlockTest {
         }
         String actor = """
                 define actor Keeper as
-                  let E60 held = E60.Leaf;
+                  state { let E60 held = E60.Leaf; }
                   receive(ActorMail<int> mail): void {
                     val held = self.handle_state(critical-read |s| -> s.held);
                     val shown = match held over on E60.Leaf -> 0, on E60.Two { a, b } -> 1 end;
@@ -416,7 +424,7 @@ final class AttoActorMigrationBlockTest {
 
     private static final String LOG = """
             define serial actor Log as
-              let int total = 0;
+              state { let int total = 0; }
               receive(ActorMail<int> mail): void {
                 self.handle_state(critical-write |s| -> { s.total = s.total + mail.value; });
                 self.send(self.handle_state(critical-read |s| -> s.total));
@@ -427,8 +435,10 @@ final class AttoActorMigrationBlockTest {
     /** Starts its own logger, and reports the running total that this logger answers. */
     static final String LOGS_TO = LOG + """
             define serial actor Counter as
-              let ActorRef<Log> log;
-              let int count = 0;
+              state {
+                let ActorRef<Log> log;
+                let int count = 0;
+              }
 
               on_start(): void {
                 val made = spawn Log();
@@ -488,8 +498,10 @@ final class AttoActorMigrationBlockTest {
             define enum Link { Nobody, Peer { to: ActorRef<Log>, by: int } }
             define enum Route { None, Via { link: Link } }
             define serial actor Counter as
-              let Link link = Link.Nobody;
-              let int count = 0;
+              state {
+                let Link link = Link.Nobody;
+                let int count = 0;
+              }
 
               on_start(): void {
                 val made = spawn Log();

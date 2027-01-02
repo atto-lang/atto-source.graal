@@ -568,7 +568,7 @@ class NativeHttpTest {
     void scopedDispatchReceiptBindsHandlerPurposeAndActorIncarnationAcrossPoolReuse() throws Exception {
         String output = run("""
             define serial isoactor Worker as
-              let String previous = "";
+              state { let String previous = ""; }
               susp receive(ActorMail<String> mail): void {
                 if self.handle_state(critical-read |s| -> s.previous) != ""; then
                   try {

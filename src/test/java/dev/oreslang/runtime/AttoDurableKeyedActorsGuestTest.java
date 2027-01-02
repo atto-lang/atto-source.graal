@@ -586,7 +586,7 @@ final class AttoDurableKeyedActorsGuestTest {
     private static final String LEVEL = """
             define enum Level { Low, High { by: int } }
             define actor Counter as
-              let Level level = Level.Low;
+              state { let Level level = Level.Low; }
 
               receive(ActorMail<int> mail): void {
                 val int add = mail.value;
